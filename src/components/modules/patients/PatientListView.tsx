@@ -21,6 +21,11 @@ import {
   Copy,
   Edit3,
   Mail,
+  Stethoscope,
+  Camera,
+  PhoneCall,
+  Sparkles,
+  History,
 } from 'lucide-react';
 import { useApp } from '../../../context/AppContext.tsx';
 import { api } from '../../../api/client.ts';
@@ -68,6 +73,8 @@ export const PatientListView: React.FC = () => {
   const [isAssignReferrerOpen, setIsAssignReferrerOpen] = useState(false);
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
   const [patientToEdit, setPatientToEdit] = useState<Patient | null>(null);
+  const [detailTab, setDetailTab] = useState<'summary' | 'timeline'>('summary');
+  const [timelineFilter, setTimelineFilter] = useState<'all' | 'clinical' | 'sessions' | 'followups' | 'billing'>('all');
 
   const fetchPatients = async () => {
     setIsLoading(true);
@@ -114,6 +121,8 @@ export const PatientListView: React.FC = () => {
   useEffect(() => {
     if (selectedPatientId) {
       setIsDetailLoading(true);
+      setDetailTab('summary');
+      setTimelineFilter('all');
       setPortalLinkInfo(null);
       setCurrentReferral(null);
       api.patients
@@ -330,7 +339,214 @@ export const PatientListView: React.FC = () => {
           </div>
         </div>
 
-        {/* Clinical & Financial Grid (2 Columns) */}
+        {/* Profile Sub-Navigation: Summary Cards vs Lifetime Treatment Timeline */}
+        <div className="bg-white p-2 rounded-2xl border border-slate-200/80 flex flex-wrap items-center justify-between gap-2 shadow-2xs">
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setDetailTab('summary')}
+              className={`px-3.5 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer ${
+                detailTab === 'summary'
+                  ? 'bg-[#0DA54F] text-white shadow-xs'
+                  : 'text-slate-600 hover:bg-slate-100'
+              }`}
+            >
+              <FileText className="w-3.5 h-3.5" />
+              <span>Summary Overview</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setDetailTab('timeline')}
+              className={`px-3.5 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer ${
+                detailTab === 'timeline'
+                  ? 'bg-[#0DA54F] text-white shadow-xs'
+                  : 'text-slate-600 hover:bg-slate-100'
+              }`}
+            >
+              <History className="w-3.5 h-3.5" />
+              <span>Lifetime Treatment Timeline</span>
+            </button>
+          </div>
+
+          {detailTab === 'timeline' && (
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {[
+                { id: 'all', label: 'All Events' },
+                { id: 'clinical', label: 'Consultations & Rx' },
+                { id: 'sessions', label: 'Package Sessions' },
+                { id: 'followups', label: 'Appointments & CRM' },
+                { id: 'billing', label: 'Invoices & Docs' },
+              ].map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setTimelineFilter(f.id as any)}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer ${
+                    timelineFilter === f.id
+                      ? 'bg-emerald-100 text-emerald-900 border border-emerald-300'
+                      : 'bg-slate-50 text-slate-600 border border-slate-200 hover:bg-slate-100'
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {detailTab === 'timeline' ? (
+          (() => {
+            type TimelineEvent = {
+              id: string;
+              group: 'clinical' | 'sessions' | 'followups' | 'billing';
+              dateIso: string;
+              title: string;
+              subtitle: string;
+              detail?: string;
+              badge?: string;
+              nextDate?: string;
+            };
+            const events: TimelineEvent[] = [];
+
+            (patientDetail.consultations || []).forEach((c: any) => {
+              events.push({
+                id: `cons-${c.id}`,
+                group: 'clinical',
+                dateIso: c.createdAt || c.consultationDate || '',
+                title: `${c.visitType || 'New'} Consultation · ${c.clinicalDiagnosis}`,
+                subtitle: `Dr. ${c.doctorName} · ${c.chiefComplaints}`,
+                detail: c.examinationNotes,
+                badge: c.visitType || 'New',
+                nextDate: c.nextSessionDate,
+              });
+            });
+
+            (patientDetail.prescriptions || []).forEach((rx: any) => {
+              events.push({
+                id: `rx-${rx.id}`,
+                group: 'clinical',
+                dateIso: rx.createdAt || '',
+                title: `Prescription ${rx.prescriptionCode} · ${rx.diagnosis}`,
+                subtitle: `Dr. ${rx.doctorName} · ${(rx.medicines || []).length} medicines prescribed`,
+                detail: rx.planNotes || (rx.recommendedProcedures?.length ? `Procedures: ${rx.recommendedProcedures.join(', ')}` : undefined),
+                badge: rx.previousPrescriptionId ? 'Follow-up Rx' : rx.visitType || 'Finalized Rx',
+                nextDate: rx.nextSessionDate,
+              });
+            });
+
+            (patientDetail.packageDeductions || []).forEach((ded: any) => {
+              const pkg = (patientDetail.packages || []).find((p: any) => p.id === ded.packageId);
+              events.push({
+                id: `ded-${ded.id}`,
+                group: 'sessions',
+                dateIso: ded.deductedAt || '',
+                title: `${pkg?.packageName || 'Package'} — Session #${ded.sessionNumber}`,
+                subtitle: `Therapist: ${ded.therapistName}${ded.machineSettings ? ` · ${ded.machineSettings}` : ''}`,
+                detail: ded.treatmentNotes,
+                badge: `Session #${ded.sessionNumber}`,
+                nextDate: ded.nextSessionDate,
+              });
+            });
+
+            (patientDetail.appointments || []).forEach((apt: any) => {
+              events.push({
+                id: `apt-${apt.id}`,
+                group: 'followups',
+                dateIso: apt.appointmentDate ? `${apt.appointmentDate}T${apt.appointmentTime || '09:00'}:00` : apt.createdAt || '',
+                title: `Appointment: ${apt.serviceName}`,
+                subtitle: `${apt.doctorName} · ${apt.branchName || ''} (${apt.appointmentTime || ''})`,
+                detail: apt.notes,
+                badge: apt.status,
+              });
+            });
+
+            (patientDetail.followUpTasks || []).forEach((task: any) => {
+              events.push({
+                id: `call-${task.id}`,
+                group: 'followups',
+                dateIso: task.lastCalledAt || task.nextFollowupDate || task.appointmentDate || '',
+                title: `CRM Follow-up: ${task.followupPurpose || task.serviceName}`,
+                subtitle: `${task.callOutcome || task.callStatus} · Intent: ${task.patientIntent || 'Follow-up Later'} (${task.callAttempts || 0} calls)`,
+                detail: task.callNotes,
+                badge: task.sourceType ? `Source: ${task.sourceType.replace('_', ' ')}` : 'CRM Queue',
+                nextDate: task.nextFollowupDate,
+              });
+            });
+
+            (patientDetail.documents || []).forEach((doc: any) => {
+              events.push({
+                id: `doc-${doc.id}`,
+                group: 'billing',
+                dateIso: doc.createdAt || '',
+                title: `${doc.category}: ${doc.title}`,
+                subtitle: `${doc.procedureName || doc.type}${doc.photoType ? ` (${doc.photoType.toUpperCase()})` : ''}`,
+                detail: doc.clinicalNotes,
+                badge: doc.documentCode,
+              });
+            });
+
+            (patientDetail.invoices || []).forEach((inv: any) => {
+              events.push({
+                id: `inv-${inv.id}`,
+                group: 'billing',
+                dateIso: inv.createdAt || '',
+                title: `Invoice ${inv.invoiceNumber} · ${formatBDT(inv.totalAmountBDT)}`,
+                subtitle: `Paid: ${formatBDT(inv.paidAmountBDT)} · Due: ${formatBDT(inv.dueAmountBDT)}`,
+                badge: inv.status,
+              });
+            });
+
+            const filtered = events
+              .filter((ev) => timelineFilter === 'all' || ev.group === timelineFilter)
+              .sort((a, b) => (b.dateIso || '').localeCompare(a.dateIso || ''));
+
+            return (
+              <div className="bg-white rounded-2xl border border-slate-200/80 p-5 shadow-xs space-y-4">
+                {filtered.length === 0 ? (
+                  <div className="py-10 text-center text-xs text-slate-400 border border-dashed border-slate-200 rounded-xl">
+                    No treatment history records match this timeline filter yet.
+                  </div>
+                ) : (
+                  <div className="relative pl-6 border-l-2 border-emerald-100 space-y-4">
+                    {filtered.map((ev) => (
+                      <div key={ev.id} className="relative bg-slate-50/80 border border-slate-200/90 rounded-xl p-4 text-xs space-y-1.5">
+                        <span className="absolute -left-[31px] top-4 w-4 h-4 rounded-full bg-white border-2 border-[#0DA54F] flex items-center justify-center">
+                          <span className="w-1.5 h-1.5 rounded-full bg-[#0DA54F]" />
+                        </span>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="font-bold text-slate-900">{ev.title}</span>
+                            {ev.badge && (
+                              <span className="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200 capitalize">
+                                {ev.badge}
+                              </span>
+                            )}
+                          </div>
+                          <span className="text-[11px] font-mono text-slate-500">
+                            {ev.dateIso ? formatDateDhaka(ev.dateIso) : '—'}
+                          </span>
+                        </div>
+                        <p className="text-slate-600">{ev.subtitle}</p>
+                        {ev.detail && (
+                          <p className="text-[11px] text-slate-500 bg-white px-2.5 py-1.5 rounded-lg border border-slate-200/70">
+                            {ev.detail}
+                          </p>
+                        )}
+                        {ev.nextDate && (
+                          <p className="text-[11px] text-[#0DA54F] font-semibold flex items-center gap-1 pt-0.5">
+                            <Calendar className="w-3.5 h-3.5" />
+                            <span>Next Scheduled Follow-up / Session: {formatDateDhaka(ev.nextDate)}</span>
+                          </p>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })()
+        ) : (
+        /* Clinical & Financial Grid (2 Columns) */
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           {/* LEFT COLUMN: Clinical Treatments & Packages */}
           <div className="space-y-6">
@@ -677,6 +893,7 @@ export const PatientListView: React.FC = () => {
             )}
           </div>
         </div>
+        )}
 
       </div>
     );

@@ -10,9 +10,11 @@ import type {
   ClinicRoleDefinition,
   StaffDutyRoster,
   User,
+  UserPermissionOverrides,
   UserRole,
   UserSecurityLog,
 } from '../../src/types/index.ts';
+import { resolveEffectivePermissions } from '../auth/rbacMiddleware.ts';
 import { pgQuery, withPgTransaction } from '../db/pgPool.ts';
 import {
   pgLogAuditEvent,
@@ -440,8 +442,18 @@ export const pgOrgRepo = {
           branch.name,
           input.specialization || null,
           input.bmdcRegNo || null,
-          input.consultationFeeBDT !== undefined ? Number(input.consultationFeeBDT) : null,
-          input.followUpFeeBDT !== undefined ? Number(input.followUpFeeBDT) : null,
+          input.consultationFeeBDT !== undefined &&
+          input.consultationFeeBDT !== null &&
+          String(input.consultationFeeBDT) !== '' &&
+          Number.isFinite(Number(input.consultationFeeBDT))
+            ? Math.max(0, Number(input.consultationFeeBDT))
+            : null,
+          input.followUpFeeBDT !== undefined &&
+          input.followUpFeeBDT !== null &&
+          String(input.followUpFeeBDT) !== '' &&
+          Number.isFinite(Number(input.followUpFeeBDT))
+            ? Math.max(0, Number(input.followUpFeeBDT))
+            : null,
           input.roomNumber || null,
           JSON.stringify(Array.isArray(input.certifications) ? input.certifications : []),
           input.shift || 'morning',
@@ -560,10 +572,18 @@ export const pgOrgRepo = {
           patch.specialization !== undefined ? patch.specialization || null : cur.specialization || null,
           patch.bmdcRegNo !== undefined ? patch.bmdcRegNo || null : cur.bmdcRegNo || null,
           patch.consultationFeeBDT !== undefined
-            ? Number(patch.consultationFeeBDT)
+            ? patch.consultationFeeBDT !== null &&
+              String(patch.consultationFeeBDT) !== '' &&
+              Number.isFinite(Number(patch.consultationFeeBDT))
+              ? Math.max(0, Number(patch.consultationFeeBDT))
+              : null
             : cur.consultationFeeBDT ?? null,
           patch.followUpFeeBDT !== undefined
-            ? Number(patch.followUpFeeBDT)
+            ? patch.followUpFeeBDT !== null &&
+              String(patch.followUpFeeBDT) !== '' &&
+              Number.isFinite(Number(patch.followUpFeeBDT))
+              ? Math.max(0, Number(patch.followUpFeeBDT))
+              : null
             : cur.followUpFeeBDT ?? null,
           patch.roomNumber !== undefined ? patch.roomNumber || null : cur.roomNumber || null,
           JSON.stringify(
@@ -704,7 +724,7 @@ export const pgOrgRepo = {
       LEFT JOIN (
         SELECT role, COUNT(*)::int AS cnt FROM users GROUP BY role
       ) u ON u.role = r.id
-      ORDER BY r.name ASC
+      ORDER BY r.is_system_role DESC, r.name ASC
     `);
     return res.rows.map((row) => ({
       id: row.id as UserRole,
@@ -717,9 +737,102 @@ export const pgOrgRepo = {
     }));
   },
 
+  async createRole(
+    input: {
+      id?: string;
+      name: string;
+      nameBn?: string;
+      description?: string;
+      permissions?: string[];
+    },
+    actor: User,
+    ipAddress: string
+  ): Promise<ClinicRoleDefinition> {
+    return withPgTransaction(async (client) => {
+      const cleanName = String(input.name || '').trim();
+      if (!cleanName || cleanName.length < 2) {
+        const err = new Error('Role name must be at least 2 characters') as Error & { statusCode?: number; code?: string };
+        err.statusCode = 400;
+        err.code = 'VALIDATION_ERROR';
+        throw err;
+      }
+
+      const rawSlug = (input.id || cleanName)
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 44);
+      const roleId = rawSlug || `role_${crypto.randomBytes(3).toString('hex')}`;
+
+      const dup = await client.query('SELECT id FROM clinic_roles WHERE id = $1 OR LOWER(name) = LOWER($2) LIMIT 1', [
+        roleId,
+        cleanName,
+      ]);
+      if (dup.rows.length > 0) {
+        const err = new Error(`A role with ID '${roleId}' or name '${cleanName}' already exists`) as Error & {
+          statusCode?: number;
+          code?: string;
+        };
+        err.statusCode = 409;
+        err.code = 'ROLE_EXISTS';
+        throw err;
+      }
+
+      const permissions = Array.isArray(input.permissions)
+        ? Array.from(new Set(input.permissions.map((p) => String(p).trim()).filter(Boolean)))
+        : [];
+
+      const res = await client.query(
+        `
+        INSERT INTO clinic_roles (id, name, name_bn, description, permissions, is_system_role, updated_at)
+        VALUES ($1, $2, $3, $4, $5::jsonb, FALSE, NOW())
+        RETURNING *
+        `,
+        [
+          roleId,
+          cleanName,
+          input.nameBn ? String(input.nameBn).trim() : null,
+          String(input.description || '').trim(),
+          JSON.stringify(permissions),
+        ]
+      );
+      const row = res.rows[0];
+
+      await pgLogSecurityEvent(
+        actor,
+        'PERMISSION_OVERRIDE',
+        `Created custom clinic role '${cleanName}' (${roleId}) with ${permissions.length} permission(s)`,
+        'success',
+        ipAddress,
+        'Clinical CRM Console',
+        client
+      );
+      await pgLogAuditEvent(
+        actor,
+        'ROLE_CREATED',
+        'role',
+        roleId,
+        `Created custom role ${cleanName}`,
+        ipAddress,
+        client
+      );
+
+      return {
+        id: row.id as UserRole,
+        name: String(row.name),
+        nameBn: row.name_bn ? String(row.name_bn) : undefined,
+        description: String(row.description || ''),
+        userCount: 0,
+        permissions: Array.isArray(row.permissions) ? (row.permissions as string[]) : [],
+        isSystemRole: false,
+      };
+    });
+  },
+
   async updateRole(
     id: string,
-    patch: { permissions?: string[]; description?: string },
+    patch: { name?: string; nameBn?: string; permissions?: string[]; description?: string },
     actor: User,
     ipAddress: string
   ): Promise<ClinicRoleDefinition | null> {
@@ -728,18 +841,28 @@ export const pgOrgRepo = {
       if (existing.rows.length === 0) return null;
       const cur = existing.rows[0];
 
+      const nextName = patch.name !== undefined ? String(patch.name).trim() || String(cur.name) : String(cur.name);
+      const nextNameBn =
+        patch.nameBn !== undefined ? (patch.nameBn ? String(patch.nameBn).trim() : null) : cur.name_bn;
+      const nextDescription = patch.description !== undefined ? String(patch.description).trim() : String(cur.description || '');
+      let nextPermissions = Array.isArray(patch.permissions)
+        ? Array.from(new Set(patch.permissions.map((p) => String(p).trim()).filter(Boolean)))
+        : Array.isArray(cur.permissions)
+        ? (cur.permissions as string[])
+        : [];
+
+      if (id === 'super_admin') {
+        nextPermissions = ['*'];
+      }
+
       const res = await client.query(
         `
         UPDATE clinic_roles
-        SET permissions = $2::jsonb, description = $3, updated_at = NOW()
+        SET name = $2, name_bn = $3, permissions = $4::jsonb, description = $5, updated_at = NOW()
         WHERE id = $1
         RETURNING *
         `,
-        [
-          id,
-          JSON.stringify(Array.isArray(patch.permissions) ? patch.permissions : cur.permissions || []),
-          patch.description !== undefined ? patch.description : cur.description || '',
-        ]
+        [id, nextName, nextNameBn, JSON.stringify(nextPermissions), nextDescription]
       );
 
       const cntRes = await client.query('SELECT COUNT(*)::int AS cnt FROM users WHERE role = $1', [id]);
@@ -747,7 +870,7 @@ export const pgOrgRepo = {
       await pgLogSecurityEvent(
         actor,
         'PERMISSION_OVERRIDE',
-        `Updated RBAC permission schema for role ${row.name}`,
+        `Updated RBAC permission schema for role ${row.name} (${nextPermissions.length} permissions)`,
         'success',
         ipAddress,
         'Clinical CRM Console',
@@ -773,6 +896,155 @@ export const pgOrgRepo = {
         isSystemRole: row.is_system_role !== false,
       };
     });
+  },
+
+  async deleteRole(id: string, actor: User, ipAddress: string): Promise<{ deleted: boolean; id: string } | null> {
+    return withPgTransaction(async (client) => {
+      const existing = await client.query('SELECT * FROM clinic_roles WHERE id = $1 FOR UPDATE', [id]);
+      if (existing.rows.length === 0) return null;
+      const row = existing.rows[0];
+
+      if (row.is_system_role !== false) {
+        const err = new Error(`System role '${row.name}' cannot be deleted`) as Error & {
+          statusCode?: number;
+          code?: string;
+        };
+        err.statusCode = 400;
+        err.code = 'SYSTEM_ROLE_PROTECTED';
+        throw err;
+      }
+
+      const cntRes = await client.query('SELECT COUNT(*)::int AS cnt FROM users WHERE role = $1', [id]);
+      const assignedCount = toNumber(cntRes.rows[0]?.cnt, 0);
+      if (assignedCount > 0) {
+        const err = new Error(
+          `Cannot delete '${row.name}' because ${assignedCount} staff account(s) are currently assigned to it. Reassign them first.`
+        ) as Error & { statusCode?: number; code?: string };
+        err.statusCode = 409;
+        err.code = 'ROLE_IN_USE';
+        throw err;
+      }
+
+      await client.query('DELETE FROM clinic_roles WHERE id = $1', [id]);
+
+      await pgLogSecurityEvent(
+        actor,
+        'PERMISSION_OVERRIDE',
+        `Deleted custom clinic role '${row.name}' (${id})`,
+        'success',
+        ipAddress,
+        'Clinical CRM Console',
+        client
+      );
+      await pgLogAuditEvent(
+        actor,
+        'ROLE_DELETED',
+        'role',
+        id,
+        `Deleted custom role ${row.name}`,
+        ipAddress,
+        client
+      );
+
+      return { deleted: true, id };
+    });
+  },
+
+  async getUserPermissionOverrides(userId: string): Promise<UserPermissionOverrides | null> {
+    const userRes = await pgQuery('SELECT * FROM users WHERE id = $1 LIMIT 1', [userId]);
+    if (userRes.rows.length === 0) return null;
+    const user = mapUserRow(userRes.rows[0]);
+
+    const [roleRes, ovRes, effectiveSet] = await Promise.all([
+      pgQuery<{ permissions: unknown }>('SELECT permissions FROM clinic_roles WHERE id = $1 LIMIT 1', [user.role]),
+      pgQuery<{ permission_code: string; effect: 'allow' | 'deny' }>(
+        'SELECT permission_code, effect FROM user_permission_overrides WHERE user_id = $1',
+        [userId]
+      ),
+      resolveEffectivePermissions(user),
+    ]);
+
+    const rolePermsRaw = roleRes.rows[0]?.permissions;
+    const rolePermissions = Array.isArray(rolePermsRaw) ? rolePermsRaw.map((p) => String(p)) : [];
+    const allow = ovRes.rows.filter((r) => r.effect === 'allow').map((r) => r.permission_code);
+    const deny = ovRes.rows.filter((r) => r.effect === 'deny').map((r) => r.permission_code);
+
+    return {
+      userId: user.id,
+      role: user.role,
+      rolePermissions,
+      allow,
+      deny,
+      effectivePermissions: Array.from(effectiveSet),
+    };
+  },
+
+  async setUserPermissionOverrides(
+    userId: string,
+    overrides: { allow?: string[]; deny?: string[]; reason?: string },
+    actor: User,
+    ipAddress: string
+  ): Promise<UserPermissionOverrides | null> {
+    const updatedUser = await withPgTransaction(async (client) => {
+      const userRes = await client.query('SELECT * FROM users WHERE id = $1 FOR UPDATE', [userId]);
+      if (userRes.rows.length === 0) return null;
+      const user = mapUserRow(userRes.rows[0]);
+
+      const allowSet = new Set((overrides.allow || []).map((p) => String(p).trim()).filter(Boolean));
+      const denySet = new Set((overrides.deny || []).map((p) => String(p).trim()).filter(Boolean));
+      // Deny takes precedence if the same key appeared in both
+      for (const d of denySet) {
+        allowSet.delete(d);
+      }
+
+      await client.query('DELETE FROM user_permission_overrides WHERE user_id = $1', [userId]);
+
+      const entries: Array<{ code: string; effect: 'allow' | 'deny' }> = [
+        ...Array.from(allowSet).map((code) => ({ code, effect: 'allow' as const })),
+        ...Array.from(denySet).map((code) => ({ code, effect: 'deny' as const })),
+      ];
+
+      for (const entry of entries) {
+        await client.query(
+          `
+          INSERT INTO user_permission_overrides (id, user_id, permission_code, effect, reason, granted_by, created_at, updated_at)
+          VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW())
+          `,
+          [
+            `upo-${crypto.randomBytes(6).toString('hex')}`,
+            userId,
+            entry.code,
+            entry.effect,
+            overrides.reason || 'Admin User Permission Override',
+            actor.id,
+          ]
+        );
+      }
+
+      await pgLogSecurityEvent(
+        actor,
+        'PERMISSION_OVERRIDE',
+        `Updated individual permission overrides for ${user.name} (+${allowSet.size} allow, -${denySet.size} deny)`,
+        'success',
+        ipAddress,
+        'Clinical CRM Console',
+        client
+      );
+      await pgLogAuditEvent(
+        actor,
+        'USER_PERMISSION_OVERRIDE',
+        'user',
+        userId,
+        `Updated custom permission overrides for ${user.name}`,
+        ipAddress,
+        client
+      );
+
+      return user;
+    });
+
+    if (!updatedUser) return null;
+    return this.getUserPermissionOverrides(userId);
   },
 
   async listRosters(filters: { branchId?: string; date?: string; role?: string }): Promise<StaffDutyRoster[]> {

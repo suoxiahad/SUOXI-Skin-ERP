@@ -19,19 +19,21 @@ import { z } from 'zod';
 import type { User } from '../../src/types/index.ts';
 import {
   canUserAccessBranch,
-  requireRoles,
+  hasPermissionCode,
+  requireAnyPermission,
   resolveAuthorizedBranchScope,
+  resolveEffectivePermissions,
 } from '../auth/rbacMiddleware.ts';
 import { isPostgresConfigured } from '../db/pgPool.ts';
 import { pgBillingPackageRepo } from '../repositories/pgBillingPackageRepo.ts';
 import {
   extractClientIp,
-  isDoctorOrAdmin,
   sendPgError,
   sendPgSuccess,
 } from '../repositories/pgHelpers.ts';
 import { pgOrgRepo } from '../repositories/pgOrgRepo.ts';
 import { pgPatientClinicalRepo } from '../repositories/pgPatientClinicalRepo.ts';
+import { pgCallCenterReferralsRepo } from '../repositories/pgCallCenterReferralsRepo.ts';
 
 export interface PgCoreRouterDeps {
   getCurrentUser: () => User;
@@ -137,9 +139,37 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
     }
   });
 
-  const adminOnly = requireRoles(['super_admin', 'admin_manager'], deps.getCurrentUser);
-  const billingRoles = requireRoles(['super_admin', 'admin_manager', 'cashier', 'receptionist'], deps.getCurrentUser);
-  const clinicalRoles = requireRoles(['super_admin', 'admin_manager', 'doctor', 'therapist'], deps.getCurrentUser);
+  const branchManageGuard = requireAnyPermission(['settings:update', 'settings:*'], deps.getCurrentUser);
+  const usersCreateGuard = requireAnyPermission(['users:create', 'users:*'], deps.getCurrentUser);
+  const usersUpdateGuard = requireAnyPermission(['users:update', 'users:*'], deps.getCurrentUser);
+  const rolesReadGuard = requireAnyPermission(
+    ['users:read', 'users:create', 'users:update', 'users:roles', 'users:*'],
+    deps.getCurrentUser
+  );
+  const rolesManageGuard = requireAnyPermission(['users:roles', 'users:*'], deps.getCurrentUser);
+  const securityLogsGuard = requireAnyPermission(['users:security', 'users:roles', 'users:*'], deps.getCurrentUser);
+  const packagesMasterCreateGuard = requireAnyPermission(['packages:create', 'packages:*'], deps.getCurrentUser);
+  const packageSellGuard = requireAnyPermission(
+    ['packages:create', 'billing:create', 'billing:*', 'packages:*'],
+    deps.getCurrentUser
+  );
+  const packagePaymentGuard = requireAnyPermission(
+    ['packages:payment', 'payments:create', 'billing:create', 'billing:*', 'packages:*'],
+    deps.getCurrentUser
+  );
+  const sessionDeductGuard = requireAnyPermission(
+    ['packages:deduct', 'sessions:create', 'sessions:update', 'sessions:*'],
+    deps.getCurrentUser
+  );
+  const billingWriteGuard = requireAnyPermission(
+    ['billing:create', 'payments:create', 'billing:*', 'invoices:*'],
+    deps.getCurrentUser
+  );
+  const invoiceVoidGuard = requireAnyPermission(['invoices:void', 'invoices:*', 'billing:*'], deps.getCurrentUser);
+  const dailyClosingGuard = requireAnyPermission(
+    ['daily_closing:manage', 'daily_closing:*', 'billing:read', 'billing:create', 'billing:*'],
+    deps.getCurrentUser
+  );
 
   const createBranchSchema = z.object({
     id: z.string().trim().min(2).max(80).optional(),
@@ -157,7 +187,7 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
     isActive: z.boolean().optional(),
   });
 
-  router.post('/api/v1/branches', adminOnly, async (req, res) => {
+  router.post('/api/v1/branches', branchManageGuard, async (req, res) => {
     try {
       const parsed = createBranchSchema.safeParse(req.body || {});
       if (!parsed.success) {
@@ -195,10 +225,10 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
     }
   };
 
-  router.put('/api/v1/branches/:id', adminOnly, handleUpdateBranch);
-  router.patch('/api/v1/branches/:id', adminOnly, handleUpdateBranch);
+  router.put('/api/v1/branches/:id', branchManageGuard, handleUpdateBranch);
+  router.patch('/api/v1/branches/:id', branchManageGuard, handleUpdateBranch);
 
-  router.post('/api/v1/branches/:id/toggle-status', adminOnly, async (req, res) => {
+  router.post('/api/v1/branches/:id/toggle-status', branchManageGuard, async (req, res) => {
     try {
       const updated = await pgOrgRepo.toggleBranchStatus(
         String(req.params.id),
@@ -212,7 +242,7 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
     }
   });
 
-  router.post('/api/v1/branches/:id/activate', adminOnly, async (req, res) => {
+  router.post('/api/v1/branches/:id/activate', branchManageGuard, async (req, res) => {
     try {
       const updated = await pgOrgRepo.setBranchStatus(
         String(req.params.id),
@@ -227,7 +257,7 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
     }
   });
 
-  router.post('/api/v1/branches/:id/deactivate', adminOnly, async (req, res) => {
+  router.post('/api/v1/branches/:id/deactivate', branchManageGuard, async (req, res) => {
     try {
       const updated = await pgOrgRepo.setBranchStatus(
         String(req.params.id),
@@ -242,7 +272,7 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
     }
   });
 
-  router.patch('/api/v1/branches/:id/status', adminOnly, async (req, res) => {
+  router.patch('/api/v1/branches/:id/status', branchManageGuard, async (req, res) => {
     try {
       if (typeof req.body?.isActive !== 'boolean') {
         return sendPgError(res, 400, 'BAD_REQUEST', 'isActive boolean is required');
@@ -283,7 +313,7 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
     }
   });
 
-  router.post('/api/v1/users', adminOnly, async (req, res) => {
+  router.post('/api/v1/users', usersCreateGuard, async (req, res) => {
     try {
       const body = req.body || {};
       if (!body.name || !body.email || !body.role || !body.phone) {
@@ -296,7 +326,7 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
     }
   });
 
-  router.put('/api/v1/users/:id', adminOnly, async (req, res) => {
+  router.put('/api/v1/users/:id', usersUpdateGuard, async (req, res) => {
     try {
       const updated = await pgOrgRepo.updateUser(
         String(req.params.id),
@@ -311,7 +341,7 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
     }
   });
 
-  router.post('/api/v1/users/:id/toggle-status', adminOnly, async (req, res) => {
+  router.post('/api/v1/users/:id/toggle-status', usersUpdateGuard, async (req, res) => {
     try {
       const { status, reason } = req.body || {};
       if (!['active', 'inactive', 'suspended'].includes(status)) {
@@ -331,7 +361,7 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
     }
   });
 
-  router.post('/api/v1/users/:id/reset-password', adminOnly, async (req, res) => {
+  router.post('/api/v1/users/:id/reset-password', usersUpdateGuard, async (req, res) => {
     try {
       const result = await pgOrgRepo.resetUserPassword(
         String(req.params.id),
@@ -351,7 +381,41 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
     }
   });
 
-  router.get('/api/v1/users-roles', adminOnly, async (_req, res) => {
+  router.get('/api/v1/users/:id/permissions', rolesManageGuard, async (req, res) => {
+    try {
+      const data = await pgOrgRepo.getUserPermissionOverrides(String(req.params.id));
+      if (!data) return sendPgError(res, 404, 'NOT_FOUND', 'User not found');
+      return sendPgSuccess(res, data);
+    } catch (err) {
+      return handlePgRouteError(res, err, 'Failed to load user permissions');
+    }
+  });
+
+  router.put('/api/v1/users/:id/permissions', rolesManageGuard, async (req, res) => {
+    try {
+      const schema = z.object({
+        allow: z.array(z.string()).default([]),
+        deny: z.array(z.string()).default([]),
+        reason: z.string().optional(),
+      });
+      const parsed = schema.safeParse(req.body || {});
+      if (!parsed.success) {
+        return sendPgError(res, 400, 'VALIDATION_ERROR', 'Invalid permission overrides payload', parsed.error.format());
+      }
+      const updated = await pgOrgRepo.setUserPermissionOverrides(
+        String(req.params.id),
+        parsed.data,
+        deps.getCurrentUser(),
+        extractClientIp(req.headers)
+      );
+      if (!updated) return sendPgError(res, 404, 'NOT_FOUND', 'User not found');
+      return sendPgSuccess(res, updated);
+    } catch (err) {
+      return handlePgRouteError(res, err, 'Failed to save user permissions');
+    }
+  });
+
+  router.get('/api/v1/users-roles', rolesReadGuard, async (_req, res) => {
     try {
       const roles = await pgOrgRepo.listRoles();
       return sendPgSuccess(res, roles);
@@ -360,7 +424,31 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
     }
   });
 
-  router.put('/api/v1/users-roles/:id', adminOnly, async (req, res) => {
+  router.post('/api/v1/users-roles', rolesManageGuard, async (req, res) => {
+    try {
+      const schema = z.object({
+        id: z.string().trim().min(2).max(44).optional(),
+        name: z.string().trim().min(2, 'Role name is required').max(80),
+        nameBn: z.string().trim().optional(),
+        description: z.string().trim().optional().default(''),
+        permissions: z.array(z.string()).default([]),
+      });
+      const parsed = schema.safeParse(req.body || {});
+      if (!parsed.success) {
+        return sendPgError(res, 400, 'VALIDATION_ERROR', parsed.error.issues[0]?.message || 'Invalid role payload', parsed.error.format());
+      }
+      const created = await pgOrgRepo.createRole(
+        parsed.data,
+        deps.getCurrentUser(),
+        extractClientIp(req.headers)
+      );
+      return sendPgSuccess(res, created, {}, 201);
+    } catch (err) {
+      return handlePgRouteError(res, err, 'Failed to create role');
+    }
+  });
+
+  router.put('/api/v1/users-roles/:id', rolesManageGuard, async (req, res) => {
     try {
       const updated = await pgOrgRepo.updateRole(
         String(req.params.id),
@@ -372,6 +460,20 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
       return sendPgSuccess(res, updated);
     } catch (err) {
       return handlePgRouteError(res, err, 'Failed to update role');
+    }
+  });
+
+  router.delete('/api/v1/users-roles/:id', rolesManageGuard, async (req, res) => {
+    try {
+      const deleted = await pgOrgRepo.deleteRole(
+        String(req.params.id),
+        deps.getCurrentUser(),
+        extractClientIp(req.headers)
+      );
+      if (!deleted) return sendPgError(res, 404, 'NOT_FOUND', 'Role not found');
+      return sendPgSuccess(res, deleted);
+    } catch (err) {
+      return handlePgRouteError(res, err, 'Failed to delete role');
     }
   });
 
@@ -406,7 +508,7 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
     }
   });
 
-  router.get('/api/v1/users-security-logs', adminOnly, async (req, res) => {
+  router.get('/api/v1/users-security-logs', securityLogsGuard, async (req, res) => {
     try {
       const { action, status, search } = req.query as Record<string, string>;
       const list = await pgOrgRepo.listSecurityLogs({ action, status, search });
@@ -445,12 +547,15 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
         return sendPgError(res, 403, 'FORBIDDEN', 'Cross-branch patient access denied');
       }
 
-      const [aptsRes, consultations, prescriptions, packages, invoices] = await Promise.all([
+      const [aptsRes, consultations, prescriptions, packages, packageDeductions, invoices, followUpTasks, documents] = await Promise.all([
         pgPatientClinicalRepo.listAppointments({ patientId: patient.id, limit: 200 }),
         pgPatientClinicalRepo.listConsultations(patient.id),
         pgPatientClinicalRepo.listPrescriptions(patient.id),
         pgBillingPackageRepo.listPackages(patient.id),
+        pgBillingPackageRepo.listPackageDeductionsByPatient(patient.id),
         pgBillingPackageRepo.listInvoices({ patientId: patient.id }),
+        pgCallCenterReferralsRepo.listCallTasksByPatient(patient.id),
+        pgPatientClinicalRepo.listMedicalDocuments({ patientId: patient.id }),
       ]);
 
       return sendPgSuccess(res, {
@@ -459,7 +564,10 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
         consultations,
         prescriptions,
         packages,
+        packageDeductions,
         invoices,
+        followUpTasks,
+        documents,
       });
     } catch (err) {
       return handlePgRouteError(res, err, 'Failed to load patient details');
@@ -683,12 +791,15 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
   router.post('/api/v1/consultations', async (req, res) => {
     try {
       const actor = deps.getCurrentUser();
-      if (!isDoctorOrAdmin(actor.role)) {
-        return sendPgError(res, 403, 'FORBIDDEN', 'Only doctors can create or finalize consultations');
+      const granted = Array.from(await resolveEffectivePermissions(actor));
+      if (!hasPermissionCode(granted, 'consultations:create')) {
+        return sendPgError(res, 403, 'FORBIDDEN', 'Missing consultations:create permission');
       }
       const schema = z.object({
         patientId: z.string(),
         appointmentId: z.string().optional(),
+        visitType: z.enum(['New', 'Follow-up', 'Procedure Review']).optional(),
+        previousPrescriptionId: z.string().optional(),
         chiefComplaints: z.string().min(3),
         examinationNotes: z.string().min(3),
         clinicalDiagnosis: z.string().min(2),
@@ -731,17 +842,20 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
   router.post('/api/v1/prescriptions', async (req, res) => {
     try {
       const actor = deps.getCurrentUser();
-      if (!isDoctorOrAdmin(actor.role)) {
+      const granted = Array.from(await resolveEffectivePermissions(actor));
+      if (!hasPermissionCode(granted, 'prescriptions:create')) {
         return sendPgError(
           res,
           403,
           'FORBIDDEN',
-          'Only a licensed doctor can create and finalize prescriptions'
+          'Missing prescriptions:create permission'
         );
       }
       const schema = z.object({
         patientId: z.string(),
         consultationId: z.string(),
+        visitType: z.enum(['New', 'Follow-up', 'Procedure Review']).optional(),
+        previousPrescriptionId: z.string().optional(),
         diagnosis: z.string(),
         chiefComplaints: z.string().optional(),
         pastHistory: z.string().optional(),
@@ -813,8 +927,9 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
   router.post('/api/v1/rx-protocols', async (req, res) => {
     try {
       const actor = deps.getCurrentUser();
-      if (!isDoctorOrAdmin(actor.role)) {
-        return sendPgError(res, 403, 'FORBIDDEN', 'Only doctors or super admins can manage Rx protocols');
+      const granted = Array.from(await resolveEffectivePermissions(actor));
+      if (!hasPermissionCode(granted, 'rx_protocols:create')) {
+        return sendPgError(res, 403, 'FORBIDDEN', 'Missing rx_protocols:create permission');
       }
       const parsed = rxProtocolSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -834,8 +949,9 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
   router.put('/api/v1/rx-protocols/:id', async (req, res) => {
     try {
       const actor = deps.getCurrentUser();
-      if (!isDoctorOrAdmin(actor.role)) {
-        return sendPgError(res, 403, 'FORBIDDEN', 'Only doctors or super admins can update Rx protocols');
+      const granted = Array.from(await resolveEffectivePermissions(actor));
+      if (!hasPermissionCode(granted, 'rx_protocols:create')) {
+        return sendPgError(res, 403, 'FORBIDDEN', 'Missing rx_protocols:create permission');
       }
       const parsed = rxProtocolSchema.partial().safeParse(req.body);
       if (!parsed.success) {
@@ -857,8 +973,9 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
   router.delete('/api/v1/rx-protocols/:id', async (req, res) => {
     try {
       const actor = deps.getCurrentUser();
-      if (!isDoctorOrAdmin(actor.role)) {
-        return sendPgError(res, 403, 'FORBIDDEN', 'Only doctors or super admins can delete Rx protocols');
+      const granted = Array.from(await resolveEffectivePermissions(actor));
+      if (!hasPermissionCode(granted, 'rx_protocols:create')) {
+        return sendPgError(res, 403, 'FORBIDDEN', 'Missing rx_protocols:create permission');
       }
       const deleted = await pgPatientClinicalRepo.deleteRxProtocol(
         String(req.params.id),
@@ -922,7 +1039,7 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
     }
   });
 
-  router.post('/api/v1/packages/master', adminOnly, async (req, res) => {
+  router.post('/api/v1/packages/master', packagesMasterCreateGuard, async (req, res) => {
     try {
       const body = req.body || {};
       if (!body.name || !body.totalSessions || !body.packagePriceBDT) {
@@ -944,7 +1061,7 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
     }
   });
 
-  router.post('/api/v1/packages', billingRoles, async (req, res) => {
+  router.post('/api/v1/packages', packageSellGuard, async (req, res) => {
     try {
       const body = req.body || {};
       if (!body.patientId || !body.patientName || !body.packageName || !body.totalSessions) {
@@ -961,7 +1078,7 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
     }
   });
 
-  router.post('/api/v1/packages/:id/payments', billingRoles, deps.checkIdempotency, async (req, res) => {
+  router.post('/api/v1/packages/:id/payments', packagePaymentGuard, deps.checkIdempotency, async (req, res) => {
     try {
       const schema = z.object({
         amountBDT: z.number().positive('Payment amount must be greater than zero'),
@@ -985,7 +1102,7 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
     }
   });
 
-  router.post('/api/v1/packages/deduct-session', clinicalRoles, deps.checkIdempotency, async (req, res) => {
+  router.post('/api/v1/packages/deduct-session', sessionDeductGuard, deps.checkIdempotency, async (req, res) => {
     try {
       const actor = deps.getCurrentUser();
       const schema = z.object({
@@ -993,6 +1110,8 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
         treatmentNotes: z.string().min(3),
         machineSettings: z.string().optional(),
         therapistName: z.string().default(actor.name),
+        nextSessionDate: z.string().optional(),
+        nextSessionNotes: z.string().optional(),
       });
       const parsed = schema.safeParse(req.body);
       if (!parsed.success) {
@@ -1033,7 +1152,7 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
     }
   });
 
-  router.post('/api/v1/invoices', billingRoles, deps.checkIdempotency, async (req, res) => {
+  router.post('/api/v1/invoices', billingWriteGuard, deps.checkIdempotency, async (req, res) => {
     try {
       const actor = deps.getCurrentUser();
       const schema = z.object({
@@ -1072,7 +1191,7 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
     }
   });
 
-  router.post('/api/v1/invoices/:id/payments', billingRoles, deps.checkIdempotency, async (req, res) => {
+  router.post('/api/v1/invoices/:id/payments', billingWriteGuard, deps.checkIdempotency, async (req, res) => {
     try {
       const schema = z.object({
         amountBDT: z.number().positive('Payment amount must be greater than zero'),
@@ -1096,7 +1215,7 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
     }
   });
 
-  router.post('/api/v1/invoices/:id/void', adminOnly, async (req, res) => {
+  router.post('/api/v1/invoices/:id/void', invoiceVoidGuard, async (req, res) => {
     try {
       const schema = z.object({
         reason: z.string().min(5, 'Reason for voiding must be at least 5 characters'),
@@ -1123,7 +1242,7 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
     }
   });
 
-  router.get('/api/v1/daily-closings', billingRoles, async (req, res) => {
+  router.get('/api/v1/daily-closings', dailyClosingGuard, async (req, res) => {
     try {
       const actor = deps.getCurrentUser();
       const scope = await resolveAuthorizedBranchScope(actor, req.query.branchId as string);
@@ -1137,7 +1256,7 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
     }
   });
 
-  router.post('/api/v1/daily-closings', billingRoles, async (req, res) => {
+  router.post('/api/v1/daily-closings', dailyClosingGuard, async (req, res) => {
     try {
       const body = req.body || {};
       if (!body.closingDate) {

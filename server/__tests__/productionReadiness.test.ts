@@ -55,6 +55,7 @@ import { pgBillingPackageRepo } from '../repositories/pgBillingPackageRepo.ts';
 import { pgCallCenterReferralsRepo } from '../repositories/pgCallCenterReferralsRepo.ts';
 import { pgClinicStoreRepo } from '../repositories/pgClinicStoreRepo.ts';
 import { pgInventoryRepo } from '../repositories/pgInventoryRepo.ts';
+import { pgPatientClinicalRepo } from '../repositories/pgPatientClinicalRepo.ts';
 import {
   pgEnqueueNotification,
   pgGenerateReport,
@@ -275,20 +276,21 @@ async function main() {
   setPgPoolOverride(createPGlitePool(pgDb));
 
   // 1. Clean-database migrations + idempotency + checksum verification
-  await test('1. Clean PostgreSQL migrations (0001 -> 0005) & idempotency', async () => {
+  await test('1. Clean PostgreSQL migrations (0001 -> 0006) & idempotency', async () => {
     const first = await runPgMigrations({ silent: true, useAdvisoryLock: false });
-    assert.equal(first.applied.length, 5, `Expected 5 migrations applied, got ${first.applied.join(',')}`);
+    assert.equal(first.applied.length, 6, `Expected 6 migrations applied, got ${first.applied.join(',')}`);
     assert.deepEqual(first.applied, [
       '0001_initial_schema.sql',
       '0002_referrals_and_ops_columns.sql',
       '0003_complete_erp_modules_and_integrity.sql',
       '0004_staff_employee_id.sql',
       '0005_clinic_store_module.sql',
+      '0006_followup_continuity_and_session_dates.sql',
     ]);
 
     const second = await runPgMigrations({ silent: true, useAdvisoryLock: false });
     assert.equal(second.applied.length, 0);
-    assert.equal(second.skipped.length, 5);
+    assert.equal(second.skipped.length, 6);
 
     const status = await getMigrationStatus();
     assert.equal(status.every((s) => s.status === 'applied'), true);
@@ -296,7 +298,7 @@ async function main() {
     const health = await checkPgHealth();
     assert.equal(health.ok, true);
     assert.equal(health.schemaReady, true);
-    assert.equal(health.migrationsApplied, 5);
+    assert.equal(health.migrationsApplied, 6);
   });
 
   await test('2. Migration checksum tampering detection rejects modified applied migrations', async () => {
@@ -1224,6 +1226,118 @@ async function main() {
       } finally {
         process.env.NODE_ENV = prevEnv;
       }
+    });
+
+    await test('15. Follow-up Rx continuity, Therapist nextSessionDate CRM sync & Call-to-Appointment conversion', async () => {
+      const doctorActor = {
+        id: 'usr-101',
+        name: 'Dr. Nusrat Jahan',
+        email: 'doctor@suoxiclinic.com',
+        phone: '+8801711000101',
+        role: 'doctor' as const,
+        branchId: INITIAL_SHANTINAGAR_BRANCH.id,
+        branchName: INITIAL_SHANTINAGAR_BRANCH.name,
+        status: 'active' as const,
+        createdAt: new Date().toISOString(),
+      };
+      const patient = await pgPatientClinicalRepo.createPatient(
+        {
+          name: 'Nadia Islam',
+          phone: '+8801711889900',
+          gender: 'female',
+          age: 29,
+          branchId: INITIAL_SHANTINAGAR_BRANCH.id,
+          skinType: 'combination',
+        },
+        doctorActor,
+        '127.0.0.1'
+      );
+
+      const c1 = await pgPatientClinicalRepo.createConsultation(
+        {
+          patientId: patient.id,
+          visitType: 'New',
+          chiefComplaints: 'Melasma & uneven pigmentation',
+          examinationNotes: 'Fitzpatrick IV, epidermal melasma',
+          clinicalDiagnosis: 'Melasma',
+          recommendedProcedures: ['Laser Toning'],
+          nextSessionDate: '2026-12-10',
+          nextSessionNotes: 'Post-care review',
+        },
+        doctorActor,
+        '127.0.0.1'
+      );
+      assert.equal(c1.visitType, 'New');
+
+      const rx1 = await pgPatientClinicalRepo.createPrescription(
+        {
+          patientId: patient.id,
+          consultationId: c1.id,
+          visitType: 'New',
+          diagnosis: 'Melasma',
+          recommendedProcedures: ['Laser Toning'],
+          nextSessionDate: '2026-12-10',
+          language: 'both',
+          medicines: [
+            {
+              name: 'Azelaic Gel 15%',
+              form: 'Gel',
+              dosage: 'Night',
+              duration: '30 days',
+              instructions: 'Thin layer at night',
+            },
+          ],
+          lifestyleGuidance: {
+            waterIntakeLiters: 2.5,
+            sunProtectionInstructions: 'SPF 50+ q3h',
+            sunProtectionInstructionsBn: 'SPF 50+',
+            recommendedFoods: ['Citrus'],
+            recommendedFoodsBn: [],
+            prohibitedFoods: ['Sugary drinks'],
+            prohibitedFoodsBn: [],
+            lifestylePrecautions: ['Avoid direct sun'],
+            lifestylePrecautionsBn: [],
+            skincareRoutineMorning: ['Sunscreen'],
+            skincareRoutineEvening: ['Cleanser'],
+          },
+        },
+        doctorActor,
+        '127.0.0.1'
+      );
+      assert.equal(rx1.visitType, 'New');
+
+      // Follow-up Rx linked to previousPrescriptionId
+      const c2 = await pgPatientClinicalRepo.createConsultation(
+        {
+          patientId: patient.id,
+          visitType: 'Follow-up',
+          previousPrescriptionId: rx1.id,
+          chiefComplaints: 'Follow-up after 2 weeks',
+          examinationNotes: 'Pigmentation lightening',
+          clinicalDiagnosis: 'Melasma (Improving)',
+          recommendedProcedures: ['Laser Toning'],
+          nextSessionDate: '2026-12-24',
+        },
+        doctorActor,
+        '127.0.0.1'
+      );
+      assert.equal(c2.visitType, 'Follow-up');
+      assert.equal(c2.previousPrescriptionId, rx1.id);
+
+      // Verify auto-generated CRM Follow-up tasks exist and convert one to a confirmed appointment
+      const calls = await pgCallCenterReferralsRepo.listCallTasksByPatient(patient.id);
+      assert.equal(calls.length >= 2, true, 'Expected doctor follow-up dates to auto-sync to CRM Follow-up');
+      const taskToBook = calls.find((t) => t.nextFollowupDate === '2026-12-24' || t.appointmentDate === '2026-12-24');
+      assert.ok(taskToBook, 'Expected 2026-12-24 follow-up task');
+
+      const booked = await pgCallCenterReferralsRepo.bookAppointmentFromCallTask(
+        taskToBook.id,
+        { appointmentDate: '2026-12-24', appointmentTime: '15:00' },
+        doctorActor,
+        '127.0.0.1'
+      );
+      assert.ok(booked?.appointmentId, 'Expected follow-up conversion to create confirmed appointment');
+      assert.equal(booked?.task.callStatus, 'confirmed');
     });
   } finally {
     await new Promise<void>((resolve) => httpServer.close(() => resolve()));

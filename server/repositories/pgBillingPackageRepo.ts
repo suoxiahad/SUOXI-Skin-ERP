@@ -30,6 +30,7 @@ import {
   toIsoString,
   toNumber,
 } from './pgHelpers.ts';
+import { upsertAutoFollowupTaskPg } from './pgCallCenterReferralsRepo.ts';
 
 function mapMasterPackageRow(row: Record<string, unknown>): MasterPackage {
   return {
@@ -131,6 +132,8 @@ function mapDeductionRow(row: Record<string, unknown>): PackageDeduction {
     therapistName: String(row.therapist_name),
     treatmentNotes: String(row.treatment_notes || ''),
     machineSettings: row.machine_settings ? String(row.machine_settings) : undefined,
+    nextSessionDate: row.next_session_date ? toDateOnly(row.next_session_date) : undefined,
+    nextSessionNotes: row.next_session_notes ? String(row.next_session_notes) : undefined,
   };
 }
 
@@ -255,6 +258,14 @@ export const pgBillingPackageRepo = {
           [packageId]
         )
       : await pgQuery('SELECT * FROM package_deductions ORDER BY deducted_at DESC');
+    return res.rows.map(mapDeductionRow);
+  },
+
+  async listPackageDeductionsByPatient(patientId: string): Promise<PackageDeduction[]> {
+    const res = await pgQuery(
+      'SELECT * FROM package_deductions WHERE patient_id = $1 ORDER BY deducted_at DESC',
+      [patientId]
+    );
     return res.rows.map(mapDeductionRow);
   },
 
@@ -597,6 +608,8 @@ export const pgBillingPackageRepo = {
       treatmentNotes: string;
       machineSettings?: string;
       therapistName: string;
+      nextSessionDate?: string;
+      nextSessionNotes?: string;
     },
     actor: User,
     ipAddress: string
@@ -679,14 +692,20 @@ export const pgBillingPackageRepo = {
         [rawPkg.id, newCompleted, newRemaining, newStatus]
       );
 
+      const cleanNextDate =
+        input.nextSessionDate && /^\d{4}-\d{2}-\d{2}$/.test(input.nextSessionDate.trim())
+          ? input.nextSessionDate.trim()
+          : null;
+
       const dedId = `ded-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
       const dedRes = await client.query(
         `
         INSERT INTO package_deductions (
           id, package_id, patient_id, session_number, deducted_at,
-          therapist_id, therapist_name, treatment_notes, machine_settings
+          therapist_id, therapist_name, treatment_notes, machine_settings,
+          next_session_date, next_session_notes
         )
-        VALUES ($1, $2, $3, $4, NOW(), $5, $6, $7, $8)
+        VALUES ($1, $2, $3, $4, NOW(), $5, $6, $7, $8, $9::date, $10)
         RETURNING *
         `,
         [
@@ -698,6 +717,8 @@ export const pgBillingPackageRepo = {
           input.therapistName || actor.name,
           input.treatmentNotes,
           input.machineSettings || null,
+          cleanNextDate,
+          input.nextSessionNotes || null,
         ]
       );
 
@@ -706,6 +727,29 @@ export const pgBillingPackageRepo = {
         mapRawPackageRow(updatedPkgRes.rows[0]),
         financial.paidAmountBDT || 0
       );
+
+      if (cleanNextDate) {
+        const ptRes = await client.query('SELECT phone, branch_id FROM patients WHERE id = $1 LIMIT 1', [
+          rawPkg.patientId,
+        ]);
+        const patientPhone = String(ptRes.rows[0]?.phone || '');
+        const branchId = ptRes.rows[0]?.branch_id ? String(ptRes.rows[0].branch_id) : actor.branchId;
+        await upsertAutoFollowupTaskPg(client, {
+          patientId: rawPkg.patientId,
+          patientName: rawPkg.patientName,
+          patientPhone,
+          branchId,
+          doctorName: input.therapistName || actor.name,
+          serviceName: `${rawPkg.packageName} (Session #${nextSessionNumber + 1})`,
+          targetDate: cleanNextDate,
+          followupPurpose: newRemaining > 0 ? 'Package Session Reminder' : 'Treatment Post-Care Follow-up',
+          notes:
+            input.nextSessionNotes ||
+            `Session #${nextSessionNumber} completed (${input.treatmentNotes.slice(0, 80)})`,
+          sourceType: 'package_session',
+          sourceId: deduction.id,
+        });
+      }
 
       await pgLogAuditEvent(
         actor,

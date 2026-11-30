@@ -654,6 +654,19 @@ export const pgOpsSettingsRepo = {
   },
 
   async createSmsTemplate(input: Partial<SmsTemplate>): Promise<SmsTemplate> {
+    const name = String(input.name || '').trim();
+    const content = String(input.content || '').trim();
+    if (!name || !content) {
+      throw Object.assign(new Error('Template name and message content are required'), {
+        statusCode: 400,
+        code: 'SMS_TEMPLATE_VALIDATION_FAILED',
+      });
+    }
+    const extractedVars = Array.from(
+      new Set((content.match(/\{\{\s*[a-zA-Z0-9_]+\s*\}\}/g) || []).map((v) => v.replace(/\s+/g, '')))
+    );
+    const variables = Array.isArray(input.variables) && input.variables.length > 0 ? input.variables : extractedVars;
+
     const id = `tmpl-sms-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
     const res = await pgQuery(
       `
@@ -663,12 +676,12 @@ export const pgOpsSettingsRepo = {
       `,
       [
         id,
-        input.name || 'New Template',
+        name,
         input.category || 'general',
         input.type || 'text',
         input.label || 'transactional',
-        input.content || '',
-        JSON.stringify(input.variables || []),
+        content,
+        JSON.stringify(variables),
       ]
     );
     return mapSmsTemplateRow(res.rows[0] as Record<string, unknown>);
@@ -679,6 +692,24 @@ export const pgOpsSettingsRepo = {
     if (curRes.rowCount === 0) return null;
     const cur = mapSmsTemplateRow(curRes.rows[0] as Record<string, unknown>);
 
+    const nextName = patch.name !== undefined ? String(patch.name).trim() : cur.name;
+    const nextContent = patch.content !== undefined ? String(patch.content).trim() : cur.content;
+    if (!nextName || !nextContent) {
+      throw Object.assign(new Error('Template name and message content cannot be empty'), {
+        statusCode: 400,
+        code: 'SMS_TEMPLATE_VALIDATION_FAILED',
+      });
+    }
+
+    const nextVariables =
+      patch.variables !== undefined
+        ? patch.variables
+        : patch.content !== undefined
+        ? Array.from(
+            new Set((nextContent.match(/\{\{\s*[a-zA-Z0-9_]+\s*\}\}/g) || []).map((v) => v.replace(/\s+/g, '')))
+          )
+        : cur.variables;
+
     const upd = await pgQuery(
       `
       UPDATE sms_templates
@@ -688,15 +719,20 @@ export const pgOpsSettingsRepo = {
       `,
       [
         id,
-        patch.name ?? cur.name,
+        nextName,
         patch.category ?? cur.category,
         patch.type ?? cur.type,
         patch.label ?? cur.label,
-        patch.content ?? cur.content,
-        JSON.stringify(patch.variables ?? cur.variables),
+        nextContent,
+        JSON.stringify(nextVariables),
       ]
     );
     return mapSmsTemplateRow(upd.rows[0] as Record<string, unknown>);
+  },
+
+  async deleteSmsTemplate(id: string): Promise<boolean> {
+    const res = await pgQuery('DELETE FROM sms_templates WHERE id = $1 RETURNING id', [id]);
+    return (res.rowCount ?? 0) > 0;
   },
 
   // ===========================================================================

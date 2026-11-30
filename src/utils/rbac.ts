@@ -5,7 +5,7 @@
 
 import type { User, UserRole } from '../types/index.ts';
 
-export const CLIENT_ROLE_DEFAULT_PERMISSIONS: Record<UserRole, string[]> = {
+export const CLIENT_ROLE_DEFAULT_PERMISSIONS: Record<string, string[]> = {
   super_admin: ['*'],
   admin_manager: [
     'patients:*',
@@ -27,8 +27,12 @@ export const CLIENT_ROLE_DEFAULT_PERMISSIONS: Record<UserRole, string[]> = {
     'notifications:*',
     'reports:*',
     'users:read',
+    'users:create',
     'users:update',
+    'users:roles',
+    'users:security',
     'settings:read',
+    'settings:update',
     'audit:read',
     'files:*',
     'portal_accounts:*',
@@ -119,7 +123,7 @@ export const CLIENT_ROLE_DEFAULT_PERMISSIONS: Record<UserRole, string[]> = {
 export function getEffectivePermissions(user: User | null | undefined): string[] {
   if (!user) return [];
   if (user.role === 'super_admin') return ['*'];
-  if (Array.isArray(user.permissions) && user.permissions.length > 0) {
+  if (Array.isArray(user.permissions)) {
     return user.permissions;
   }
   return CLIENT_ROLE_DEFAULT_PERMISSIONS[user.role] || [];
@@ -147,11 +151,7 @@ export function canAccessView(user: User | null | undefined, viewId: string): bo
 
   switch (viewId) {
     case 'dashboard':
-      return (
-        user.role !== 'patient' &&
-        hasPermission(user, 'reports:read') &&
-        hasAnyPermission(user, ['appointments:read', 'billing:read', 'consultations:read'])
-      );
+      return user.role !== 'patient' && hasAnyPermission(user, ['reports:read', 'reports:*']);
 
     case 'reception-checkin':
     case 'reception':
@@ -159,10 +159,10 @@ export function canAccessView(user: User | null | undefined, viewId: string): bo
 
     case 'appointments':
     case 'calendar':
-      return hasPermission(user, 'appointments:read');
+      return hasAnyPermission(user, ['appointments:read', 'appointments:create', 'appointments:update']);
 
     case 'call-center':
-      return hasAnyPermission(user, ['call_center:read', 'call_center:*']);
+      return hasAnyPermission(user, ['call_center:read', 'call_center:update', 'call_center:*']);
 
     case 'patients':
       return hasPermission(user, 'patients:read');
@@ -171,7 +171,7 @@ export function canAccessView(user: User | null | undefined, viewId: string): bo
     case 'treatment-list':
     case 'guidance':
     case 'lifestyle':
-      return hasPermission(user, 'catalog:read');
+      return hasAnyPermission(user, ['catalog:read', 'catalog:create', 'catalog:*']);
 
     case 'add-treatment':
     case 'add-category':
@@ -180,7 +180,7 @@ export function canAccessView(user: User | null | undefined, viewId: string): bo
     case 'sessions':
     case 'packages':
     case 'package-list':
-      return hasAnyPermission(user, ['packages:read', 'packages:*', 'sessions:*']);
+      return hasAnyPermission(user, ['packages:read', 'packages:create', 'packages:*', 'sessions:*']);
 
     case 'patient-sessions':
       return hasAnyPermission(user, ['sessions:*', 'sessions:create', 'sessions:update', 'packages:deduct']);
@@ -199,7 +199,7 @@ export function canAccessView(user: User | null | undefined, viewId: string): bo
 
     case 'medical-documents':
     case 'documents':
-      return hasAnyPermission(user, ['files:read', 'files:*']);
+      return hasAnyPermission(user, ['files:read', 'files:upload', 'files:*']);
 
     case 'rx-protocols':
       return hasAnyPermission(user, ['rx_protocols:*', 'rx_protocols:read', 'rx_protocols:create']);
@@ -209,11 +209,18 @@ export function canAccessView(user: User | null | undefined, viewId: string): bo
     case 'billing-closing':
     case 'billing-sales-report':
     case 'sales-report':
-      return hasAnyPermission(user, ['billing:*', 'billing:create', 'daily_closing:*']);
+      return hasAnyPermission(user, [
+        'billing:*',
+        'billing:read',
+        'billing:create',
+        'payments:create',
+        'daily_closing:manage',
+        'daily_closing:*',
+      ]);
 
     case 'billing-invoices':
     case 'invoices':
-      return hasAnyPermission(user, ['invoices:read', 'invoices:*', 'billing:*']);
+      return hasAnyPermission(user, ['invoices:read', 'invoices:void', 'invoices:*', 'billing:*']);
 
     case 'inventory-stock':
     case 'inventory':
@@ -223,7 +230,15 @@ export function canAccessView(user: User | null | undefined, viewId: string): bo
     case 'inventory-purchases':
     case 'inventory-adjustments':
     case 'inventory-suppliers':
-      return hasAnyPermission(user, ['inventory:*', 'suppliers:*', 'purchase_orders:*']);
+      return hasAnyPermission(user, [
+        'inventory:create',
+        'inventory:adjust',
+        'inventory:*',
+        'suppliers:manage',
+        'suppliers:*',
+        'purchase_orders:manage',
+        'purchase_orders:*',
+      ]);
 
     case 'store-stock':
     case 'store':
@@ -250,16 +265,25 @@ export function canAccessView(user: User | null | undefined, viewId: string): bo
       return hasAnyPermission(user, ['referrals:payout', 'referrals:*']);
 
     case 'integration-sms':
-      return hasAnyPermission(user, ['notifications:read', 'notifications:send', 'notifications:*']);
+      return hasAnyPermission(user, [
+        'notifications:read',
+        'notifications:send',
+        'notifications:manage',
+        'notifications:*',
+      ]);
 
     case 'integration-email':
-      return hasPermission(user, 'notifications:*');
+      return hasAnyPermission(user, ['notifications:manage', 'notifications:*']);
 
     case 'users-staff':
     case 'users':
+      return hasAnyPermission(user, ['users:read', 'users:create', 'users:update', 'users:roles', 'users:*']);
+
     case 'users-roles':
+      return hasAnyPermission(user, ['users:roles', 'users:read', 'users:update', 'users:*']);
+
     case 'users-security':
-      return hasAnyPermission(user, ['users:read', 'users:update', 'users:*']);
+      return hasAnyPermission(user, ['users:security', 'users:roles', 'users:read', 'users:update', 'users:*']);
 
     case 'users-doctors':
       return hasAnyPermission(user, ['users:read', 'users:*', 'consultations:*']);
@@ -274,7 +298,7 @@ export function canAccessView(user: User | null | undefined, viewId: string): bo
     case 'settings-backup':
     case 'settings':
     case 'audit':
-      return hasAnyPermission(user, ['settings:read', 'settings:*', 'audit:read']);
+      return hasAnyPermission(user, ['settings:read', 'settings:update', 'settings:*', 'audit:read']);
 
     case 'portal':
       return user.role === 'patient' || hasAnyPermission(user, ['portal_accounts:*', 'portal_accounts:read']);
@@ -319,27 +343,58 @@ export function canAccessRouteState(
 
 export function getDefaultHomePathForUser(user: User | null | undefined): string {
   if (!user) return '/login';
-  switch (user.role) {
-    case 'super_admin':
-    case 'admin_manager':
-      return '/dashboard';
-    case 'doctor':
-      return '/consultation/desk';
-    case 'receptionist':
-      return '/crm/reception';
-    case 'therapist':
-      return '/packages/sessions';
-    case 'cashier':
-      return '/billing/counter';
-    case 'inventory_manager':
-      return '/inventory/stock';
-    case 'call_center':
-      return '/crm/followups';
-    case 'patient':
-      return '/portal';
-    default:
-      return '/crm/appointments';
+  if (user.role === 'patient') return '/portal';
+
+  const preferredByRole: Record<string, string> = {
+    super_admin: '/dashboard',
+    admin_manager: '/dashboard',
+    doctor: '/consultation/desk',
+    receptionist: '/crm/reception',
+    therapist: '/packages/sessions',
+    cashier: '/billing/counter',
+    inventory_manager: '/inventory/stock',
+    call_center: '/crm/followups',
+  };
+
+  const preferred = preferredByRole[user.role];
+  if (preferred) {
+    const viewMap: Record<string, string> = {
+      '/dashboard': 'dashboard',
+      '/consultation/desk': 'consultation-desk',
+      '/crm/reception': 'reception-checkin',
+      '/packages/sessions': 'patient-sessions',
+      '/billing/counter': 'billing-counter',
+      '/inventory/stock': 'inventory-stock',
+      '/crm/followups': 'call-center',
+    };
+    if (canAccessView(user, viewMap[preferred] || 'dashboard')) {
+      return preferred;
+    }
   }
+
+  const fallbackCandidates: Array<{ view: string; path: string }> = [
+    { view: 'dashboard', path: '/dashboard' },
+    { view: 'appointments', path: '/crm/appointments' },
+    { view: 'patients', path: '/patients' },
+    { view: 'consultation-desk', path: '/consultation/desk' },
+    { view: 'patient-sessions', path: '/packages/sessions' },
+    { view: 'billing-counter', path: '/billing/counter' },
+    { view: 'inventory-stock', path: '/inventory/stock' },
+    { view: 'store-requisitions', path: '/store/requisitions' },
+    { view: 'store-stock', path: '/store/stock' },
+    { view: 'call-center', path: '/crm/followups' },
+    { view: 'referrals-directory', path: '/referrals/directory' },
+    { view: 'users-staff', path: '/users/staff' },
+    { view: 'settings-general', path: '/settings/general' },
+  ];
+
+  for (const candidate of fallbackCandidates) {
+    if (canAccessView(user, candidate.view)) {
+      return candidate.path;
+    }
+  }
+
+  return '/crm/appointments';
 }
 
 export function canSearchPatients(user: User | null | undefined): boolean {

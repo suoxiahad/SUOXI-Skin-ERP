@@ -25,6 +25,7 @@ import {
   toIsoString,
   toNumber,
 } from './pgHelpers.ts';
+import { upsertAutoFollowupTaskPg } from './pgCallCenterReferralsRepo.ts';
 
 export function mapPatientRow(row: Record<string, unknown>): Patient {
   return {
@@ -110,6 +111,8 @@ function mapConsultationRow(row: Record<string, unknown>): Consultation {
     doctorId: String(row.doctor_id),
     doctorName: String(row.doctor_name),
     appointmentId: row.appointment_id ? String(row.appointment_id) : undefined,
+    visitType: (row.visit_type as Consultation['visitType']) || 'New',
+    previousPrescriptionId: row.previous_prescription_id ? String(row.previous_prescription_id) : undefined,
     consultationDate: toDateOnly(row.consultation_date),
     chiefComplaints: String(row.chief_complaints || ''),
     examinationNotes: String(row.examination_notes || ''),
@@ -154,6 +157,8 @@ function mapPrescriptionRow(row: Record<string, unknown>): Prescription {
     medicines: Array.isArray(row.medicines) ? (row.medicines as Prescription['medicines']) : [],
     lifestyleGuidance: row.lifestyle_guidance as Prescription['lifestyleGuidance'],
     nextSessionDate: row.next_session_date ? toDateOnly(row.next_session_date) : undefined,
+    visitType: (row.visit_type as Prescription['visitType']) || 'New',
+    previousPrescriptionId: row.previous_prescription_id ? String(row.previous_prescription_id) : undefined,
     version: toNumber(row.version, 1),
     isFinalized: row.is_finalized !== false,
     language: (row.language as Prescription['language']) || 'both',
@@ -784,6 +789,8 @@ export const pgPatientClinicalRepo = {
     data: {
       patientId: string;
       appointmentId?: string;
+      visitType?: 'New' | 'Follow-up' | 'Procedure Review';
+      previousPrescriptionId?: string;
       chiefComplaints: string;
       examinationNotes: string;
       clinicalDiagnosis: string;
@@ -808,14 +815,16 @@ export const pgPatientClinicalRepo = {
         `
         INSERT INTO consultations (
           id, patient_id, patient_name, doctor_id, doctor_name, appointment_id,
+          visit_type, previous_prescription_id,
           consultation_date, chief_complaints, examination_notes, clinical_diagnosis,
           skin_analysis, recommended_procedures, next_session_date, next_session_notes,
           created_at
         )
         VALUES (
           $1, $2, $3, $4, $5, $6,
-          NOW(), $7, $8, $9,
-          $10::jsonb, $11::jsonb, $12, $13,
+          $7, $8,
+          NOW(), $9, $10, $11,
+          $12::jsonb, $13::jsonb, $14, $15,
           NOW()
         )
         RETURNING *
@@ -827,6 +836,8 @@ export const pgPatientClinicalRepo = {
           actor.id,
           actor.name,
           data.appointmentId || null,
+          data.visitType || 'New',
+          data.previousPrescriptionId || null,
           data.chiefComplaints,
           data.examinationNotes,
           data.clinicalDiagnosis,
@@ -845,6 +856,26 @@ export const pgPatientClinicalRepo = {
       }
 
       const created = mapConsultationRow(res.rows[0]);
+
+      if (created.nextSessionDate) {
+        await upsertAutoFollowupTaskPg(client, {
+          patientId: pt.id,
+          patientName: pt.name,
+          patientPhone: pt.phone,
+          branchId: pt.branchId || actor.branchId,
+          doctorName: actor.name,
+          serviceName:
+            (created.recommendedProcedures && created.recommendedProcedures.length > 0
+              ? created.recommendedProcedures[0]
+              : created.clinicalDiagnosis) || 'Doctor Follow-up',
+          targetDate: created.nextSessionDate,
+          followupPurpose: 'Treatment Post-Care Follow-up',
+          notes: created.nextSessionNotes || `Doctor scheduled follow-up for ${created.clinicalDiagnosis}`,
+          sourceType: 'consultation',
+          sourceId: created.id,
+        });
+      }
+
       await pgLogAuditEvent(
         actor,
         'CONSULTATION_CREATED',
@@ -871,6 +902,8 @@ export const pgPatientClinicalRepo = {
     data: {
       patientId: string;
       consultationId: string;
+      visitType?: 'New' | 'Follow-up' | 'Procedure Review';
+      previousPrescriptionId?: string;
       diagnosis: string;
       chiefComplaints?: string;
       pastHistory?: string;
@@ -925,7 +958,8 @@ export const pgPatientClinicalRepo = {
         INSERT INTO prescriptions (
           id, prescription_code, patient_id, patient_code, patient_name, patient_age,
           patient_gender, patient_phone, patient_address, doctor_id, doctor_name,
-          doctor_credentials, consultation_id, chief_complaints, past_history,
+          doctor_credentials, consultation_id, visit_type, previous_prescription_id,
+          chief_complaints, past_history,
           operation_history, investigations, diagnosis, skin_analysis,
           recommended_procedures, advice_list, plan_notes, medicines,
           lifestyle_guidance, next_session_date, version, is_finalized, language, created_at
@@ -934,9 +968,10 @@ export const pgPatientClinicalRepo = {
           $1, $2, $3, $4, $5, $6,
           $7, $8, $9, $10, $11,
           $12, $13, $14, $15,
-          $16, $17, $18, $19::jsonb,
-          $20::jsonb, $21::jsonb, $22, $23::jsonb,
-          $24::jsonb, $25, 1, TRUE, $26, NOW()
+          $16, $17,
+          $18, $19, $20, $21::jsonb,
+          $22::jsonb, $23::jsonb, $24, $25::jsonb,
+          $26::jsonb, $27, 1, TRUE, $28, NOW()
         )
         RETURNING *
         `,
@@ -954,6 +989,8 @@ export const pgPatientClinicalRepo = {
           actor.name,
           doctorCredentials,
           validConsultationId,
+          data.visitType || 'New',
+          data.previousPrescriptionId || null,
           data.chiefComplaints || null,
           data.pastHistory || null,
           data.operationHistory || null,
@@ -978,6 +1015,26 @@ export const pgPatientClinicalRepo = {
       }
 
       const created = mapPrescriptionRow(res.rows[0]);
+
+      if (created.nextSessionDate) {
+        await upsertAutoFollowupTaskPg(client, {
+          patientId: pt.id,
+          patientName: pt.name,
+          patientPhone: pt.phone,
+          branchId: pt.branchId || actor.branchId,
+          doctorName: actor.name,
+          serviceName:
+            (created.recommendedProcedures && created.recommendedProcedures.length > 0
+              ? created.recommendedProcedures[0]
+              : created.diagnosis) || 'Doctor Follow-up',
+          targetDate: created.nextSessionDate,
+          followupPurpose: 'Treatment Post-Care Follow-up',
+          notes: created.planNotes || `Follow-up prescribed on ${created.prescriptionCode}`,
+          sourceType: 'prescription',
+          sourceId: created.id,
+        });
+      }
+
       await pgLogAuditEvent(
         actor,
         'PRESCRIPTION_FINALIZED',

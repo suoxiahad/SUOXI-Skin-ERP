@@ -27,7 +27,15 @@ import {
 } from 'lucide-react';
 import { useApp } from '../../../context/AppContext.tsx';
 import { api } from '../../../api/client.ts';
-import type { CallCenterTask, CallStatus, SmsStatus, CallOutcome, PatientIntent, FollowupPurpose } from '../../../types/index.ts';
+import type {
+  CallCenterTask,
+  CallStatus,
+  SmsStatus,
+  SmsTemplate,
+  CallOutcome,
+  PatientIntent,
+  FollowupPurpose,
+} from '../../../types/index.ts';
 import { formatTime12h, formatDateDhaka, getStatusBadgeClass } from '../../../utils/format.ts';
 import { TableSkeleton } from '../../common/Skeleton.tsx';
 import { EmptyState } from '../../common/EmptyState.tsx';
@@ -37,7 +45,7 @@ export const TomorrowsCallList: React.FC = () => {
   const [tasks, setTasks] = useState<CallCenterTask[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
-  const [activeTab, setActiveTab] = useState<'all' | 'pending' | 'connected' | 'callback' | 'confirmed' | 'rescheduled'>('all');
+  const [activeTab, setActiveTab] = useState<'all' | 'pending' | 'scheduled_followups' | 'connected' | 'callback' | 'confirmed' | 'rescheduled'>('all');
   const [activeTaskModal, setActiveTaskModal] = useState<CallCenterTask | null>(null);
 
   // Modal Form States (HubSpot / Zoho CRM Style)
@@ -47,8 +55,19 @@ export const TomorrowsCallList: React.FC = () => {
   const [nextFollowupDate, setNextFollowupDate] = useState<string>('');
   const [nextFollowupTime, setNextFollowupTime] = useState<string>('11:00');
   const [callNotes, setCallNotes] = useState('');
-  const [smsStatus, setSmsStatus] = useState<SmsStatus>('gateway_accepted');
+  const [smsStatus, setSmsStatus] = useState<SmsStatus>('pending');
   const [isSaving, setIsSaving] = useState(false);
+  const [isBookingApt, setIsBookingApt] = useState(false);
+
+  // Standard Clinical SMS Templates & Live Dispatch States
+  const [smsTemplates, setSmsTemplates] = useState<SmsTemplate[]>([]);
+  const [selectedTemplateId, setSelectedTemplateId] = useState<string>('');
+  const [smsMessage, setSmsMessage] = useState<string>('');
+  const [isSendingSms, setIsSendingSms] = useState(false);
+  const [lastSmsFeedback, setLastSmsFeedback] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
 
   const fetchTasks = async () => {
     setIsLoading(true);
@@ -68,6 +87,12 @@ export const TomorrowsCallList: React.FC = () => {
 
   useEffect(() => {
     fetchTasks();
+    api.integration.sms
+      .getTemplates()
+      .then((list) => setSmsTemplates(list))
+      .catch(() => {
+        // Ignore if user role lacks template read access
+      });
   }, []);
 
   const normalizeOutcome = (raw?: string): string => {
@@ -111,10 +136,136 @@ export const TomorrowsCallList: React.FC = () => {
     setCallOutcome(initialOutcome);
     setPatientIntent(initialIntent);
     setFollowupPurpose(task.followupPurpose || 'New Booking Confirmation');
-    setNextFollowupDate(task.nextFollowupDate || '2026-10-18');
-    setNextFollowupTime(task.nextFollowupTime || '11:00');
+    setNextFollowupDate(task.nextFollowupDate || task.appointmentDate || '');
+    setNextFollowupTime(task.nextFollowupTime || task.appointmentTime || '11:00');
     setCallNotes(task.callNotes || '');
-    setSmsStatus(task.smsStatus || 'gateway_accepted');
+    setSmsStatus(task.smsStatus || 'pending');
+    setSelectedTemplateId('');
+    setSmsMessage('');
+    setLastSmsFeedback(null);
+  };
+
+  const interpolateSmsTemplate = (templateContent: string, task: CallCenterTask): string => {
+    const formattedDate = task.appointmentDate ? formatDateDhaka(task.appointmentDate) : '';
+    const formattedTime = task.appointmentTime ? formatTime12h(task.appointmentTime) : '';
+    return templateContent
+      .replace(/\{\{\s*patientName\s*\}\}/gi, task.patientName || '')
+      .replace(/\{\{\s*patient_name\s*\}\}/gi, task.patientName || '')
+      .replace(/\{\{\s*date\s*\}\}/gi, formattedDate)
+      .replace(/\{\{\s*appointmentDate\s*\}\}/gi, formattedDate)
+      .replace(/\{\{\s*appointment_date\s*\}\}/gi, formattedDate)
+      .replace(/\{\{\s*time\s*\}\}/gi, formattedTime)
+      .replace(/\{\{\s*appointmentTime\s*\}\}/gi, formattedTime)
+      .replace(/\{\{\s*appointment_time\s*\}\}/gi, formattedTime)
+      .replace(/\{\{\s*doctorName\s*\}\}/gi, task.doctorName || '')
+      .replace(/\{\{\s*doctor_name\s*\}\}/gi, task.doctorName || '')
+      .replace(/\{\{\s*serviceName\s*\}\}/gi, task.serviceName || '')
+      .replace(/\{\{\s*service_name\s*\}\}/gi, task.serviceName || '')
+      .replace(/\{\{\s*branchName\s*\}\}/gi, task.branchName || '')
+      .replace(/\{\{\s*branch_name\s*\}\}/gi, task.branchName || '');
+  };
+
+  const handleSelectSmsTemplate = (templateId: string) => {
+    setSelectedTemplateId(templateId);
+    setLastSmsFeedback(null);
+    if (!templateId || !activeTaskModal) {
+      setSmsMessage('');
+      return;
+    }
+    const tmpl = smsTemplates.find((t) => t.id === templateId);
+    if (!tmpl) return;
+    setSmsMessage(interpolateSmsTemplate(tmpl.content, activeTaskModal));
+  };
+
+  const handleSendFollowupSms = async () => {
+    if (!activeTaskModal) return;
+    const trimmed = smsMessage.trim();
+    if (!trimmed) {
+      addToast({
+        type: 'warning',
+        title: 'SMS Message Required',
+        description: 'Select a clinical SMS template or enter a message before sending.',
+      });
+      return;
+    }
+
+    if (/\{\{[^}]+\}\}/.test(trimmed)) {
+      addToast({
+        type: 'warning',
+        title: 'Incomplete Template Variables',
+        description: 'Please fill in or remove any remaining {{variable}} placeholders before sending.',
+      });
+      return;
+    }
+
+    setIsSendingSms(true);
+    setLastSmsFeedback(null);
+    try {
+      const selectedTmpl = smsTemplates.find((t) => t.id === selectedTemplateId);
+      const hasUnicode = /[^\u0000-\u007F]/.test(trimmed);
+      const messageType: 'text' | 'unicode' =
+        selectedTmpl?.type === 'unicode' || hasUnicode ? 'unicode' : 'text';
+
+      const res = await api.integration.sms.send({
+        recipientPhone: activeTaskModal.patientPhone,
+        recipientName: activeTaskModal.patientName,
+        messageContent: trimmed,
+        messageType,
+        label: selectedTmpl?.label || 'transactional',
+        triggerEvent: 'call_center_followup',
+      });
+
+      const nextSmsStatus: SmsStatus = res.success ? 'sent' : 'failed';
+      const updatedTask = await api.callCenter.updateCall(activeTaskModal.id, {
+        smsStatus: nextSmsStatus,
+        incrementAttempts: false,
+      });
+
+      setSmsStatus(updatedTask.smsStatus);
+      setActiveTaskModal(updatedTask);
+      setTasks((prev) => prev.map((t) => (t.id === updatedTask.id ? updatedTask : t)));
+
+      if (res.success) {
+        setLastSmsFeedback({
+          ok: true,
+          text: `Delivered via gateway (Shoot ID: ${res.shootId}, ${res.smsCount} part${res.smsCount > 1 ? 's' : ''})`,
+        });
+        addToast({
+          type: 'success',
+          title: 'Follow-up SMS Sent',
+          description: `SMS delivered to ${activeTaskModal.patientName} (${res.shootId}). Gateway status saved.`,
+        });
+      } else {
+        const errMsg = res.errorMessage || res.gatewayResponse || 'Gateway rejected SMS';
+        setLastSmsFeedback({ ok: false, text: errMsg });
+        addToast({
+          type: 'error',
+          title: res.errorTitle || 'SMS Delivery Failed',
+          description: errMsg,
+        });
+      }
+    } catch (err: unknown) {
+      const msg = (err as Error).message || 'Failed to send SMS';
+      try {
+        const updatedTask = await api.callCenter.updateCall(activeTaskModal.id, {
+          smsStatus: 'failed',
+          incrementAttempts: false,
+        });
+        setSmsStatus(updatedTask.smsStatus);
+        setActiveTaskModal(updatedTask);
+        setTasks((prev) => prev.map((t) => (t.id === updatedTask.id ? updatedTask : t)));
+      } catch {
+        setSmsStatus('failed');
+      }
+      setLastSmsFeedback({ ok: false, text: msg });
+      addToast({
+        type: 'error',
+        title: 'SMS Dispatch Error',
+        description: msg,
+      });
+    } finally {
+      setIsSendingSms(false);
+    }
   };
 
   const handleSaveFollowup = async (e: React.FormEvent) => {
@@ -162,6 +313,39 @@ export const TomorrowsCallList: React.FC = () => {
       });
     } finally {
       setIsSaving(false);
+    }
+  };
+
+  const handleBookAppointmentFromTask = async () => {
+    if (!activeTaskModal) return;
+    setIsBookingApt(true);
+    try {
+      const targetDate = nextFollowupDate || activeTaskModal.nextFollowupDate || activeTaskModal.appointmentDate;
+      const targetTime = nextFollowupTime || activeTaskModal.nextFollowupTime || activeTaskModal.appointmentTime || '11:00';
+      const result = await api.callCenter.bookAppointmentFromCall(activeTaskModal.id, {
+        appointmentDate: targetDate,
+        appointmentTime: targetTime,
+        serviceName: activeTaskModal.serviceName,
+        notes: callNotes.trim() || undefined,
+      });
+      setTasks((prev) => prev.map((t) => (t.id === result.task.id ? result.task : t)));
+      setActiveTaskModal(result.task);
+      setPatientIntent('Appointment Confirmed');
+      setCallOutcome('Connected');
+      addToast({
+        type: 'success',
+        title: 'Appointment Confirmed & Booked',
+        description: `${result.task.patientName} booked for ${formatDateDhaka(targetDate)} at ${formatTime12h(targetTime)}.`,
+      });
+      setActiveTaskModal(null);
+    } catch (err: unknown) {
+      addToast({
+        type: 'error',
+        title: 'Booking Failed',
+        description: (err as Error).message || 'Could not convert follow-up to appointment',
+      });
+    } finally {
+      setIsBookingApt(false);
     }
   };
 
@@ -227,6 +411,14 @@ export const TomorrowsCallList: React.FC = () => {
 
     if (activeTab === 'all') return true;
     if (activeTab === 'pending') return t.callStatus === 'pending' || t.callAttempts === 0;
+    if (activeTab === 'scheduled_followups') {
+      return (
+        t.sourceType === 'consultation' ||
+        t.sourceType === 'prescription' ||
+        t.sourceType === 'package_session' ||
+        (Boolean(t.isAutoGenerated) && !t.appointmentId)
+      );
+    }
     if (activeTab === 'connected') return oLower.includes('connected') || t.callStatus === 'confirmed';
     if (activeTab === 'callback') return oLower.includes('callback') || oLower.includes('call back');
     if (activeTab === 'confirmed') return iLower.includes('confirmed') || t.callStatus === 'confirmed';
@@ -355,6 +547,7 @@ export const TomorrowsCallList: React.FC = () => {
           {[
             { id: 'all', label: 'All Follow-ups' },
             { id: 'pending', label: 'Pending Calls' },
+            { id: 'scheduled_followups', label: 'Doctor & Therapist Follow-ups' },
             { id: 'connected', label: 'Connected' },
             { id: 'callback', label: 'Call Back Requested' },
             { id: 'confirmed', label: 'Confirmed' },
@@ -454,10 +647,28 @@ export const TomorrowsCallList: React.FC = () => {
 
                       {/* Follow-up Purpose */}
                       <td className="py-2.5 px-3.5">
-                        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md text-[10px] font-medium bg-slate-100 text-slate-700 border border-slate-200">
-                          <Tag className="w-3 h-3 text-slate-400" />
-                          <span>{purpose}</span>
-                        </span>
+                        <div className="space-y-1">
+                          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md text-[10px] font-medium bg-slate-100 text-slate-700 border border-slate-200">
+                            <Tag className="w-3 h-3 text-slate-400" />
+                            <span>{purpose}</span>
+                          </span>
+                          <div className="flex items-center gap-1">
+                            {task.sourceType && task.sourceType !== 'appointment' && task.sourceType !== 'manual' && (
+                              <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 uppercase">
+                                {task.sourceType === 'package_session'
+                                  ? 'Therapist Session'
+                                  : task.sourceType === 'prescription'
+                                  ? 'Doctor Rx'
+                                  : 'Doctor Consult'}
+                              </span>
+                            )}
+                            {!task.appointmentId && (
+                              <span className="px-1.5 py-0.2 rounded text-[9px] font-semibold bg-amber-50 text-amber-700 border border-amber-200">
+                                Needs Apt Booking
+                              </span>
+                            )}
+                          </div>
+                        </div>
                       </td>
 
                       {/* Doctor & Service */}
@@ -517,8 +728,32 @@ export const TomorrowsCallList: React.FC = () => {
                       {/* Agent / Last Call */}
                       <td className="py-2.5 px-3.5 text-slate-600 text-[11px]">
                         <div>{task.agentName || 'Tania Khan'}</div>
-                        <div className="text-[10px] text-slate-400">
-                          {task.lastCalledAt ? formatDateDhaka(task.lastCalledAt.substring(0, 10)) : 'Pending'}
+                        <div className="text-[10px] text-slate-400 flex items-center gap-1.5">
+                          <span>
+                            {task.lastCalledAt ? formatDateDhaka(task.lastCalledAt.substring(0, 10)) : 'Pending'}
+                          </span>
+                          {task.smsStatus && (
+                            <span
+                              className={`px-1.5 py-0.2 rounded font-semibold ${
+                                task.smsStatus === 'sent'
+                                  ? 'bg-emerald-50 text-emerald-700'
+                                  : task.smsStatus === 'failed'
+                                  ? 'bg-rose-50 text-rose-700'
+                                  : task.smsStatus === 'gateway_accepted'
+                                  ? 'bg-teal-50 text-teal-700'
+                                  : 'bg-slate-100 text-slate-500'
+                              }`}
+                            >
+                              SMS:{' '}
+                              {task.smsStatus === 'sent'
+                                ? 'Sent'
+                                : task.smsStatus === 'failed'
+                                ? 'Failed'
+                                : task.smsStatus === 'gateway_accepted'
+                                ? 'Accepted'
+                                : 'Queue'}
+                            </span>
+                          )}
                         </div>
                       </td>
 
@@ -715,59 +950,134 @@ export const TomorrowsCallList: React.FC = () => {
                 />
               </div>
 
-              {/* 5. SMS & WhatsApp Communication Status */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 pt-1">
+              {/* 5. Standard Clinical SMS Dispatch & Auto Gateway Status */}
+              <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 font-semibold text-slate-800">
+                    <MessageSquare className="w-3.5 h-3.5 text-[#0DA54F]" />
+                    <span>Follow-up SMS Dispatch</span>
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[11px] font-medium text-slate-500">SMS Gateway Status:</span>
+                    <span
+                      className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${
+                        smsStatus === 'sent'
+                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                          : smsStatus === 'gateway_accepted'
+                          ? 'bg-teal-50 text-teal-700 border-teal-200'
+                          : smsStatus === 'failed'
+                          ? 'bg-rose-50 text-rose-700 border-rose-200'
+                          : 'bg-amber-50 text-amber-700 border-amber-200'
+                      }`}
+                    >
+                      {smsStatus === 'sent'
+                        ? 'Delivered (Sent)'
+                        : smsStatus === 'gateway_accepted'
+                        ? 'Gateway Accepted'
+                        : smsStatus === 'failed'
+                        ? 'Delivery Failed'
+                        : 'Pending Queue'}
+                    </span>
+                  </div>
+                </div>
+
                 <div>
-                  <label className="block font-semibold text-slate-700 mb-1 flex items-center gap-1">
-                    <MessageSquare className="w-3.5 h-3.5 text-slate-500" />
-                    <span>SMS Gateway Status</span>
+                  <label className="block font-medium text-slate-700 text-[11px] mb-1">
+                    Clinical SMS Template
                   </label>
                   <select
-                    value={smsStatus}
-                    onChange={(e) => setSmsStatus(e.target.value as SmsStatus)}
-                    className="w-full px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-medium focus:outline-none focus:ring-2 focus:ring-[#0DA54F]/20 focus:border-[#0DA54F]"
+                    value={selectedTemplateId}
+                    onChange={(e) => handleSelectSmsTemplate(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white text-xs font-medium focus:outline-none focus:ring-2 focus:ring-[#0DA54F]/20 focus:border-[#0DA54F]"
                   >
-                    <option value="gateway_accepted">Gateway Accepted</option>
-                    <option value="sent">Delivered (Sent)</option>
-                    <option value="pending">Pending Queue</option>
-                    <option value="failed">Delivery Failed</option>
+                    <option value="">Select a clinical SMS template to send...</option>
+                    {smsTemplates.map((tmpl) => (
+                      <option key={tmpl.id} value={tmpl.id}>
+                        {tmpl.name} [{tmpl.category}]
+                      </option>
+                    ))}
                   </select>
                 </div>
 
-                <div className="flex flex-col justify-end">
-                  <a
-                    href={`https://wa.me/${activeTaskModal.patientPhone.replace(/\D/g, '')}?text=${encodeURIComponent(
-                      `Hello ${activeTaskModal.patientName}, this is SUOXI Skin Care & Aesthetic Center. Regarding your upcoming appointment with ${activeTaskModal.doctorName} for ${activeTaskModal.serviceName}. Please let us know if you have any questions.`
-                    )}`}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center justify-center gap-1.5 w-full py-2 px-3 rounded-lg bg-emerald-50 text-emerald-800 border border-emerald-300 font-semibold text-xs hover:bg-emerald-100 transition-colors"
+                {(selectedTemplateId || smsMessage.length > 0) && (
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between text-[11px] text-slate-500">
+                      <span>Message Preview (auto-filled for {activeTaskModal.patientName})</span>
+                      <span className="font-mono">{smsMessage.length} chars</span>
+                    </div>
+                    <textarea
+                      rows={3}
+                      value={smsMessage}
+                      onChange={(e) => setSmsMessage(e.target.value)}
+                      placeholder="Select a template or type an SMS message..."
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white text-xs focus:outline-none focus:ring-2 focus:ring-[#0DA54F]/20 focus:border-[#0DA54F]"
+                    />
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] text-slate-500">
+                        Recipient: <strong className="font-mono text-slate-700">{activeTaskModal.patientPhone}</strong>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void handleSendFollowupSms()}
+                        disabled={isSendingSms || !smsMessage.trim()}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        <Send className="w-3.5 h-3.5" />
+                        <span>{isSendingSms ? 'Sending SMS...' : 'Send SMS'}</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {lastSmsFeedback && (
+                  <div
+                    className={`px-3 py-2 rounded-lg border text-[11px] font-medium ${
+                      lastSmsFeedback.ok
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                        : 'bg-rose-50 border-rose-200 text-rose-800'
+                    }`}
                   >
-                    <MessageCircle className="w-4 h-4 text-emerald-600" />
-                    <span>Send WhatsApp Confirmation</span>
-                  </a>
-                </div>
+                    {lastSmsFeedback.text}
+                  </div>
+                )}
               </div>
 
               {/* Footer Actions */}
-              <div className="pt-3 border-t border-slate-100 flex items-center justify-end gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => setActiveTaskModal(null)}
-                  disabled={isSaving}
-                  className="px-4 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-xl transition-colors cursor-pointer"
-                >
-                  Cancel
-                </button>
+              <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2.5">
+                <div>
+                  {!activeTaskModal.appointmentId && (
+                    <button
+                      type="button"
+                      onClick={() => void handleBookAppointmentFromTask()}
+                      disabled={isBookingApt || isSaving}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-[#0DA54F] bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 rounded-xl transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      <CalendarCheck className="w-4 h-4" />
+                      <span>{isBookingApt ? 'Booking Slot...' : 'Confirm & Book Appointment'}</span>
+                    </button>
+                  )}
+                </div>
 
-                <button
-                  type="submit"
-                  disabled={isSaving}
-                  className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-bold text-white bg-[#0DA54F] hover:bg-[#0a8740] active:bg-[#086c33] rounded-xl shadow-xs transition-colors cursor-pointer disabled:opacity-50"
-                >
-                  <Check className="w-4 h-4" />
-                  <span>{isSaving ? 'Saving Record...' : 'Save Follow-up Record'}</span>
-                </button>
+                <div className="flex items-center gap-2.5 ml-auto">
+                  <button
+                    type="button"
+                    onClick={() => setActiveTaskModal(null)}
+                    disabled={isSaving || isBookingApt}
+                    className="px-4 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-xl transition-colors cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+
+                  <button
+                    type="submit"
+                    disabled={isSaving || isBookingApt}
+                    className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-bold text-white bg-[#0DA54F] hover:bg-[#0a8740] active:bg-[#086c33] rounded-xl shadow-xs transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    <Check className="w-4 h-4" />
+                    <span>{isSaving ? 'Saving Record...' : 'Save Follow-up Record'}</span>
+                  </button>
+                </div>
               </div>
             </form>
           </div>

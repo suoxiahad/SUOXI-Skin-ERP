@@ -9,8 +9,9 @@ import type { AuthedRequest } from './productionAuth.ts';
 import { getRequestAuthUser } from './requestContext.ts';
 import { isPostgresConfigured, pgQuery } from '../db/pgPool.ts';
 import { sendPgError } from '../repositories/pgHelpers.ts';
+import { ALL_PERMISSION_KEYS } from '../../src/utils/permissionCatalog.ts';
 
-export const ROLE_DEFAULT_PERMISSIONS: Record<UserRole, string[]> = {
+export const ROLE_DEFAULT_PERMISSIONS: Record<string, string[]> = {
   super_admin: ['*'],
   admin_manager: [
     'patients:*',
@@ -32,8 +33,12 @@ export const ROLE_DEFAULT_PERMISSIONS: Record<UserRole, string[]> = {
     'notifications:*',
     'reports:*',
     'users:read',
+    'users:create',
     'users:update',
+    'users:roles',
+    'users:security',
     'settings:read',
+    'settings:update',
     'audit:read',
     'files:*',
     'portal_accounts:*',
@@ -121,6 +126,23 @@ export const ROLE_DEFAULT_PERMISSIONS: Record<UserRole, string[]> = {
   patient: [],
 };
 
+export interface RuntimeRbacResolver {
+  getRolePermissions: (roleId: string) => string[] | undefined;
+  getUserOverrides: (userId: string) => { allow: string[]; deny: string[] };
+}
+
+let runtimeRbacResolver: RuntimeRbacResolver | null = null;
+
+export function registerRuntimeRbacResolver(resolver: RuntimeRbacResolver): void {
+  runtimeRbacResolver = resolver;
+}
+
+function isLegacyDotOnlyPermissions(perms: string[]): boolean {
+  const hasDot = perms.some((p) => p.includes('.'));
+  const hasColonOrRoot = perms.some((p) => p.includes(':') || p === '*');
+  return hasDot && !hasColonOrRoot;
+}
+
 export function hasPermissionCode(granted: string[], required: string): boolean {
   if (granted.includes('*')) return true;
   if (granted.includes(required)) return true;
@@ -130,10 +152,13 @@ export function hasPermissionCode(granted: string[], required: string): boolean 
 }
 
 export async function resolveEffectivePermissions(user: User): Promise<Set<string>> {
-  const perms = new Set<string>(ROLE_DEFAULT_PERMISSIONS[user.role] || []);
-  for (const p of user.permissions || []) {
-    perms.add(p);
+  if (user.role === 'super_admin') {
+    return new Set<string>(['*']);
   }
+
+  let basePermissions: string[] | undefined;
+  let allowOverrides: string[] = [];
+  let denyOverrides: string[] = [];
 
   if (isPostgresConfigured()) {
     try {
@@ -146,18 +171,57 @@ export async function resolveEffectivePermissions(user: User): Promise<Set<strin
           [user.id]
         ),
       ]);
-      const rolePerms = roleRes.rows[0]?.permissions;
-      if (Array.isArray(rolePerms)) {
-        for (const p of rolePerms) perms.add(String(p));
+      const roleRowPerms = roleRes.rows[0]?.permissions;
+      if (Array.isArray(roleRowPerms)) {
+        const strPerms = roleRowPerms.map((p) => String(p));
+        if (isLegacyDotOnlyPermissions(strPerms)) {
+          basePermissions = [...(ROLE_DEFAULT_PERMISSIONS[user.role] || []), ...strPerms];
+        } else {
+          basePermissions = strPerms;
+        }
       }
       for (const ov of overrideRes.rows) {
-        if (ov.effect === 'allow') perms.add(ov.permission_code);
-        else if (ov.effect === 'deny') perms.delete(ov.permission_code);
+        if (ov.effect === 'allow') allowOverrides.push(ov.permission_code);
+        else if (ov.effect === 'deny') denyOverrides.push(ov.permission_code);
       }
     } catch {
       // Fall back to static defaults if override tables unavailable
     }
+  } else if (runtimeRbacResolver) {
+    const previewRolePerms = runtimeRbacResolver.getRolePermissions(user.role);
+    if (Array.isArray(previewRolePerms)) {
+      basePermissions = isLegacyDotOnlyPermissions(previewRolePerms)
+        ? [...(ROLE_DEFAULT_PERMISSIONS[user.role] || []), ...previewRolePerms]
+        : [...previewRolePerms];
+    }
+    const ov = runtimeRbacResolver.getUserOverrides(user.id);
+    allowOverrides = ov.allow || [];
+    denyOverrides = ov.deny || [];
   }
+
+  const perms = new Set<string>(basePermissions ?? ROLE_DEFAULT_PERMISSIONS[user.role] ?? []);
+
+  for (const p of allowOverrides) {
+    perms.add(p);
+  }
+
+  if (denyOverrides.length > 0) {
+    // Expand any wildcards that overlap with denied permissions so explicit user denials always win
+    for (const d of denyOverrides) {
+      const [denyDomain] = d.split(':');
+      if (perms.has('*')) {
+        perms.delete('*');
+        for (const k of ALL_PERMISSION_KEYS) perms.add(k);
+      } else if (denyDomain && perms.has(`${denyDomain}:*`)) {
+        perms.delete(`${denyDomain}:*`);
+        for (const k of ALL_PERMISSION_KEYS) {
+          if (k.startsWith(`${denyDomain}:`)) perms.add(k);
+        }
+      }
+      perms.delete(d);
+    }
+  }
+
   return perms;
 }
 
@@ -251,6 +315,25 @@ export function requirePermission(permissionCode: string, fallbackUser?: () => U
         403,
         'FORBIDDEN',
         `Missing required permission '${permissionCode}'`
+      );
+    }
+    return next();
+  };
+}
+
+export function requireAnyPermission(permissionCodes: string[], fallbackUser?: () => User) {
+  return async (req: Request, res: Response, next: NextFunction) => {
+    const actor = resolveRequestActor(req, fallbackUser);
+    if (!actor) {
+      return sendPgError(res, 401, 'AUTH_REQUIRED', 'Authentication required');
+    }
+    const granted = Array.from(await resolveEffectivePermissions(actor));
+    if (!permissionCodes.some((code) => hasPermissionCode(granted, code))) {
+      return sendPgError(
+        res,
+        403,
+        'FORBIDDEN',
+        `Missing required permission (${permissionCodes.join(' or ')})`
       );
     }
     return next();

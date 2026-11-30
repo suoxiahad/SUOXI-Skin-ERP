@@ -19,6 +19,7 @@ import type {
   Prescription,
   Consultation,
   TreatmentPackage,
+  PackageDeduction,
   MedicalAttachment,
 } from '../../../types/index.ts';
 import { api } from '../../../api/client.ts';
@@ -31,6 +32,7 @@ interface PatientHistoryDrawerProps {
   consultations: Consultation[];
   prescriptions: Prescription[];
   packages: TreatmentPackage[];
+  packageDeductions?: PackageDeduction[];
   documents: MedicalAttachment[];
   onCopyPrescription: (rx: Prescription) => void;
   onDocumentAdded: (doc: MedicalAttachment) => void;
@@ -44,6 +46,7 @@ export const PatientHistoryDrawer: React.FC<PatientHistoryDrawerProps> = ({
   consultations,
   prescriptions,
   packages,
+  packageDeductions = [],
   documents,
   onCopyPrescription,
   onDocumentAdded,
@@ -258,10 +261,23 @@ export const PatientHistoryDrawer: React.FC<PatientHistoryDrawerProps> = ({
                     >
                       <div className="flex items-start justify-between gap-3">
                         <div>
-                          <div className="flex items-center gap-2 text-xs text-slate-500">
+                          <div className="flex items-center gap-2 text-xs text-slate-500 flex-wrap">
                             <span className="font-mono font-semibold text-slate-800">
                               {rx.prescriptionCode}
                             </span>
+                            {rx.visitType && (
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-semibold border ${
+                                  rx.visitType === 'Follow-up'
+                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                    : rx.visitType === 'Procedure Review'
+                                    ? 'bg-sky-50 text-sky-700 border-sky-200'
+                                    : 'bg-slate-100 text-slate-600 border-slate-200'
+                                }`}
+                              >
+                                {rx.visitType}
+                              </span>
+                            )}
                             <span aria-hidden="true">·</span>
                             <span className="tabular-nums">{formatDateDhaka(rx.createdAt)}</span>
                             <span aria-hidden="true">·</span>
@@ -639,6 +655,7 @@ export const PatientHistoryDrawer: React.FC<PatientHistoryDrawerProps> = ({
                   const pct = pkg.totalSessions > 0
                     ? Math.round((pkg.completedSessions / pkg.totalSessions) * 100)
                     : 0;
+                  const pkgLogs = packageDeductions.filter((d) => d.packageId === pkg.id);
                   return (
                     <div
                       key={pkg.id}
@@ -665,6 +682,40 @@ export const PatientHistoryDrawer: React.FC<PatientHistoryDrawerProps> = ({
                         <span>Remaining: {pkg.remainingSessions} sessions</span>
                         <span className="capitalize font-medium text-slate-700">Status: {pkg.status}</span>
                       </div>
+                      {pkgLogs.length > 0 && (
+                        <div className="pt-2 border-t border-slate-100 space-y-1.5">
+                          <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 block">
+                            Therapist Session Logs ({pkgLogs.length})
+                          </span>
+                          {pkgLogs.map((log) => (
+                            <div
+                              key={log.id}
+                              className="p-2.5 rounded-lg bg-slate-50 border border-slate-200/80 text-[11px] space-y-1"
+                            >
+                              <div className="flex items-center justify-between">
+                                <span className="font-bold text-[#0DA54F]">
+                                  Session #{log.sessionNumber} · {log.therapistName}
+                                </span>
+                                <span className="text-slate-400 tabular-nums">
+                                  {formatDateDhaka(log.deductedAt)}
+                                </span>
+                              </div>
+                              {log.machineSettings && (
+                                <p className="text-slate-600 font-mono text-[10px]">
+                                  Settings: {log.machineSettings}
+                                </p>
+                              )}
+                              <p className="text-slate-600">{log.treatmentNotes}</p>
+                              {log.nextSessionDate && (
+                                <p className="text-emerald-700 font-semibold flex items-center gap-1">
+                                  <Calendar className="w-3 h-3" />
+                                  Next session suggested: {formatDateDhaka(log.nextSessionDate)}
+                                </p>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   );
                 })

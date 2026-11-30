@@ -37,6 +37,7 @@ import type {
   ClinicRoleDefinition,
   StaffDutyRoster,
   UserSecurityLog,
+  UserPermissionOverrides,
   ClinicGeneralSettings,
   ClinicSchedulingSettings,
   ClinicSecuritySettings,
@@ -359,7 +360,10 @@ export const api = {
       consultations: Consultation[];
       prescriptions: Prescription[];
       packages: TreatmentPackage[];
+      packageDeductions?: PackageDeduction[];
       invoices: Invoice[];
+      followUpTasks?: CallCenterTask[];
+      documents?: MedicalAttachment[];
     }> => {
       const res = await request<{
         patient: Patient;
@@ -367,7 +371,10 @@ export const api = {
         consultations: Consultation[];
         prescriptions: Prescription[];
         packages: TreatmentPackage[];
+        packageDeductions?: PackageDeduction[];
         invoices: Invoice[];
+        followUpTasks?: CallCenterTask[];
+        documents?: MedicalAttachment[];
       }>(`/api/v1/patients/${id}`);
       return res.data;
     },
@@ -491,12 +498,32 @@ export const api = {
         followupPurpose?: string;
         nextFollowupDate?: string;
         nextFollowupTime?: string;
+        incrementAttempts?: boolean;
       }
     ): Promise<CallCenterTask> => {
       const res = await request<CallCenterTask>(`/api/v1/call-center/calls/${id}`, {
         method: 'PATCH',
         body: JSON.stringify(data),
       });
+      return res.data;
+    },
+    bookAppointmentFromCall: async (
+      taskId: string,
+      data: {
+        appointmentDate?: string;
+        appointmentTime?: string;
+        doctorId?: string;
+        serviceName?: string;
+        notes?: string;
+      }
+    ): Promise<{ task: CallCenterTask; appointmentId: string }> => {
+      const res = await request<{ task: CallCenterTask; appointmentId: string }>(
+        `/api/v1/call-center/calls/${encodeURIComponent(taskId)}/book-appointment`,
+        {
+          method: 'POST',
+          body: JSON.stringify(data),
+        }
+      );
       return res.data;
     },
   },
@@ -510,6 +537,8 @@ export const api = {
     create: async (data: {
       patientId: string;
       appointmentId?: string;
+      visitType?: 'New' | 'Follow-up' | 'Procedure Review';
+      previousPrescriptionId?: string;
       chiefComplaints: string;
       examinationNotes: string;
       clinicalDiagnosis: string;
@@ -540,6 +569,8 @@ export const api = {
     create: async (data: {
       patientId: string;
       consultationId: string;
+      visitType?: 'New' | 'Follow-up' | 'Procedure Review';
+      previousPrescriptionId?: string;
       diagnosis: string;
       chiefComplaints?: string;
       pastHistory?: string;
@@ -673,6 +704,8 @@ export const api = {
       treatmentNotes: string;
       machineSettings?: string;
       therapistName?: string;
+      nextSessionDate?: string;
+      nextSessionNotes?: string;
     }): Promise<{ package: TreatmentPackage; deduction: PackageDeduction }> => {
       const res = await request<{ package: TreatmentPackage; deduction: PackageDeduction }>('/api/v1/packages/deduct-session', {
         method: 'POST',
@@ -1048,6 +1081,7 @@ export const api = {
         label?: 'transactional' | 'promotional';
         senderId?: string;
         recipientName?: string;
+        triggerEvent?: string;
       }): Promise<{
         success: boolean;
         shootId: string;
@@ -1089,6 +1123,12 @@ export const api = {
         const res = await request<SmsTemplate>('/api/v1/integration/sms/templates', {
           method: 'POST',
           body: JSON.stringify(data),
+        });
+        return res.data;
+      },
+      deleteTemplate: async (id: string): Promise<{ deleted: boolean; id: string }> => {
+        const res = await request<{ deleted: boolean; id: string }>(`/api/v1/integration/sms/templates/${id}`, {
+          method: 'DELETE',
         });
         return res.data;
       },
@@ -1176,8 +1216,41 @@ export const api = {
       const res = await request<ClinicRoleDefinition[]>('/api/v1/users-roles');
       return res.data;
     },
+    createRole: async (data: {
+      id?: string;
+      name: string;
+      nameBn?: string;
+      description?: string;
+      permissions?: string[];
+    }): Promise<ClinicRoleDefinition> => {
+      const res = await request<ClinicRoleDefinition>('/api/v1/users-roles', {
+        method: 'POST',
+        body: JSON.stringify(data),
+      });
+      return res.data;
+    },
     updateRole: async (id: string, data: Partial<ClinicRoleDefinition>): Promise<ClinicRoleDefinition> => {
       const res = await request<ClinicRoleDefinition>(`/api/v1/users-roles/${id}`, {
+        method: 'PUT',
+        body: JSON.stringify(data),
+      });
+      return res.data;
+    },
+    deleteRole: async (id: string): Promise<{ deleted: boolean; id: string }> => {
+      const res = await request<{ deleted: boolean; id: string }>(`/api/v1/users-roles/${id}`, {
+        method: 'DELETE',
+      });
+      return res.data;
+    },
+    getUserPermissions: async (userId: string): Promise<UserPermissionOverrides> => {
+      const res = await request<UserPermissionOverrides>(`/api/v1/users/${userId}/permissions`);
+      return res.data;
+    },
+    updateUserPermissions: async (
+      userId: string,
+      data: { allow: string[]; deny: string[]; reason?: string }
+    ): Promise<UserPermissionOverrides> => {
+      const res = await request<UserPermissionOverrides>(`/api/v1/users/${userId}/permissions`, {
         method: 'PUT',
         body: JSON.stringify(data),
       });

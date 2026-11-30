@@ -41,6 +41,7 @@ import type {
   Prescription,
   Appointment,
   TreatmentPackage,
+  PackageDeduction,
   MedicalAttachment,
   RxProtocol,
 } from '../../../types/index.ts';
@@ -114,11 +115,13 @@ export const DoctorConsultationView: React.FC = () => {
   const [pastConsultations, setPastConsultations] = useState<Consultation[]>([]);
   const [pastPrescriptions, setPastPrescriptions] = useState<Prescription[]>([]);
   const [patientPackages, setPatientPackages] = useState<TreatmentPackage[]>([]);
+  const [packageDeductions, setPackageDeductions] = useState<PackageDeduction[]>([]);
   const [patientDocuments, setPatientDocuments] = useState<MedicalAttachment[]>([]);
   const [isHistoryLoading, setIsHistoryLoading] = useState(false);
 
   // Visit & Branch Meta
   const [visitType, setVisitType] = useState<'New' | 'Follow-up' | 'Procedure Review'>('New');
+  const [previousPrescriptionId, setPreviousPrescriptionId] = useState<string | undefined>(undefined);
   const [consultationFee, setConsultationFee] = useState<number>(1000);
 
   // Workspace UI Controls
@@ -308,11 +311,14 @@ export const DoctorConsultationView: React.FC = () => {
       setPastConsultations([]);
       setPastPrescriptions([]);
       setPatientPackages([]);
+      setPackageDeductions([]);
       setPatientDocuments([]);
+      setPreviousPrescriptionId(undefined);
       return;
     }
 
     setIsHistoryLoading(true);
+    setPreviousPrescriptionId(undefined);
     Promise.all([
       api.patients.getById(activePatient.id),
       api.medicalDocuments.list({ patientId: activePatient.id }).catch(() => [] as MedicalAttachment[]),
@@ -321,6 +327,7 @@ export const DoctorConsultationView: React.FC = () => {
         setPastConsultations(detail.consultations || []);
         setPastPrescriptions(detail.prescriptions || []);
         setPatientPackages(detail.packages || []);
+        setPackageDeductions(detail.packageDeductions || []);
         setPatientDocuments(docs || []);
         if (detail.patient?.skinType) {
           setSkinType(detail.patient.skinType);
@@ -347,6 +354,7 @@ export const DoctorConsultationView: React.FC = () => {
         if (Array.isArray(parsed.recommendedProcedures)) setRecommendedProcedures(parsed.recommendedProcedures);
         if (parsed.nextSessionDate !== undefined) setNextSessionDate(parsed.nextSessionDate);
         if (parsed.planNotes !== undefined) setPlanNotes(parsed.planNotes);
+        if (parsed.previousPrescriptionId !== undefined) setPreviousPrescriptionId(parsed.previousPrescriptionId);
       }
     } catch {
       // Ignore draft parse errors
@@ -401,9 +409,9 @@ export const DoctorConsultationView: React.FC = () => {
   // Visit type -> automatic consultation fee update
   useEffect(() => {
     if (visitType === 'New') {
-      setConsultationFee(currentUser?.consultationFeeBDT || 1000);
+      setConsultationFee(currentUser?.consultationFeeBDT ?? 1000);
     } else if (visitType === 'Follow-up') {
-      setConsultationFee(currentUser?.followUpFeeBDT || 500);
+      setConsultationFee(currentUser?.followUpFeeBDT ?? 500);
     } else {
       setConsultationFee(0);
     }
@@ -657,9 +665,31 @@ export const DoctorConsultationView: React.FC = () => {
     });
   };
 
-  // Copy past Rx from Quick History Drawer
-  const handleCopyFromHistory = (rx: Prescription) => {
+  // Copy past Rx from Quick History Drawer or Returning Patient Banner
+  const handleCopyFromHistory = (rx: Prescription, switchToFollowUp = false) => {
     setClinicalDiagnosis(rx.diagnosis);
+    if (rx.chiefComplaints) setChiefComplaints(rx.chiefComplaints);
+    if (rx.pastHistory) setPastHistoryNotes(rx.pastHistory);
+    if (rx.operationHistory) setOperationHistoryNotes(rx.operationHistory);
+    if (rx.investigations) setInvestigations(rx.investigations);
+    if (rx.recommendedProcedures && rx.recommendedProcedures.length > 0) {
+      setRecommendedProcedures(rx.recommendedProcedures);
+    }
+    if (rx.adviceList && rx.adviceList.length > 0) {
+      setAdviceList(rx.adviceList);
+    }
+    if (rx.planNotes) setPlanNotes(rx.planNotes);
+    if (rx.skinAnalysis) {
+      if (rx.skinAnalysis.hydration) setHydration(rx.skinAnalysis.hydration);
+      if (rx.skinAnalysis.pigmentation) setPigmentation(rx.skinAnalysis.pigmentation);
+      if (rx.skinAnalysis.sebum) setSebum(rx.skinAnalysis.sebum);
+      if (
+        rx.skinAnalysis.skinType &&
+        ['oily', 'dry', 'combination', 'sensitive', 'normal'].includes(rx.skinAnalysis.skinType)
+      ) {
+        setSkinType(rx.skinAnalysis.skinType as 'oily' | 'dry' | 'combination' | 'sensitive' | 'normal');
+      }
+    }
     setMedicines(
       rx.medicines.map((m) => ({
         name: m.name,
@@ -679,11 +709,29 @@ export const DoctorConsultationView: React.FC = () => {
       if (rx.lifestyleGuidance.sunProtectionInstructionsBn) {
         setSunInstructionsBn(rx.lifestyleGuidance.sunProtectionInstructionsBn);
       }
+      if (rx.lifestyleGuidance.skincareRoutineMorning?.length) {
+        setMorningRoutine(rx.lifestyleGuidance.skincareRoutineMorning);
+      }
+      if (rx.lifestyleGuidance.skincareRoutineEvening?.length) {
+        setEveningRoutine(rx.lifestyleGuidance.skincareRoutineEvening);
+      }
+      if (rx.lifestyleGuidance.recommendedFoods?.length) {
+        setRecommendedFoods(rx.lifestyleGuidance.recommendedFoods);
+      }
+      if (rx.lifestyleGuidance.prohibitedFoods?.length) {
+        setProhibitedFoods(rx.lifestyleGuidance.prohibitedFoods);
+      }
+    }
+    setPreviousPrescriptionId(rx.id);
+    if (switchToFollowUp) {
+      setVisitType('Follow-up');
     }
     addToast({
       type: 'success',
-      title: `Copied ${rx.prescriptionCode}`,
-      description: 'Previous diagnosis and medicines loaded into current desk.',
+      title: `Loaded ${rx.prescriptionCode}`,
+      description: switchToFollowUp
+        ? 'Visit switched to Follow-up and full clinical context loaded.'
+        : 'Previous diagnosis, complaints, procedures, and medicines loaded.',
     });
   };
 
@@ -827,6 +875,8 @@ export const DoctorConsultationView: React.FC = () => {
     try {
       const consultation = await api.consultations.create({
         patientId: activePatient.id,
+        visitType,
+        previousPrescriptionId,
         chiefComplaints: cleanComplaints,
         examinationNotes: cleanExam,
         clinicalDiagnosis: cleanDiagnosis,
@@ -851,6 +901,8 @@ export const DoctorConsultationView: React.FC = () => {
       const rx = await api.prescriptions.create({
         patientId: activePatient.id,
         consultationId: consultation.id,
+        visitType,
+        previousPrescriptionId,
         diagnosis: cleanDiagnosis,
         chiefComplaints: cleanComplaints,
         pastHistory: composedPastHistory || undefined,
@@ -894,6 +946,7 @@ export const DoctorConsultationView: React.FC = () => {
       setPastPrescriptions((prev) => [rx, ...prev]);
       setPastConsultations((prev) => [consultation, ...prev]);
       setActivePrescriptionPrintId(rx.id);
+      setPreviousPrescriptionId(undefined);
 
       try {
         localStorage.removeItem(`suoxi_rx_draft_${activePatient.id}`);
@@ -905,7 +958,7 @@ export const DoctorConsultationView: React.FC = () => {
         type: 'success',
         title: `Finalized ${rx.prescriptionCode}`,
         description: nextSessionDate
-          ? `Consultation & Rx locked. Next session scheduled for ${formatDateDhaka(nextSessionDate)}.`
+          ? `Consultation & Rx locked. Follow-up on ${formatDateDhaka(nextSessionDate)} synced to CRM Follow-up.`
           : 'Consultation & frozen Skincare/Food Rx snapshot saved.',
       });
     } catch (err: unknown) {
@@ -1279,6 +1332,86 @@ export const DoctorConsultationView: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {/* 3B. RETURNING PATIENT · LIFETIME FOLLOW-UP CONTINUITY BANNER */}
+      {activePatient && (pastPrescriptions.length > 0 || pastConsultations.length > 0 || patientPackages.length > 0) && (
+        <div className="rounded-2xl border border-emerald-200 bg-emerald-50/70 px-4 py-3 flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="w-8 h-8 rounded-xl bg-emerald-100 text-[#0DA54F] flex items-center justify-center shrink-0 mt-0.5">
+              <History className="w-4 h-4" />
+            </div>
+            <div className="min-w-0 space-y-0.5">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-xs font-bold text-emerald-950">
+                  Returning Patient · Lifetime Treatment Continuity
+                </span>
+                {previousPrescriptionId && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white border border-emerald-300 text-[11px] font-semibold text-[#0DA54F]">
+                    <span>
+                      Continuing from{' '}
+                      {pastPrescriptions.find((p) => p.id === previousPrescriptionId)?.prescriptionCode || 'Past Rx'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setPreviousPrescriptionId(undefined)}
+                      className="text-slate-400 hover:text-rose-600 cursor-pointer"
+                      aria-label="Unlink previous prescription"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </span>
+                )}
+              </div>
+              <p className="text-[11px] text-emerald-900/90 flex items-center gap-2 flex-wrap">
+                <span>
+                  Visits: <strong>{Math.max(pastPrescriptions.length, pastConsultations.length)}</strong>
+                </span>
+                {pastPrescriptions[0] && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      Last Rx: <strong className="font-mono">{pastPrescriptions[0].prescriptionCode}</strong> (
+                      {formatDateDhaka(pastPrescriptions[0].createdAt)} — {pastPrescriptions[0].diagnosis})
+                    </span>
+                  </>
+                )}
+                {patientPackages.length > 0 && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      Packages:{' '}
+                      <strong>
+                        {patientPackages.reduce((sum, p) => sum + (p.remainingSessions || 0), 0)} sessions remaining
+                      </strong>
+                    </span>
+                  </>
+                )}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0 flex-wrap">
+            {pastPrescriptions[0] && (
+              <button
+                type="button"
+                onClick={() => handleCopyFromHistory(pastPrescriptions[0], true)}
+                className="px-3 py-1.5 rounded-xl bg-[#0DA54F] hover:bg-[#0a8740] text-white text-xs font-semibold flex items-center gap-1.5 transition-colors shadow-xs cursor-pointer whitespace-nowrap"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>Follow-up &amp; Load Last Rx</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setIsHistoryDrawerOpen(true)}
+              className="px-3 py-1.5 rounded-xl bg-white hover:bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <History className="w-3.5 h-3.5" />
+              <span>Full History &amp; Sessions</span>
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* 4. WORKSPACE ACTION TOOLBAR */}
       <div className="flex flex-wrap items-center justify-between gap-2 py-0.5 relative">
@@ -2470,7 +2603,7 @@ export const DoctorConsultationView: React.FC = () => {
                   Follow-up &amp; Next Session Date
                 </span>
               </div>
-              <span className="text-[11px] text-slate-400">Doctor-locked schedule</span>
+              <span className="text-[11px] text-emerald-700 font-medium">Auto-synced to CRM · Follow-up</span>
             </div>
 
             <div className="flex items-center gap-2 flex-wrap">
@@ -2614,8 +2747,9 @@ export const DoctorConsultationView: React.FC = () => {
         consultations={pastConsultations}
         prescriptions={pastPrescriptions}
         packages={patientPackages}
+        packageDeductions={packageDeductions}
         documents={patientDocuments}
-        onCopyPrescription={handleCopyFromHistory}
+        onCopyPrescription={(rx) => handleCopyFromHistory(rx, true)}
         onDocumentAdded={(doc) => setPatientDocuments((prev) => [doc, ...prev])}
         addToast={addToast}
       />

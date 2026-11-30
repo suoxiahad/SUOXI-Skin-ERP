@@ -30,19 +30,29 @@ import {
   ChevronRight,
   ShieldAlert,
   SlidersHorizontal,
+  Trash2,
 } from 'lucide-react';
 import { useApp } from '../../../context/AppContext.tsx';
 import { api } from '../../../api/client.ts';
+import {
+  PERMISSION_CATALOG,
+  ALL_PERMISSION_KEYS,
+  isPermissionKeyGranted,
+  expandPermissionsToKeys,
+  togglePermissionInList,
+  setModulePermissionsInList,
+} from '../../../utils/permissionCatalog.ts';
 import type {
   User,
   UserRole,
   ClinicRoleDefinition,
   StaffDutyRoster,
   UserSecurityLog,
+  UserPermissionOverrides,
 } from '../../../types/index.ts';
 
 export const UserManagementView: React.FC = () => {
-  const { currentView, navigate, language, addToast, branches, activeBranchId } = useApp();
+  const { currentView, currentUser, refreshCurrentUser, navigate, language, addToast, branches, activeBranchId } = useApp();
   const isBn = language === 'bn';
 
   // Active Sub-tab derived from currentView
@@ -94,10 +104,33 @@ export const UserManagementView: React.FC = () => {
   const [copiedPass, setCopiedPass] = useState(false);
   const [isRosterModalOpen, setIsRosterModalOpen] = useState(false);
 
-  // Roles Tab selected role
+  // Roles Tab selected role & search
   const [selectedRoleId, setSelectedRoleId] = useState<string>('doctor');
   const [savingRoleId, setSavingRoleId] = useState<string | null>(null);
   const [editablePermissions, setEditablePermissions] = useState<string[]>([]);
+  const [permissionSearch, setPermissionSearch] = useState('');
+
+  // Custom Role Create / Edit / Delete Modals
+  const [isRoleModalOpen, setIsRoleModalOpen] = useState(false);
+  const [editingRole, setEditingRole] = useState<ClinicRoleDefinition | null>(null);
+  const [roleForm, setRoleForm] = useState({
+    id: '',
+    name: '',
+    description: '',
+    cloneFromRoleId: '',
+  });
+  const [isSavingRoleMeta, setIsSavingRoleMeta] = useState(false);
+  const [rolePendingDelete, setRolePendingDelete] = useState<ClinicRoleDefinition | null>(null);
+  const [isDeletingRole, setIsDeletingRole] = useState(false);
+
+  // Per-User Permission Overrides Modal
+  const [overrideTargetUser, setOverrideTargetUser] = useState<User | null>(null);
+  const [overrideData, setOverrideData] = useState<UserPermissionOverrides | null>(null);
+  const [overrideAllow, setOverrideAllow] = useState<string[]>([]);
+  const [overrideDeny, setOverrideDeny] = useState<string[]>([]);
+  const [overrideSearch, setOverrideSearch] = useState('');
+  const [isLoadingOverrides, setIsLoadingOverrides] = useState(false);
+  const [isSavingOverrides, setIsSavingOverrides] = useState(false);
 
   // Roster Filter
   const [rosterDate, setRosterDate] = useState('2026-11-03');
@@ -122,11 +155,14 @@ export const UserManagementView: React.FC = () => {
       setRoles(rList);
       setRosters(rosList);
       setSecurityLogs(sLogs);
+      if (rList.length > 0 && !rList.some((r) => r.id === selectedRoleId)) {
+        setSelectedRoleId(rList[0].id);
+      }
     } catch (err: any) {
       console.error('Failed to load user management data:', err);
       addToast({
         type: 'error',
-        title: isBn ? 'তথ্য লোড ব্যর্থ' : 'Failed to load user data',
+        title: 'Failed to load user data',
         description: err.message || 'Network error',
       });
     } finally {
@@ -154,16 +190,15 @@ export const UserManagementView: React.FC = () => {
       setUsers((prev) => prev.map((u) => (u.id === user.id ? updated : u)));
       addToast({
         type: 'success',
-        title: isBn ? 'স্ট্যাটাস পরিবর্তিত' : 'Status Updated',
+        title: 'Status Updated',
         description: `${user.name} is now ${nextStatus.toUpperCase()}`,
       });
-      // Refresh security logs
       const logs = await api.users.listSecurityLogs();
       setSecurityLogs(logs);
     } catch (err: any) {
       addToast({
         type: 'error',
-        title: isBn ? 'ব্যর্থ হয়েছে' : 'Failed to update status',
+        title: 'Failed to update status',
         description: err.message,
       });
     }
@@ -180,7 +215,7 @@ export const UserManagementView: React.FC = () => {
       setCopiedPass(false);
       addToast({
         type: 'success',
-        title: isBn ? 'পাসওয়ার্ড রিসেট সফল' : 'Temporary Password Generated',
+        title: 'Temporary Password Generated',
         description: `Issued temporary credential for ${user.name}`,
       });
       const logs = await api.users.listSecurityLogs();
@@ -188,7 +223,7 @@ export const UserManagementView: React.FC = () => {
     } catch (err: any) {
       addToast({
         type: 'error',
-        title: isBn ? 'রিসেট ব্যর্থ' : 'Reset Failed',
+        title: 'Reset Failed',
         description: err.message,
       });
     }
@@ -210,9 +245,12 @@ export const UserManagementView: React.FC = () => {
         permissions: editablePermissions,
       });
       setRoles((prev) => prev.map((r) => (r.id === selectedRoleId ? updated : r)));
+      if (currentUser?.role === selectedRoleId) {
+        await refreshCurrentUser();
+      }
       addToast({
         type: 'success',
-        title: isBn ? 'পারমিশন সংরক্ষিত' : 'Permissions Saved',
+        title: 'Permissions Saved',
         description: `RBAC permissions for ${updated.name} updated successfully`,
       });
       const logs = await api.users.listSecurityLogs();
@@ -220,7 +258,7 @@ export const UserManagementView: React.FC = () => {
     } catch (err: any) {
       addToast({
         type: 'error',
-        title: isBn ? 'সংরক্ষণ ব্যর্থ' : 'Failed to save',
+        title: 'Failed to save permissions',
         description: err.message,
       });
     } finally {
@@ -228,11 +266,192 @@ export const UserManagementView: React.FC = () => {
     }
   };
 
-  // Toggle single permission checkbox
+  // Toggle single permission checkbox (expanding wildcards if needed)
   const togglePermission = (perm: string) => {
-    setEditablePermissions((prev) =>
-      prev.includes(perm) ? prev.filter((p) => p !== perm) : [...prev, perm]
-    );
+    if (selectedRoleId === 'super_admin') return;
+    setEditablePermissions((prev) => togglePermissionInList(prev, perm));
+  };
+
+  const toggleModulePermissions = (moduleKeys: string[], selectAll: boolean) => {
+    if (selectedRoleId === 'super_admin') return;
+    setEditablePermissions((prev) => setModulePermissionsInList(prev, moduleKeys, selectAll));
+  };
+
+  const openCreateRoleModal = () => {
+    setEditingRole(null);
+    setRoleForm({
+      id: '',
+      name: '',
+      description: '',
+      cloneFromRoleId: '',
+    });
+    setIsRoleModalOpen(true);
+  };
+
+  const openEditRoleModal = (role: ClinicRoleDefinition) => {
+    setEditingRole(role);
+    setRoleForm({
+      id: role.id,
+      name: role.name,
+      description: role.description,
+      cloneFromRoleId: '',
+    });
+    setIsRoleModalOpen(true);
+  };
+
+  const handleSaveRoleMeta = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!roleForm.name.trim()) {
+      addToast({
+        type: 'warning',
+        title: 'Role name required',
+        description: 'Enter a descriptive role name.',
+      });
+      return;
+    }
+    setIsSavingRoleMeta(true);
+    try {
+      if (editingRole) {
+        const updated = await api.users.updateRole(editingRole.id, {
+          name: roleForm.name.trim(),
+          description: roleForm.description.trim(),
+        });
+        setRoles((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+        addToast({
+          type: 'success',
+          title: 'Role Updated',
+          description: `${updated.name} details saved.`,
+        });
+      } else {
+        const sourceRole = roles.find((r) => r.id === roleForm.cloneFromRoleId);
+        const clonedPermissions = sourceRole ? expandPermissionsToKeys(sourceRole.permissions) : [];
+        const created = await api.users.createRole({
+          id: roleForm.id.trim() || undefined,
+          name: roleForm.name.trim(),
+          description: roleForm.description.trim(),
+          permissions: clonedPermissions,
+        });
+        setRoles((prev) => [...prev, created]);
+        setSelectedRoleId(created.id);
+        addToast({
+          type: 'success',
+          title: 'Custom Role Created',
+          description: `${created.name} is ready for permission assignment.`,
+        });
+      }
+      setIsRoleModalOpen(false);
+      setEditingRole(null);
+      const logs = await api.users.listSecurityLogs();
+      setSecurityLogs(logs);
+    } catch (err: any) {
+      addToast({
+        type: 'error',
+        title: editingRole ? 'Failed to update role' : 'Failed to create role',
+        description: err.message || 'Unable to save role',
+      });
+    } finally {
+      setIsSavingRoleMeta(false);
+    }
+  };
+
+  const handleConfirmDeleteRole = async () => {
+    if (!rolePendingDelete) return;
+    setIsDeletingRole(true);
+    try {
+      await api.users.deleteRole(rolePendingDelete.id);
+      const nextRoles = roles.filter((r) => r.id !== rolePendingDelete.id);
+      setRoles(nextRoles);
+      if (selectedRoleId === rolePendingDelete.id && nextRoles.length > 0) {
+        setSelectedRoleId(nextRoles[0].id);
+      }
+      addToast({
+        type: 'success',
+        title: 'Role Deleted',
+        description: `Custom role ${rolePendingDelete.name} has been removed.`,
+      });
+      setRolePendingDelete(null);
+      const logs = await api.users.listSecurityLogs();
+      setSecurityLogs(logs);
+    } catch (err: any) {
+      addToast({
+        type: 'error',
+        title: 'Cannot delete role',
+        description: err.message || 'Reassign any staff using this role first.',
+      });
+    } finally {
+      setIsDeletingRole(false);
+    }
+  };
+
+  const openUserOverridesModal = async (user: User) => {
+    setOverrideTargetUser(user);
+    setOverrideSearch('');
+    setIsLoadingOverrides(true);
+    try {
+      const data = await api.users.getUserPermissions(user.id);
+      setOverrideData(data);
+      setOverrideAllow(data.allow || []);
+      setOverrideDeny(data.deny || []);
+    } catch (err: any) {
+      addToast({
+        type: 'error',
+        title: 'Failed to load user permissions',
+        description: err.message || 'Network error',
+      });
+      setOverrideTargetUser(null);
+    } finally {
+      setIsLoadingOverrides(false);
+    }
+  };
+
+  const setUserPermissionState = (permKey: string, state: 'inherited' | 'allow' | 'deny') => {
+    if (state === 'allow') {
+      setOverrideAllow((prev) => (prev.includes(permKey) ? prev : [...prev, permKey]));
+      setOverrideDeny((prev) => prev.filter((k) => k !== permKey));
+    } else if (state === 'deny') {
+      setOverrideDeny((prev) => (prev.includes(permKey) ? prev : [...prev, permKey]));
+      setOverrideAllow((prev) => prev.filter((k) => k !== permKey));
+    } else {
+      setOverrideAllow((prev) => prev.filter((k) => k !== permKey));
+      setOverrideDeny((prev) => prev.filter((k) => k !== permKey));
+    }
+  };
+
+  const handleSaveUserOverrides = async () => {
+    if (!overrideTargetUser) return;
+    setIsSavingOverrides(true);
+    try {
+      const saved = await api.users.updateUserPermissions(overrideTargetUser.id, {
+        allow: overrideAllow,
+        deny: overrideDeny,
+        reason: 'Admin Staff Permission Override',
+      });
+      setOverrideData(saved);
+      setUsers((prev) =>
+        prev.map((u) =>
+          u.id === overrideTargetUser.id ? { ...u, permissions: saved.effectivePermissions } : u
+        )
+      );
+      if (currentUser?.id === overrideTargetUser.id) {
+        await refreshCurrentUser();
+      }
+      addToast({
+        type: 'success',
+        title: 'User Permissions Updated',
+        description: `Saved custom overrides for ${overrideTargetUser.name}`,
+      });
+      setOverrideTargetUser(null);
+      const logs = await api.users.listSecurityLogs();
+      setSecurityLogs(logs);
+    } catch (err: any) {
+      addToast({
+        type: 'error',
+        title: 'Failed to save user permissions',
+        description: err.message || 'Network error',
+      });
+    } finally {
+      setIsSavingOverrides(false);
+    }
   };
 
   // Doctors list
@@ -311,8 +530,8 @@ export const UserManagementView: React.FC = () => {
       designation: u.designation || '',
       specialization: u.specialization || '',
       bmdcRegNo: u.bmdcRegNo || '',
-      consultationFeeBDT: u.consultationFeeBDT || 2000,
-      followUpFeeBDT: u.followUpFeeBDT || 1000,
+      consultationFeeBDT: u.consultationFeeBDT ?? 2000,
+      followUpFeeBDT: u.followUpFeeBDT ?? 1000,
       roomNumber: u.roomNumber || '',
       shift: u.shift || 'morning',
       certifications: u.certifications || [],
@@ -331,28 +550,45 @@ export const UserManagementView: React.FC = () => {
       return;
     }
 
+    const payload = {
+      ...formData,
+      branchId: formData.branchId || activeBranchId || branches[0]?.id || '',
+      consultationFeeBDT:
+        formData.role === 'doctor'
+          ? Math.max(0, Number.isFinite(Number(formData.consultationFeeBDT)) ? Number(formData.consultationFeeBDT) : 0)
+          : undefined,
+      followUpFeeBDT:
+        formData.role === 'doctor'
+          ? Math.max(0, Number.isFinite(Number(formData.followUpFeeBDT)) ? Number(formData.followUpFeeBDT) : 0)
+          : undefined,
+    };
+
     try {
       if (editingUser) {
-        const updated = await api.users.update(editingUser.id, formData);
+        const updated = await api.users.update(editingUser.id, payload);
         setUsers((prev) => prev.map((u) => (u.id === editingUser.id ? updated : u)));
+        if (currentUser?.id === editingUser.id) {
+          await refreshCurrentUser();
+        }
         addToast({
           type: 'success',
-          title: isBn ? 'স্টাফ আপডেট সফল' : 'Staff Profile Updated',
+          title: 'Staff Profile Updated',
           description: `${updated.name} updated successfully`,
         });
       } else {
-        const created = await api.users.create(formData);
+        const created = await api.users.create(payload);
         setUsers((prev) => [created, ...prev]);
         addToast({
           type: 'success',
-          title: isBn ? 'নতুন স্টাফ যুক্ত হয়েছে' : 'Staff Registered',
+          title: 'Staff Registered',
           description: `${created.name} added to ${created.branchName}`,
         });
       }
       setIsAddStaffOpen(false);
       setEditingUser(null);
-      const logs = await api.users.listSecurityLogs();
+      const [logs, latestRoles] = await Promise.all([api.users.listSecurityLogs(), api.users.listRoles()]);
       setSecurityLogs(logs);
+      setRoles(latestRoles);
     } catch (err: any) {
       addToast({
         type: 'error',
@@ -409,84 +645,43 @@ export const UserManagementView: React.FC = () => {
     }
   };
 
-  // Standard permission catalog categorized by module
-  const permissionCatalog = [
-    {
-      category: 'Users & RBAC Governance',
-      categoryBn: 'ইউজার ও রোল নিয়ন্ত্রণ',
-      items: [
-        { key: 'users.view', label: 'View Staff Directory & Profiles' },
-        { key: 'users.create', label: 'Register New Staff Member' },
-        { key: 'users.edit', label: 'Modify Staff Roles, Fees & Data' },
-        { key: 'users.delete', label: 'Suspend or Deactivate User Accounts' },
-        { key: 'users.roles', label: 'Edit Role Permission Schemas' },
-        { key: 'users.security', label: 'View Security Audit Logs & 2FA Logs' },
-        { key: 'users.roster', label: 'Assign & Modify Daily Duty Rosters' },
-      ],
-    },
-    {
-      category: 'Clinical Desk & EMR',
-      categoryBn: 'ক্লিনিক্যাল ও প্রেসক্রিপশন',
-      items: [
-        { key: 'clinical.consultation', label: 'Doctor OPD Consultation Desk Access' },
-        { key: 'clinical.consultation_view', label: 'View Consultation Records (Read-Only)' },
-        { key: 'clinical.prescription', label: 'Issue Digital Rx with BMDC Reg' },
-        { key: 'clinical.documents', label: 'Upload Medical Photos & Consent Forms' },
-        { key: 'calendar.view', label: 'View Central Clinic Scheduling Calendar' },
-        { key: 'calendar.manage_slots', label: 'Block or Customize Doctor Time Slots' },
-      ],
-    },
-    {
-      category: 'Aesthetic Packages & Procedures',
-      categoryBn: 'প্যাকেজ ও ট্রিটমেন্ট সেশন',
-      items: [
-        { key: 'packages.view', label: 'View Patient Package Cards' },
-        { key: 'packages.deduct', label: 'Perform Session Punch/Deduction' },
-        { key: 'treatments.execute', label: 'Log Laser & Energy Device Parameters' },
-      ],
-    },
-    {
-      category: 'Billing, Cashier & Financials',
-      categoryBn: 'বিলিং, পেমেন্ট ও ক্যাশিয়ার',
-      items: [
-        { key: 'billing.view', label: 'View Invoices & Receipts' },
-        { key: 'billing.create', label: 'Generate New Invoices (POS)' },
-        { key: 'billing.collect_payment', label: 'Collect Cash, Card & bKash/Nagad' },
-        { key: 'billing.discount_unlimited', label: 'Override Discount Limit (> 5%)' },
-        { key: 'billing.closing', label: 'Perform Daily Evening Cash Closing' },
-        { key: 'billing.refund', label: 'Issue Bill Void & Refund Clearances' },
-      ],
-    },
-    {
-      category: 'Patients & CRM Relations',
-      categoryBn: 'পেশেন্ট ও সিআরএম রিলেশন',
-      items: [
-        { key: 'patients.view', label: 'View Patient Directory & History' },
-        { key: 'patients.create', label: 'Register New Patients' },
-        { key: 'patients.edit', label: 'Update Contact, Allergies & Skin Type' },
-        { key: 'patients.delete', label: 'Flag & Archive Patient Records' },
-        { key: 'patients.export', label: 'Export Patient Data to Excel/CSV' },
-        { key: 'appointments.view', label: 'View Appointment Pipeline' },
-        { key: 'appointments.book', label: 'Create Instant Bookings' },
-        { key: 'appointments.checkin', label: 'Perform Reception Physical Check-In' },
-        { key: 'followups.view', label: 'View Call Center Follow-up Pipeline' },
-      ],
-    },
-    {
-      category: 'Inventory & Gateways',
-      categoryBn: 'ইনভেন্টরি ও গেটওয়ে',
-      items: [
-        { key: 'inventory.view', label: 'View Stock Balances & Batches' },
-        { key: 'inventory.create', label: 'Add New Products & SKU Codes' },
-        { key: 'inventory.purchase', label: 'Create Purchase Orders (PO)' },
-        { key: 'inventory.grn', label: 'Accept Goods Received Notes (GRN)' },
-        { key: 'inventory.adjust', label: 'Log Damage, Tester & Clinic Use' },
-        { key: 'settings.sms', label: 'Configure SMS Gateway & Masking' },
-        { key: 'settings.email', label: 'Configure cPanel SMTP Email Gateway' },
-        { key: 'audit.view', label: 'System Audit Trail Access' },
-      ],
-    },
-  ];
+  const selectedRoleDef = useMemo(
+    () => roles.find((r) => r.id === selectedRoleId) || null,
+    [roles, selectedRoleId]
+  );
+
+  const selectedPermissionCount = useMemo(
+    () => expandPermissionsToKeys(editablePermissions).length,
+    [editablePermissions]
+  );
+
+  const filteredPermissionCatalog = useMemo(() => {
+    const q = permissionSearch.trim().toLowerCase();
+    if (!q) return PERMISSION_CATALOG;
+    return PERMISSION_CATALOG.map((mod) => ({
+      ...mod,
+      items: mod.items.filter(
+        (item) =>
+          mod.category.toLowerCase().includes(q) ||
+          item.label.toLowerCase().includes(q) ||
+          item.key.toLowerCase().includes(q)
+      ),
+    })).filter((mod) => mod.items.length > 0);
+  }, [permissionSearch]);
+
+  const filteredOverrideCatalog = useMemo(() => {
+    const q = overrideSearch.trim().toLowerCase();
+    if (!q) return PERMISSION_CATALOG;
+    return PERMISSION_CATALOG.map((mod) => ({
+      ...mod,
+      items: mod.items.filter(
+        (item) =>
+          mod.category.toLowerCase().includes(q) ||
+          item.label.toLowerCase().includes(q) ||
+          item.key.toLowerCase().includes(q)
+      ),
+    })).filter((mod) => mod.items.length > 0);
+  }, [overrideSearch]);
 
   return (
     <div className="space-y-6 pb-12">
@@ -704,15 +899,12 @@ export const UserManagementView: React.FC = () => {
                 onChange={(e) => setRoleFilter(e.target.value)}
                 className="text-xs border border-slate-200 rounded-lg px-3 py-2 bg-white text-slate-700 focus:outline-hidden focus:ring-2 focus:ring-blue-500"
               >
-                <option value="all">{isBn ? 'সব পদবী (Roles)' : 'All Roles'}</option>
-                <option value="doctor">Doctor / Specialist</option>
-                <option value="therapist">Aesthetic Therapist</option>
-                <option value="receptionist">Receptionist</option>
-                <option value="cashier">Cashier</option>
-                <option value="inventory_manager">Inventory Manager</option>
-                <option value="call_center">Call Center</option>
-                <option value="admin_manager">Operations Manager</option>
-                <option value="super_admin">Super Admin</option>
+                <option value="all">All Roles</option>
+                {roles.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.name}
+                  </option>
+                ))}
               </select>
 
               {/* Status Filter */}
@@ -808,7 +1000,7 @@ export const UserManagementView: React.FC = () => {
                                   : 'bg-slate-100 text-slate-600 border border-slate-200'
                               }`}
                             >
-                              {u.role.replace('_', ' ')}
+                              {roles.find((r) => r.id === u.role)?.name || u.role.replace(/_/g, ' ')}
                             </span>
                             <p className="text-[11px] text-slate-500 truncate max-w-[200px] mt-0.5">
                               {u.designation || u.specialization || 'Clinical Staff'}
@@ -869,6 +1061,18 @@ export const UserManagementView: React.FC = () => {
                           {/* Actions */}
                           <td className="py-3 px-4 text-right">
                             <div className="flex items-center justify-end gap-1.5">
+                              {/* Individual Permission Overrides */}
+                              {u.role !== 'super_admin' && (
+                                <button
+                                  type="button"
+                                  onClick={() => openUserOverridesModal(u)}
+                                  title="Custom User Permissions"
+                                  className="p-1.5 rounded-lg text-slate-500 hover:text-indigo-600 hover:bg-indigo-50 transition-colors cursor-pointer"
+                                >
+                                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+
                               {/* Edit Profile */}
                               <button
                                 type="button"
@@ -922,14 +1126,27 @@ export const UserManagementView: React.FC = () => {
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
           {/* Roles Selection (Left 4 cols) */}
           <div className="lg:col-span-4 space-y-3">
-            <h3 className="text-sm font-bold text-slate-800 tracking-tight flex items-center justify-between">
-              <span>{isBn ? 'ক্লিনিক রোলসমূহ' : 'Clinic Roles'}</span>
-              <span className="text-xs font-normal text-slate-400">8 predefined roles</span>
-            </h3>
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-bold text-slate-800 tracking-tight">Clinic Roles</h3>
+                <p className="text-[11px] text-slate-400">{roles.length} active roles</p>
+              </div>
+              <button
+                type="button"
+                onClick={openCreateRoleModal}
+                className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs rounded-lg shadow-xs transition-colors cursor-pointer flex items-center gap-1"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Create Role</span>
+              </button>
+            </div>
 
-            <div className="space-y-2">
+            <div className="space-y-2 max-h-[700px] overflow-y-auto pr-1">
               {roles.map((r) => {
                 const isSelected = selectedRoleId === r.id;
+                const activeCount = r.permissions.includes('*')
+                  ? ALL_PERMISSION_KEYS.length
+                  : expandPermissionsToKeys(r.permissions).length;
                 return (
                   <button
                     key={r.id}
@@ -941,18 +1158,25 @@ export const UserManagementView: React.FC = () => {
                         : 'border-slate-200 bg-white hover:bg-slate-50 hover:border-slate-300'
                     }`}
                   >
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <span className="font-bold text-xs text-slate-900">{r.name}</span>
-                        {r.isSystemRole && (
-                          <span className="text-[9px] font-bold px-1.5 py-0.5 rounded-sm bg-amber-50 text-amber-700 border border-amber-200 uppercase">
+                    <div className="min-w-0 pr-2">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="font-bold text-xs text-slate-900 truncate">{r.name}</span>
+                        {r.isSystemRole !== false ? (
+                          <span className="text-[9px] font-bold px-1.5 py-0.5 rounded-sm bg-amber-50 text-amber-700 border border-amber-200 uppercase shrink-0">
                             System
+                          </span>
+                        ) : (
+                          <span className="text-[9px] font-bold px-1.5 py-0.5 rounded-sm bg-indigo-50 text-indigo-700 border border-indigo-200 uppercase shrink-0">
+                            Custom
                           </span>
                         )}
                       </div>
-                      <p className="text-[11px] text-slate-500 mt-0.5 line-clamp-1">{r.description}</p>
+                      <p className="text-[11px] text-slate-500 mt-0.5 line-clamp-1">
+                        {r.description || `Role key: ${r.id}`}
+                      </p>
                       <span className="text-[10px] text-slate-400 mt-1 inline-block">
-                        {r.permissions.length} active permissions • {r.userCount} users
+                        {r.permissions.includes('*') ? 'Full Unrestricted Access' : `${activeCount} permissions`} •{' '}
+                        {r.userCount} users
                       </span>
                     </div>
                     <ChevronRight
@@ -967,76 +1191,165 @@ export const UserManagementView: React.FC = () => {
           </div>
 
           {/* Granular Permission Checklist (Right 8 cols) */}
-          <div className="lg:col-span-8 bg-white p-6 rounded-xl border border-slate-200 shadow-2xs space-y-6">
+          <div className="lg:col-span-8 bg-white p-6 rounded-xl border border-slate-200 shadow-2xs space-y-5">
             {/* Header */}
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
-              <div>
-                <h3 className="text-base font-bold text-slate-900 tracking-tight">
-                  Permissions Matrix: {roles.find((r) => r.id === selectedRoleId)?.name}
-                </h3>
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h3 className="text-base font-bold text-slate-900 tracking-tight truncate">
+                    Permissions Matrix: {selectedRoleDef?.name || selectedRoleId}
+                  </h3>
+                  {selectedRoleDef && (
+                    <button
+                      type="button"
+                      onClick={() => openEditRoleModal(selectedRoleDef)}
+                      title="Edit Role Name & Description"
+                      className="p-1 text-slate-400 hover:text-blue-600 hover:bg-blue-50 rounded-md cursor-pointer"
+                    >
+                      <Edit2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                  {selectedRoleDef && selectedRoleDef.isSystemRole === false && (
+                    <button
+                      type="button"
+                      onClick={() => setRolePendingDelete(selectedRoleDef)}
+                      title="Delete Custom Role"
+                      className="p-1 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-md cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Configure granular role-based privileges and screen accessibility
+                  Configure granular role-based privileges across every clinic module
                 </p>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2.5 shrink-0">
                 <span className="text-xs text-slate-500">
-                  <span className="font-bold text-blue-600">{editablePermissions.length}</span> permissions selected
+                  <span className="font-bold text-blue-600">{selectedPermissionCount}</span> /{' '}
+                  {ALL_PERMISSION_KEYS.length} enabled
                 </span>
                 <button
                   type="button"
                   onClick={handleSaveRolePermissions}
-                  disabled={savingRoleId === selectedRoleId}
-                  className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs rounded-xl shadow-xs transition-colors cursor-pointer flex items-center gap-1.5"
+                  disabled={savingRoleId === selectedRoleId || selectedRoleId === 'super_admin'}
+                  className="px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-semibold text-xs rounded-xl shadow-xs transition-colors cursor-pointer flex items-center gap-1.5"
                 >
                   {savingRoleId === selectedRoleId ? (
                     <RefreshCw className="w-3.5 h-3.5 animate-spin" />
                   ) : (
                     <Check className="w-3.5 h-3.5" />
                   )}
-                  <span>{isBn ? 'সংরক্ষণ করুন' : 'Save Changes'}</span>
+                  <span>Save Changes</span>
                 </button>
               </div>
             </div>
 
+            {selectedRoleId === 'super_admin' && (
+              <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-800 flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-amber-600 shrink-0" />
+                <span>
+                  Super Admin always retains full unrestricted system access across all clinic modules and branches.
+                </span>
+              </div>
+            )}
+
+            {/* Search + Bulk Actions Toolbar */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div className="relative flex-1">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={permissionSearch}
+                  onChange={(e) => setPermissionSearch(e.target.value)}
+                  placeholder="Search module or permission key..."
+                  className="w-full pl-8 pr-3 py-1.5 text-xs border border-slate-200 rounded-lg bg-slate-50/50 focus:outline-hidden focus:ring-2 focus:ring-blue-500"
+                />
+              </div>
+              {selectedRoleId !== 'super_admin' && (
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setEditablePermissions([...ALL_PERMISSION_KEYS])}
+                    className="px-2.5 py-1.5 text-[11px] font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg cursor-pointer"
+                  >
+                    Grant All
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditablePermissions([])}
+                    className="px-2.5 py-1.5 text-[11px] font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-lg cursor-pointer"
+                  >
+                    Clear All
+                  </button>
+                </div>
+              )}
+            </div>
+
             {/* Modules Checkboxes */}
             <div className="space-y-6 max-h-[600px] overflow-y-auto pr-2">
-              {permissionCatalog.map((module) => (
-                <div key={module.category} className="space-y-2.5">
-                  <div className="flex items-center gap-2 border-b border-slate-100 pb-1.5">
-                    <span className="text-xs font-bold text-slate-800 uppercase tracking-wider">
-                      {isBn ? module.categoryBn : module.category}
-                    </span>
-                  </div>
+              {filteredPermissionCatalog.map((module) => {
+                const moduleKeys = module.items.map((item) => item.key);
+                const grantedCount = moduleKeys.filter((k) =>
+                  isPermissionKeyGranted(editablePermissions, k)
+                ).length;
+                const allModuleSelected = grantedCount === moduleKeys.length && moduleKeys.length > 0;
 
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                    {module.items.map((item) => {
-                      const isChecked = editablePermissions.includes(item.key);
-                      return (
-                        <label
-                          key={item.key}
-                          className={`flex items-start gap-2.5 p-2.5 rounded-lg border transition-all cursor-pointer ${
-                            isChecked
-                              ? 'bg-blue-50/40 border-blue-200'
-                              : 'bg-white border-slate-200 hover:bg-slate-50'
-                          }`}
+                return (
+                  <div key={module.id} className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-1.5">
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-bold text-slate-800 uppercase tracking-wider">
+                          {module.category}
+                        </span>
+                        <span className="text-[10px] font-semibold text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded-sm">
+                          {grantedCount}/{moduleKeys.length}
+                        </span>
+                      </div>
+                      {selectedRoleId !== 'super_admin' && (
+                        <button
+                          type="button"
+                          onClick={() => toggleModulePermissions(moduleKeys, !allModuleSelected)}
+                          className="text-[11px] font-semibold text-blue-600 hover:text-blue-700 cursor-pointer"
                         >
-                          <input
-                            type="checkbox"
-                            checked={isChecked}
-                            onChange={() => togglePermission(item.key)}
-                            className="mt-0.5 w-4 h-4 rounded-sm border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
-                          />
-                          <div className="text-xs">
-                            <span className="font-semibold text-slate-800 block">{item.label}</span>
-                            <span className="text-[10px] text-slate-400 font-mono">{item.key}</span>
-                          </div>
-                        </label>
-                      );
-                    })}
+                          {allModuleSelected ? 'Clear Module' : 'Select All'}
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                      {module.items.map((item) => {
+                        const isChecked = isPermissionKeyGranted(editablePermissions, item.key);
+                        return (
+                          <label
+                            key={item.key}
+                            className={`flex items-start gap-2.5 p-2.5 rounded-lg border transition-all ${
+                              selectedRoleId === 'super_admin' ? 'cursor-default opacity-80' : 'cursor-pointer'
+                            } ${
+                              isChecked
+                                ? 'bg-blue-50/40 border-blue-200'
+                                : 'bg-white border-slate-200 hover:bg-slate-50'
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              disabled={selectedRoleId === 'super_admin'}
+                              onChange={() => togglePermission(item.key)}
+                              className="mt-0.5 w-4 h-4 rounded-sm border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                            />
+                            <div className="text-xs">
+                              <span className="font-semibold text-slate-800 block">{item.label}</span>
+                              <span className="text-[10px] text-slate-400 font-mono">{item.key}</span>
+                            </div>
+                          </label>
+                        );
+                      })}
+                    </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         </div>
@@ -1114,11 +1427,11 @@ export const UserManagementView: React.FC = () => {
                   </p>
                   <p className="flex items-center justify-between">
                     <span className="text-slate-400">New Consultation:</span>
-                    <span className="font-mono font-bold text-slate-900">৳ {doc.consultationFeeBDT || 2000}</span>
+                    <span className="font-mono font-bold text-slate-900">৳ {doc.consultationFeeBDT ?? 2000}</span>
                   </p>
                   <p className="flex items-center justify-between">
                     <span className="text-slate-400">Follow-up Fee:</span>
-                    <span className="font-mono font-bold text-slate-900">৳ {doc.followUpFeeBDT || 1000}</span>
+                    <span className="font-mono font-bold text-slate-900">৳ {doc.followUpFeeBDT ?? 1000}</span>
                   </p>
                 </div>
 
@@ -1574,16 +1887,17 @@ export const UserManagementView: React.FC = () => {
                   <select
                     value={formData.role}
                     onChange={(e) => setFormData({ ...formData, role: e.target.value as UserRole })}
-                    className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2 bg-white focus:ring-2 focus:ring-blue-500 capitalize"
+                    className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2 bg-white focus:ring-2 focus:ring-blue-500"
                   >
-                    <option value="doctor">Doctor / Specialist</option>
-                    <option value="therapist">Aesthetic Laser Therapist</option>
-                    <option value="receptionist">Front Desk Receptionist</option>
-                    <option value="cashier">Cashier & Accounts</option>
-                    <option value="inventory_manager">Inventory Manager</option>
-                    <option value="call_center">Call Center Agent</option>
-                    <option value="admin_manager">Operations Manager</option>
-                    <option value="super_admin">Super Admin</option>
+                    {roles.length === 0 ? (
+                      <option value={formData.role}>{formData.role}</option>
+                    ) : (
+                      roles.map((r) => (
+                        <option key={r.id} value={r.id}>
+                          {r.name}
+                        </option>
+                      ))
+                    )}
                   </select>
                 </div>
 
@@ -1647,8 +1961,17 @@ export const UserManagementView: React.FC = () => {
                       </label>
                       <input
                         type="number"
+                        min={0}
+                        step={1}
                         value={formData.consultationFeeBDT}
-                        onChange={(e) => setFormData({ ...formData, consultationFeeBDT: Number(e.target.value) })}
+                        onChange={(e) => {
+                          const raw = e.target.value;
+                          const parsed = raw === '' ? 0 : Math.max(0, Number(raw));
+                          setFormData({
+                            ...formData,
+                            consultationFeeBDT: Number.isFinite(parsed) ? parsed : 0,
+                          });
+                        }}
                         className="w-full text-xs border border-slate-200 rounded-lg px-3 py-1.5 bg-white font-mono"
                       />
                     </div>
@@ -1658,8 +1981,17 @@ export const UserManagementView: React.FC = () => {
                       </label>
                       <input
                         type="number"
+                        min={0}
+                        step={1}
                         value={formData.followUpFeeBDT}
-                        onChange={(e) => setFormData({ ...formData, followUpFeeBDT: Number(e.target.value) })}
+                        onChange={(e) => {
+                          const raw = e.target.value;
+                          const parsed = raw === '' ? 0 : Math.max(0, Number(raw));
+                          setFormData({
+                            ...formData,
+                            followUpFeeBDT: Number.isFinite(parsed) ? parsed : 0,
+                          });
+                        }}
                         className="w-full text-xs border border-slate-200 rounded-lg px-3 py-1.5 bg-white font-mono"
                       />
                     </div>
@@ -1938,6 +2270,339 @@ export const UserManagementView: React.FC = () => {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* MODAL 4: CREATE / EDIT CUSTOM ROLE                                        */}
+      {/* ========================================================================= */}
+      {isRoleModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full shadow-2xl border border-slate-200 overflow-hidden">
+            <div className="flex items-center justify-between p-5 border-b border-slate-100 bg-slate-50">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-lg bg-blue-600 text-white flex items-center justify-center font-bold">
+                  <ShieldCheck className="w-4 h-4" />
+                </div>
+                <h3 className="font-bold text-base text-slate-900">
+                  {editingRole ? 'Edit Clinic Role' : 'Create Custom Role'}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsRoleModalOpen(false);
+                  setEditingRole(null);
+                }}
+                className="text-slate-400 hover:text-slate-600 p-1 rounded-md cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveRoleMeta} className="p-6 space-y-4 text-xs">
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Role Name *</label>
+                <input
+                  type="text"
+                  required
+                  value={roleForm.name}
+                  onChange={(e) => setRoleForm({ ...roleForm, name: e.target.value })}
+                  placeholder="e.g. Senior Aesthetic Nurse"
+                  className="w-full border border-slate-200 rounded-lg px-3 py-2 focus:ring-2 focus:ring-blue-500"
+                />
+              </div>
+
+              {!editingRole && (
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Role Identifier (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={roleForm.id}
+                    onChange={(e) => setRoleForm({ ...roleForm, id: e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, '_') })}
+                    placeholder="Auto-generated from name (e.g. senior_aesthetic_nurse)"
+                    className="w-full border border-slate-200 rounded-lg px-3 py-2 font-mono text-[11px] focus:ring-2 focus:ring-blue-500"
+                  />
+                </div>
+              )}
+
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Description</label>
+                <textarea
+                  rows={2}
+                  value={roleForm.description}
+                  onChange={(e) => setRoleForm({ ...roleForm, description: e.target.value })}
+                  placeholder="Describe the responsibilities and operational scope of this role"
+                  className="w-full border border-slate-200 rounded-lg px-3 py-2 focus:ring-2 focus:ring-blue-500"
+                />
+              </div>
+
+              {!editingRole && (
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Clone Permissions From (Optional)
+                  </label>
+                  <select
+                    value={roleForm.cloneFromRoleId}
+                    onChange={(e) => setRoleForm({ ...roleForm, cloneFromRoleId: e.target.value })}
+                    className="w-full border border-slate-200 rounded-lg px-3 py-2 bg-white focus:ring-2 focus:ring-blue-500"
+                  >
+                    <option value="">Start with empty permissions</option>
+                    {roles.map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsRoleModalOpen(false);
+                    setEditingRole(null);
+                  }}
+                  className="px-4 py-2 border border-slate-200 text-slate-600 rounded-xl hover:bg-slate-50 cursor-pointer font-semibold"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSavingRoleMeta}
+                  className="px-5 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-semibold rounded-xl shadow-xs cursor-pointer"
+                >
+                  {isSavingRoleMeta ? 'Saving...' : editingRole ? 'Save Role' : 'Create Role'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* MODAL 5: DELETE CUSTOM ROLE CONFIRMATION                                  */}
+      {/* ========================================================================= */}
+      {rolePendingDelete && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full shadow-2xl border border-slate-200 p-6 space-y-4">
+            <div className="w-12 h-12 rounded-xl bg-rose-50 text-rose-600 flex items-center justify-center mx-auto">
+              <AlertTriangle className="w-6 h-6" />
+            </div>
+            <div className="text-center space-y-1.5">
+              <h3 className="font-bold text-base text-slate-900">Delete Custom Role</h3>
+              <p className="text-xs text-slate-500">
+                Are you sure you want to permanently delete{' '}
+                <strong className="text-slate-800">{rolePendingDelete.name}</strong>?
+              </p>
+              {rolePendingDelete.userCount > 0 && (
+                <p className="text-[11px] font-semibold text-rose-600 bg-rose-50 border border-rose-200 rounded-lg p-2">
+                  {rolePendingDelete.userCount} staff member(s) are currently assigned to this role. Reassign them before deleting.
+                </p>
+              )}
+            </div>
+            <div className="flex items-center justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                onClick={() => setRolePendingDelete(null)}
+                className="flex-1 py-2 border border-slate-200 text-slate-600 text-xs font-semibold rounded-xl hover:bg-slate-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isDeletingRole}
+                onClick={handleConfirmDeleteRole}
+                className="flex-1 py-2 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-xs font-semibold rounded-xl cursor-pointer"
+              >
+                {isDeletingRole ? 'Deleting...' : 'Delete Role'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* MODAL 6: PER-USER PERMISSION OVERRIDES                                    */}
+      {/* ========================================================================= */}
+      {overrideTargetUser && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl max-w-3xl w-full shadow-2xl border border-slate-200 overflow-hidden my-8">
+            <div className="flex items-center justify-between p-5 border-b border-slate-100 bg-slate-50">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-lg bg-indigo-600 text-white flex items-center justify-center font-bold">
+                  <SlidersHorizontal className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-base text-slate-900">
+                    Individual Permissions: {overrideTargetUser.name}
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    Base Role:{' '}
+                    <span className="font-semibold text-slate-700">
+                      {roles.find((r) => r.id === overrideTargetUser.role)?.name || overrideTargetUser.role}
+                    </span>{' '}
+                    • Override specific permissions for this staff member without altering the role template
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setOverrideTargetUser(null)}
+                className="text-slate-400 hover:text-slate-600 p-1 rounded-md cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                <div className="relative flex-1">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={overrideSearch}
+                    onChange={(e) => setOverrideSearch(e.target.value)}
+                    placeholder="Search permissions to allow or deny..."
+                    className="w-full pl-8 pr-3 py-1.5 text-xs border border-slate-200 rounded-lg bg-slate-50/50 focus:outline-hidden focus:ring-2 focus:ring-indigo-500"
+                  />
+                </div>
+                <div className="flex items-center gap-2 text-[11px]">
+                  <span className="px-2 py-1 rounded-md bg-emerald-50 text-emerald-700 font-semibold border border-emerald-200">
+                    +{overrideAllow.length} Allow
+                  </span>
+                  <span className="px-2 py-1 rounded-md bg-rose-50 text-rose-700 font-semibold border border-rose-200">
+                    -{overrideDeny.length} Deny
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOverrideAllow([]);
+                      setOverrideDeny([]);
+                    }}
+                    className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded-md cursor-pointer"
+                  >
+                    Reset to Role Defaults
+                  </button>
+                </div>
+              </div>
+
+              {isLoadingOverrides ? (
+                <div className="py-12 text-center text-xs text-slate-500 flex items-center justify-center gap-2">
+                  <RefreshCw className="w-4 h-4 animate-spin text-indigo-600" />
+                  <span>Loading user permissions...</span>
+                </div>
+              ) : (
+                <div className="space-y-5 max-h-[55vh] overflow-y-auto pr-1">
+                  {filteredOverrideCatalog.map((module) => (
+                    <div key={module.id} className="space-y-2">
+                      <div className="text-[11px] font-bold text-slate-700 uppercase tracking-wider border-b border-slate-100 pb-1">
+                        {module.category}
+                      </div>
+                      <div className="space-y-1.5">
+                        {module.items.map((item) => {
+                          const baseGranted = isPermissionKeyGranted(
+                            overrideData?.rolePermissions || [],
+                            item.key
+                          );
+                          const state: 'inherited' | 'allow' | 'deny' = overrideAllow.includes(item.key)
+                            ? 'allow'
+                            : overrideDeny.includes(item.key)
+                            ? 'deny'
+                            : 'inherited';
+
+                          return (
+                            <div
+                              key={item.key}
+                              className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-2.5 rounded-lg border border-slate-200 bg-white"
+                            >
+                              <div className="min-w-0">
+                                <p className="text-xs font-semibold text-slate-800">{item.label}</p>
+                                <div className="flex items-center gap-2 mt-0.5">
+                                  <span className="text-[10px] font-mono text-slate-400">{item.key}</span>
+                                  <span
+                                    className={`text-[10px] font-semibold px-1.5 py-0.2 rounded-sm ${
+                                      baseGranted
+                                        ? 'bg-emerald-50 text-emerald-700'
+                                        : 'bg-slate-100 text-slate-500'
+                                    }`}
+                                  >
+                                    Role: {baseGranted ? 'Granted' : 'Not Granted'}
+                                  </span>
+                                </div>
+                              </div>
+
+                              <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => setUserPermissionState(item.key, 'inherited')}
+                                  className={`px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors cursor-pointer ${
+                                    state === 'inherited'
+                                      ? 'bg-white text-slate-900 shadow-2xs'
+                                      : 'text-slate-500 hover:text-slate-800'
+                                  }`}
+                                >
+                                  Inherited
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setUserPermissionState(item.key, 'allow')}
+                                  className={`px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors cursor-pointer ${
+                                    state === 'allow'
+                                      ? 'bg-emerald-600 text-white shadow-2xs'
+                                      : 'text-slate-500 hover:text-emerald-700'
+                                  }`}
+                                >
+                                  Allow
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setUserPermissionState(item.key, 'deny')}
+                                  className={`px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors cursor-pointer ${
+                                    state === 'deny'
+                                      ? 'bg-rose-600 text-white shadow-2xs'
+                                      : 'text-slate-500 hover:text-rose-700'
+                                  }`}
+                                >
+                                  Deny
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setOverrideTargetUser(null)}
+                  className="px-4 py-2 border border-slate-200 text-slate-600 text-xs font-semibold rounded-xl hover:bg-slate-50 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={isLoadingOverrides || isSavingOverrides}
+                  onClick={handleSaveUserOverrides}
+                  className="px-5 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-semibold rounded-xl shadow-xs cursor-pointer flex items-center gap-1.5"
+                >
+                  {isSavingOverrides ? (
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Check className="w-3.5 h-3.5" />
+                  )}
+                  <span>Save User Permissions</span>
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

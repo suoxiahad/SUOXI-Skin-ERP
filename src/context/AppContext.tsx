@@ -37,6 +37,7 @@ interface AppContextType {
   activeBranchId: string;
   setActiveBranchId: (id: string) => void;
   refreshBranches: () => Promise<void>;
+  refreshCurrentUser: () => Promise<User | null>;
   language: Language;
   setLanguage: (lang: Language) => void;
   toasts: ToastMessage[];
@@ -628,6 +629,18 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     return mePayload.user;
   };
 
+  const refreshCurrentUser = async (): Promise<User | null> => {
+    try {
+      const mePayload = await api.auth.meWithMeta();
+      isAuthenticatedRef.current = true;
+      currentUserRef.current = mePayload.user;
+      setCurrentUser(mePayload.user);
+      return mePayload.user;
+    } catch {
+      return currentUserRef.current;
+    }
+  };
+
   const resolveLandingPathForUser = (user: User, preferredPath?: string) => {
     const defaultHome = getDefaultHomePathForUser(user);
     if (!preferredPath || preferredPath === '/' || preferredPath.toLowerCase().startsWith('/login')) {
@@ -794,6 +807,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         activeBranchId,
         setActiveBranchId,
         refreshBranches,
+        refreshCurrentUser,
         language,
         setLanguage,
         toasts,

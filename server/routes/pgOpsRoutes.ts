@@ -19,7 +19,7 @@ import { z } from 'zod';
 import type { User } from '../../src/types/index.ts';
 import {
   canUserAccessBranch,
-  requireRoles,
+  requireAnyPermission,
   resolveAuthorizedBranchScope,
 } from '../auth/rbacMiddleware.ts';
 import { isPostgresConfigured } from '../db/pgPool.ts';
@@ -129,9 +129,19 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
 
   const param = (v: string | string[] | undefined): string => (Array.isArray(v) ? v[0] || '' : v || '');
 
-  const adminOnly = requireRoles(['super_admin', 'admin_manager'], deps.getCurrentUser);
-  const inventoryRoles = requireRoles(['super_admin', 'admin_manager', 'inventory_manager'], deps.getCurrentUser);
-  const financeRoles = requireRoles(['super_admin', 'admin_manager', 'cashier'], deps.getCurrentUser);
+  const inventoryCreateGuard = requireAnyPermission(['inventory:create', 'inventory:*'], deps.getCurrentUser);
+  const inventoryAdjustGuard = requireAnyPermission(['inventory:adjust', 'inventory:*'], deps.getCurrentUser);
+  const suppliersManageGuard = requireAnyPermission(['suppliers:manage', 'suppliers:*', 'inventory:*'], deps.getCurrentUser);
+  const purchaseOrdersManageGuard = requireAnyPermission(
+    ['purchase_orders:manage', 'purchase_orders:*', 'inventory:*'],
+    deps.getCurrentUser
+  );
+  const referralsManageGuard = requireAnyPermission(['referrals:update', 'referrals:*'], deps.getCurrentUser);
+  const referralsPayoutGuard = requireAnyPermission(['referrals:payout', 'referrals:*'], deps.getCurrentUser);
+  const auditReadGuard = requireAnyPermission(['audit:read', 'audit:*'], deps.getCurrentUser);
+  const notificationsManageGuard = requireAnyPermission(['notifications:manage', 'notifications:*'], deps.getCurrentUser);
+  const settingsReadGuard = requireAnyPermission(['settings:read', 'settings:update', 'settings:*'], deps.getCurrentUser);
+  const settingsUpdateGuard = requireAnyPermission(['settings:update', 'settings:*'], deps.getCurrentUser);
 
   // ===========================================================================
   // 1. INVENTORY, STOCK ADJUSTMENTS, SUPPLIERS, PURCHASE ORDERS & GRN
@@ -157,7 +167,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.post('/api/v1/inventory', inventoryRoles, async (req, res) => {
+  router.post('/api/v1/inventory', inventoryCreateGuard, async (req, res) => {
     const actor = deps.getCurrentUser();
     const schema = z.object({
       name: z.string().min(2),
@@ -213,7 +223,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.post('/api/v1/inventory/adjust', inventoryRoles, deps.checkIdempotency, async (req, res) => {
+  router.post('/api/v1/inventory/adjust', inventoryAdjustGuard, deps.checkIdempotency, async (req, res) => {
     const schema = z.object({
       itemId: z.string(),
       adjustmentType: z.enum(['damaged', 'expired', 'clinic_use', 'restock', 'tester', 'audit_correction']),
@@ -250,7 +260,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.post('/api/v1/inventory/suppliers', inventoryRoles, async (req, res) => {
+  router.post('/api/v1/inventory/suppliers', suppliersManageGuard, async (req, res) => {
     const schema = z.object({
       name: z.string().min(2),
       contactPerson: z.string().min(2),
@@ -288,7 +298,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.post('/api/v1/inventory/purchases', inventoryRoles, async (req, res) => {
+  router.post('/api/v1/inventory/purchases', purchaseOrdersManageGuard, async (req, res) => {
     const schema = z.object({
       supplierId: z.string(),
       expectedDeliveryDate: z.string(),
@@ -321,7 +331,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.post('/api/v1/inventory/purchases/:id/receive', inventoryRoles, async (req, res) => {
+  router.post('/api/v1/inventory/purchases/:id/receive', purchaseOrdersManageGuard, async (req, res) => {
     const schema = z.object({
       invoiceRefNumber: z.string().optional(),
       notes: z.string().optional(),
@@ -365,7 +375,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.patch('/api/v1/inventory/:id', inventoryRoles, async (req, res) => {
+  router.patch('/api/v1/inventory/:id', inventoryCreateGuard, async (req, res) => {
     try {
       const updated = await pgInventoryRepo.updateInventoryItem(
         param(req.params.id),
@@ -415,6 +425,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
       followupPurpose: z.string().optional(),
       nextFollowupDate: z.string().optional(),
       nextFollowupTime: z.string().optional(),
+      incrementAttempts: z.boolean().optional(),
     });
 
     const parsed = schema.safeParse(req.body);
@@ -437,6 +448,38 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
       return handlePgRouteError(res, err, 'Failed to update call task');
     }
   });
+
+  router.post(
+    '/api/v1/call-center/calls/:id/book-appointment',
+    requireAnyPermission(['call_center:update', 'appointments:create']),
+    async (req, res) => {
+      const schema = z.object({
+        appointmentDate: z.string().min(8).optional(),
+        appointmentTime: z.string().min(3).optional(),
+        doctorId: z.string().optional(),
+        serviceName: z.string().optional(),
+        notes: z.string().optional(),
+      });
+      const parsed = schema.safeParse(req.body || {});
+      if (!parsed.success) {
+        return sendPgError(res, 400, 'VALIDATION_ERROR', 'Invalid booking payload', parsed.error.format());
+      }
+      try {
+        const result = await pgCallCenterReferralsRepo.bookAppointmentFromCallTask(
+          param(req.params.id),
+          parsed.data,
+          deps.getCurrentUser(),
+          extractClientIp(req.headers, req.ip)
+        );
+        if (!result) {
+          return sendPgError(res, 404, 'NOT_FOUND', 'Call task not found');
+        }
+        return sendPgSuccess(res, result, {}, 201);
+      } catch (err) {
+        return handlePgRouteError(res, err, 'Failed to book appointment from call task');
+      }
+    }
+  );
 
   // ===========================================================================
   // 3. REFERRALS & COMMISSION MANAGEMENT
@@ -573,7 +616,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.post('/api/v1/commissions/approve', adminOnly, async (req, res) => {
+  router.post('/api/v1/commissions/approve', referralsManageGuard, async (req, res) => {
     const parsed = approveCommissionsSchema.safeParse(req.body);
     if (!parsed.success) {
       return sendPgError(res, 400, 'VALIDATION_ERROR', 'Invalid approval payload', parsed.error.format());
@@ -604,7 +647,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.post('/api/v1/commissions/rules', adminOnly, async (req, res) => {
+  router.post('/api/v1/commissions/rules', referralsManageGuard, async (req, res) => {
     const parsed = createCommissionRuleSchema.safeParse(req.body);
     if (!parsed.success) {
       return sendPgError(res, 400, 'VALIDATION_ERROR', 'Invalid commission rule payload', parsed.error.format());
@@ -622,7 +665,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.patch('/api/v1/commissions/rules/:id', adminOnly, async (req, res) => {
+  router.patch('/api/v1/commissions/rules/:id', referralsManageGuard, async (req, res) => {
     const parsed = createCommissionRuleSchema.partial().safeParse(req.body);
     if (!parsed.success) {
       return sendPgError(res, 400, 'VALIDATION_ERROR', 'Invalid commission rule update payload', parsed.error.format());
@@ -644,7 +687,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.get('/api/v1/commissions/payouts', financeRoles, async (req, res) => {
+  router.get('/api/v1/commissions/payouts', referralsPayoutGuard, async (req, res) => {
     try {
       const list = await pgCallCenterReferralsRepo.listPayouts({
         referrerId: req.query.referrerId as string | undefined,
@@ -655,7 +698,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.post('/api/v1/commissions/payouts', financeRoles, async (req, res) => {
+  router.post('/api/v1/commissions/payouts', referralsPayoutGuard, async (req, res) => {
     const parsed = createPayoutSchema.safeParse(req.body);
     if (!parsed.success) {
       return sendPgError(res, 400, 'VALIDATION_ERROR', 'Invalid payout payload', parsed.error.format());
@@ -676,7 +719,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.post('/api/v1/commissions/process-outbox', adminOnly, async (_req, res) => {
+  router.post('/api/v1/commissions/process-outbox', referralsManageGuard, async (_req, res) => {
     try {
       const result = await pgCallCenterReferralsRepo.processCommissionOutbox();
       return sendPgSuccess(res, { ...result, mode: 'postgresql_outbox' });
@@ -689,7 +732,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
   // 4. AUDIT EVENTS
   // ===========================================================================
 
-  router.get('/api/v1/audit-events', adminOnly, async (req, res) => {
+  router.get('/api/v1/audit-events', auditReadGuard, async (req, res) => {
     try {
       const limit = req.query.limit ? parseInt(req.query.limit as string, 10) : 250;
       const list = await pgOpsSettingsRepo.listAuditEvents(limit);
@@ -703,7 +746,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
   // 5. INTEGRATIONS: SMS (msg.mram.com.bd) & EMAIL (cPanel SMTP)
   // ===========================================================================
 
-  router.get('/api/v1/integration/sms/config', adminOnly, async (_req, res) => {
+  router.get('/api/v1/integration/sms/config', notificationsManageGuard, async (_req, res) => {
     try {
       const cfg = await pgOpsSettingsRepo.getSmsConfig();
       return sendPgSuccess(res, cfg);
@@ -712,7 +755,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.put('/api/v1/integration/sms/config', adminOnly, async (req, res) => {
+  router.put('/api/v1/integration/sms/config', notificationsManageGuard, async (req, res) => {
     try {
       const saved = await pgOpsSettingsRepo.updateSmsConfig(
         req.body || {},
@@ -772,18 +815,37 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.post('/api/v1/integration/sms/templates', async (req, res) => {
+  const smsTemplateCreateSchema = z.object({
+    name: z.string().trim().min(2, 'Template name is required').max(120),
+    category: z.enum(['appointment', 'billing', 'clinical', 'promotional', 'general']).default('general'),
+    type: z.enum(['text', 'unicode']).default('text'),
+    label: z.enum(['transactional', 'promotional']).default('transactional'),
+    content: z.string().trim().min(3, 'Message content is required').max(1500),
+    variables: z.array(z.string()).optional(),
+  });
+
+  const smsTemplateUpdateSchema = smsTemplateCreateSchema.partial();
+
+  router.post('/api/v1/integration/sms/templates', notificationsManageGuard, async (req, res) => {
+    const parsed = smsTemplateCreateSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      return sendPgError(res, 400, 'SMS_TEMPLATE_VALIDATION_FAILED', 'Invalid SMS template payload', parsed.error.format());
+    }
     try {
-      const created = await pgOpsSettingsRepo.createSmsTemplate(req.body || {});
+      const created = await pgOpsSettingsRepo.createSmsTemplate(parsed.data);
       return sendPgSuccess(res, created, {}, 201);
     } catch (err) {
       return handlePgRouteError(res, err, 'Failed to create SMS template');
     }
   });
 
-  router.put('/api/v1/integration/sms/templates/:id', async (req, res) => {
+  router.put('/api/v1/integration/sms/templates/:id', notificationsManageGuard, async (req, res) => {
+    const parsed = smsTemplateUpdateSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      return sendPgError(res, 400, 'SMS_TEMPLATE_VALIDATION_FAILED', 'Invalid SMS template payload', parsed.error.format());
+    }
     try {
-      const updated = await pgOpsSettingsRepo.updateSmsTemplate(param(req.params.id), req.body || {});
+      const updated = await pgOpsSettingsRepo.updateSmsTemplate(param(req.params.id), parsed.data);
       if (!updated) {
         return sendPgError(res, 404, 'NOT_FOUND', 'SMS template not found');
       }
@@ -793,7 +855,20 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.get('/api/v1/integration/email/config', adminOnly, async (_req, res) => {
+  router.delete('/api/v1/integration/sms/templates/:id', notificationsManageGuard, async (req, res) => {
+    try {
+      const id = param(req.params.id);
+      const deleted = await pgOpsSettingsRepo.deleteSmsTemplate(id);
+      if (!deleted) {
+        return sendPgError(res, 404, 'NOT_FOUND', 'SMS template not found');
+      }
+      return sendPgSuccess(res, { deleted: true, id });
+    } catch (err) {
+      return handlePgRouteError(res, err, 'Failed to delete SMS template');
+    }
+  });
+
+  router.get('/api/v1/integration/email/config', notificationsManageGuard, async (_req, res) => {
     try {
       const cfg = await pgOpsSettingsRepo.getEmailConfig();
       return sendPgSuccess(res, cfg);
@@ -802,7 +877,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.put('/api/v1/integration/email/config', adminOnly, async (req, res) => {
+  router.put('/api/v1/integration/email/config', notificationsManageGuard, async (req, res) => {
     try {
       const saved = await pgOpsSettingsRepo.updateEmailConfig(
         req.body || {},
@@ -815,7 +890,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.post('/api/v1/integration/email/send-test', adminOnly, async (req, res) => {
+  router.post('/api/v1/integration/email/send-test', notificationsManageGuard, async (req, res) => {
     const { recipientEmail, subject } = req.body || {};
     if (!recipientEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipientEmail)) {
       return sendPgError(res, 400, 'INVALID_EMAIL', 'A valid recipient email address is required');
@@ -833,7 +908,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.get('/api/v1/integration/email/logs', adminOnly, async (_req, res) => {
+  router.get('/api/v1/integration/email/logs', notificationsManageGuard, async (_req, res) => {
     try {
       const list = await pgOpsSettingsRepo.listEmailLogs();
       return sendPgSuccess(res, list, { total: list.length });
@@ -842,7 +917,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.get('/api/v1/integration/email/templates', adminOnly, async (_req, res) => {
+  router.get('/api/v1/integration/email/templates', notificationsManageGuard, async (_req, res) => {
     try {
       const list = await pgOpsSettingsRepo.listEmailTemplates();
       return sendPgSuccess(res, list, { total: list.length });
@@ -851,7 +926,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.put('/api/v1/integration/email/templates/:id', adminOnly, async (req, res) => {
+  router.put('/api/v1/integration/email/templates/:id', notificationsManageGuard, async (req, res) => {
     try {
       const updated = await pgOpsSettingsRepo.updateEmailTemplate(param(req.params.id), req.body || {});
       if (!updated) {
@@ -876,7 +951,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.put('/api/v1/settings/general', adminOnly, async (req, res) => {
+  router.put('/api/v1/settings/general', settingsUpdateGuard, async (req, res) => {
     try {
       const saved = await pgOpsSettingsRepo.updateGeneralSettings(
         req.body || {},
@@ -898,7 +973,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.put('/api/v1/settings/scheduling', adminOnly, async (req, res) => {
+  router.put('/api/v1/settings/scheduling', settingsUpdateGuard, async (req, res) => {
     try {
       const saved = await pgOpsSettingsRepo.updateSchedulingSettings(
         req.body || {},
@@ -911,7 +986,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.get('/api/v1/settings/security', adminOnly, async (_req, res) => {
+  router.get('/api/v1/settings/security', settingsReadGuard, async (_req, res) => {
     try {
       const data = await pgOpsSettingsRepo.getSecuritySettings();
       return sendPgSuccess(res, data);
@@ -920,7 +995,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.put('/api/v1/settings/security', adminOnly, async (req, res) => {
+  router.put('/api/v1/settings/security', settingsUpdateGuard, async (req, res) => {
     try {
       const saved = await pgOpsSettingsRepo.updateSecuritySettings(
         req.body || {},
@@ -933,7 +1008,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.get('/api/v1/settings/backups', adminOnly, async (_req, res) => {
+  router.get('/api/v1/settings/backups', settingsReadGuard, async (_req, res) => {
     try {
       const list = await pgOpsSettingsRepo.listBackups();
       return sendPgSuccess(res, list, { total: list.length });
@@ -942,7 +1017,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.post('/api/v1/settings/backups/create', adminOnly, async (req, res) => {
+  router.post('/api/v1/settings/backups/create', settingsUpdateGuard, async (req, res) => {
     try {
       const backupType = (req.body?.backupType || 'manual') as 'auto_daily' | 'manual' | 'pre_update';
       const created = await pgOpsSettingsRepo.createBackupRecord(
@@ -956,7 +1031,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.get('/api/v1/settings/backups/download/:id', adminOnly, async (req, res) => {
+  router.get('/api/v1/settings/backups/download/:id', settingsReadGuard, async (req, res) => {
     try {
       const bkp = await pgOpsSettingsRepo.getBackupById(param(req.params.id));
       if (!bkp) {
@@ -991,7 +1066,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.post('/api/v1/settings/backups/restore/:id', adminOnly, async (req, res) => {
+  router.post('/api/v1/settings/backups/restore/:id', settingsUpdateGuard, async (req, res) => {
     try {
       const result = await pgOpsSettingsRepo.recordBackupRestore(
         param(req.params.id),
@@ -1007,7 +1082,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.get('/api/v1/settings/sessions', adminOnly, async (req, res) => {
+  router.get('/api/v1/settings/sessions', settingsReadGuard, async (req, res) => {
     try {
       const currentSessionId = (req as Request & { sessionId?: string }).sessionId;
       const list = await pgOpsSettingsRepo.listActiveSessions(currentSessionId);
@@ -1017,7 +1092,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.post('/api/v1/settings/sessions/revoke/:id', adminOnly, async (req, res) => {
+  router.post('/api/v1/settings/sessions/revoke/:id', settingsUpdateGuard, async (req, res) => {
     try {
       const revoked = await pgOpsSettingsRepo.revokeSession(
         param(req.params.id),
@@ -1036,7 +1111,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.post('/api/v1/settings/sessions/revoke-all', adminOnly, async (req, res) => {
+  router.post('/api/v1/settings/sessions/revoke-all', settingsUpdateGuard, async (req, res) => {
     try {
       const currentSessionId = (req as Request & { sessionId?: string }).sessionId;
       const count = await pgOpsSettingsRepo.revokeAllOtherSessions(

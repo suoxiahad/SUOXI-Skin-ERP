@@ -195,19 +195,16 @@ export function createPhase4AuthMiddleware(options?: {
 }
 
 async function attachEffectivePermissions(user: User): Promise<User> {
-  if (isPostgresConfigured()) {
-    try {
-      const perms = await resolveEffectivePermissions(user);
-      return { ...user, permissions: Array.from(perms) };
-    } catch {
-      // Fallback to static role defaults below
-    }
+  try {
+    const perms = await resolveEffectivePermissions(user);
+    return { ...user, permissions: Array.from(perms) };
+  } catch {
+    const merged = new Set<string>([
+      ...(ROLE_DEFAULT_PERMISSIONS[user.role] || []),
+      ...(user.permissions || []),
+    ]);
+    return { ...user, permissions: Array.from(merged) };
   }
-  const merged = new Set<string>([
-    ...(ROLE_DEFAULT_PERMISSIONS[user.role] || []),
-    ...(user.permissions || []),
-  ]);
-  return { ...user, permissions: Array.from(merged) };
 }
 
 export function createPhase4PlatformRouter(deps: Phase4RouterDeps): express.Router {
