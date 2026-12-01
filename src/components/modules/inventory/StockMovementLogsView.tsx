@@ -23,7 +23,7 @@ import { TableSkeleton } from '../../common/Skeleton.tsx';
 import { EmptyState } from '../../common/EmptyState.tsx';
 
 export const StockMovementLogsView: React.FC = () => {
-  const { addToast, language, navigate } = useApp();
+  const { addToast, language, navigate, activeBranchId } = useApp();
   const isBn = language === 'bn';
 
   const [adjustments, setAdjustments] = useState<StockAdjustment[]>([]);
@@ -43,11 +43,13 @@ export const StockMovementLogsView: React.FC = () => {
     setIsLoading(true);
     try {
       const [logs, invs] = await Promise.all([
-        api.inventory.listAdjustments(),
-        api.inventory.list(),
+        api.inventory.listAdjustments(activeBranchId),
+        api.inventory.list({
+          branchId: activeBranchId && activeBranchId !== 'all' ? activeBranchId : undefined,
+        }),
       ]);
       setAdjustments(logs);
-      setInventoryList(invs);
+      setInventoryList(invs.filter((it) => it.isActive !== false));
       if (invs.length > 0 && !auditItemId) {
         setAuditItemId(invs[0].id);
         setPhysicalCount(invs[0].currentStock);
@@ -65,7 +67,7 @@ export const StockMovementLogsView: React.FC = () => {
 
   useEffect(() => {
     fetchLogs();
-  }, []);
+  }, [activeBranchId]);
 
   const filteredLogs = adjustments.filter((adj) => {
     if (typeFilter !== 'all' && adj.adjustmentType !== typeFilter) return false;
@@ -153,6 +155,8 @@ export const StockMovementLogsView: React.FC = () => {
         return { label: 'Damaged / Leak', badge: 'bg-rose-50 text-rose-800 border-rose-200' };
       case 'expired':
         return { label: 'Expired Write-off', badge: 'bg-red-50 text-red-800 border-red-200' };
+      case 'sale':
+        return { label: 'POS Sale / Return', badge: 'bg-cyan-50 text-cyan-800 border-cyan-200' };
       case 'audit_correction':
         return { label: 'Physical Audit', badge: 'bg-amber-50 text-amber-800 border-amber-200' };
       default:
@@ -330,10 +334,12 @@ export const StockMovementLogsView: React.FC = () => {
           <div className="flex flex-wrap items-center gap-1 text-xs">
             {[
               { id: 'all', label: isBn ? 'সকল মুভমেন্ট' : 'All Logs' },
-              { id: 'clinic_use', label: isBn ? 'ট্রিটমেন্টে ব্যবহার' : 'In-Clinic Use' },
+              { id: 'sale', label: isBn ? 'POS বিক্রয় / রিটার্ন' : 'POS Sales' },
               { id: 'restock', label: isBn ? 'স্টক ইন / GRN' : 'Stock In / GRN' },
+              { id: 'clinic_use', label: isBn ? 'ট্রিটমেন্টে ব্যবহার' : 'In-Clinic Use' },
               { id: 'tester', label: isBn ? 'টেস্টার / ডিসপ্লে' : 'Testers' },
               { id: 'damaged', label: isBn ? 'নষ্ট / ড্যামেজ' : 'Damaged' },
+              { id: 'expired', label: isBn ? 'মেয়াদোত্তীর্ণ' : 'Expired' },
               { id: 'audit_correction', label: isBn ? 'ফিজিক্যাল অডিট' : 'Audit Balancing' },
             ].map((tab) => (
               <button

@@ -409,6 +409,8 @@ export interface InvoiceItem {
   unitPriceBDT: number;
   discountBDT: number;
   totalBDT: number;
+  itemType?: 'procedure' | 'package' | 'product';
+  inventoryItemId?: string;
 }
 
 export interface Invoice {
@@ -431,7 +433,7 @@ export interface Invoice {
   // Hard Rule 4: derived from payment records, never typed
   paidAmountBDT: number;
   dueAmountBDT: number;
-  status: 'unpaid' | 'partially_paid' | 'paid' | 'void';
+  status: 'unpaid' | 'partially_paid' | 'paid' | 'void' | 'refunded';
   voidReason?: string;
   voidedAt?: string;
   voidedBy?: string;
@@ -441,6 +443,23 @@ export interface Invoice {
   paymentMethod?: string;
   bankName?: string;
   accountNumber?: string;
+}
+
+export interface InvoiceRefund {
+  id: string;
+  refundNumber: string;
+  invoiceId: string;
+  paymentId: string;
+  amountBDT: number;
+  currency: string;
+  method: string;
+  transactionRef?: string;
+  reason: string;
+  status: 'requested' | 'approved' | 'completed' | 'rejected' | string;
+  requestedBy: string;
+  approvedBy?: string;
+  paidAt?: string;
+  createdAt: string;
 }
 
 export type ProductType = 'retail' | 'consumable' | 'dual_use';
@@ -482,8 +501,9 @@ export interface StockAdjustment {
   id: string;
   itemId: string;
   itemName: string;
+  branchId?: string;
   batchNumber: string;
-  adjustmentType: 'damaged' | 'expired' | 'clinic_use' | 'restock' | 'tester' | 'audit_correction';
+  adjustmentType: 'damaged' | 'expired' | 'clinic_use' | 'restock' | 'tester' | 'audit_correction' | 'sale';
   quantityDelta: number; // + or -
   balanceAfter: number;
   unitCostBDT?: number;
@@ -565,6 +585,41 @@ export interface GoodsReceivedNote {
   items: GRNItem[];
   totalCostBDT: number;
   notes?: string;
+  createdAt: string;
+}
+
+export interface SupplierPayment {
+  id: string;
+  paymentNumber: string;
+  supplierId: string;
+  purchaseOrderId?: string;
+  branchId?: string;
+  amountBDT: number;
+  method: PaymentMethod;
+  transactionRef?: string;
+  paidDate: string;
+  notes?: string;
+  paidById?: string;
+  paidByName: string;
+  createdAt: string;
+}
+
+export interface PurchaseReturn {
+  id: string;
+  returnNumber: string;
+  purchaseOrderId: string;
+  supplierId: string;
+  branchId?: string;
+  items: Array<{
+    itemId: string;
+    itemName: string;
+    returnedQty: number;
+    unitCostBDT: number;
+    totalBDT: number;
+  }>;
+  totalReturnBDT: number;
+  reason: string;
+  returnedByName: string;
   createdAt: string;
 }
 
@@ -914,6 +969,7 @@ export interface StoreItem {
   unitCostBDT: number;
   vendorName?: string;
   storageLocation?: string;
+  expiryDate?: string;
   isSellable: false;
   branchId: string;
   branchName: string;
@@ -1040,5 +1096,54 @@ export interface StoreLedgerSummary {
   categoryCosts: Array<{ category: string; stockValueBDT: number; monthlyIssueBDT: number }>;
 }
 
+export type ClinicExpenseCategory =
+  | 'Rent & Utilities'
+  | 'Staff Salary & Allowance'
+  | 'Clinical Supplies & Consumables'
+  | 'Equipment & Maintenance'
+  | 'Marketing & Ads'
+  | 'Petty Cash & Misc';
 
+export interface ClinicExpense {
+  id: string;
+  branchId: string;
+  branchName: string;
+  category: ClinicExpenseCategory;
+  title: string;
+  amountBDT: number;
+  paymentMethod: PaymentMethod;
+  expenseDate: string; // YYYY-MM-DD
+  referenceNo?: string;
+  notes?: string;
+  recordedById?: string;
+  recordedByName: string;
+  createdAt: string;
+}
+
+export type ReceptionQueueStatus =
+  | 'Waiting in Lounge'
+  | 'In Consultation'
+  | 'At Billing Desk'
+  | 'Completed'
+  | 'Cancelled';
+
+export interface ReceptionQueueItem {
+  id: string;
+  tokenNumber: string;
+  queueDate: string;
+  branchId: string;
+  patientId: string;
+  patientName: string;
+  patientPhone: string;
+  appointmentId?: string;
+  doctorId?: string;
+  doctorName: string;
+  roomName: string;
+  serviceCategory: string;
+  status: ReceptionQueueStatus;
+  checkInTime: string;
+  fitzpatrickScale?: string;
+  allergies?: string[];
+  createdAt?: string;
+}
 

@@ -10,6 +10,8 @@
 import crypto from 'node:crypto';
 import type { PoolClient } from 'pg';
 import type {
+  ClinicExpense,
+  ClinicExpenseCategory,
   DailyClosingReport,
   Invoice,
   MasterPackage,
@@ -214,6 +216,75 @@ export const pgBillingPackageRepo = {
       ]
     );
     return mapMasterPackageRow(res.rows[0]);
+  },
+
+  async updateMasterPackage(
+    id: string,
+    patch: Partial<{
+      name: string;
+      nameBn: string;
+      serviceCategory: string;
+      totalSessions: number;
+      regularPriceBDT: number;
+      packagePriceBDT: number;
+      validityMonths: number;
+      minIntervalDays: number;
+      description: string;
+      descriptionBn: string;
+      includedServices: string[];
+      isActive: boolean;
+    }>
+  ): Promise<MasterPackage | null> {
+    const existing = await pgQuery('SELECT * FROM master_packages WHERE id = $1', [id]);
+    if (existing.rows.length === 0) return null;
+    const prev = existing.rows[0];
+    const nextReg = patch.regularPriceBDT !== undefined ? Number(patch.regularPriceBDT) : toNumber(prev.regular_price_bdt);
+    const nextPkg = patch.packagePriceBDT !== undefined ? Number(patch.packagePriceBDT) : toNumber(prev.package_price_bdt);
+    const nextSavings = Math.max(0, nextReg - nextPkg);
+
+    const res = await pgQuery(
+      `
+      UPDATE master_packages
+      SET name = COALESCE($2, name),
+          name_bn = COALESCE($3, name_bn),
+          service_category = COALESCE($4, service_category),
+          total_sessions = COALESCE($5, total_sessions),
+          regular_price_bdt = $6,
+          package_price_bdt = $7,
+          savings_bdt = $8,
+          validity_months = COALESCE($9, validity_months),
+          min_interval_days = COALESCE($10, min_interval_days),
+          description = COALESCE($11, description),
+          description_bn = COALESCE($12, description_bn),
+          included_services = COALESCE($13::jsonb, included_services),
+          is_active = COALESCE($14, is_active)
+      WHERE id = $1
+      RETURNING *
+      `,
+      [
+        id,
+        patch.name ?? null,
+        patch.nameBn ?? null,
+        patch.serviceCategory ?? null,
+        patch.totalSessions !== undefined ? Number(patch.totalSessions) : null,
+        nextReg,
+        nextPkg,
+        nextSavings,
+        patch.validityMonths !== undefined ? Number(patch.validityMonths) : null,
+        patch.minIntervalDays !== undefined ? Number(patch.minIntervalDays) : null,
+        patch.description ?? null,
+        patch.descriptionBn ?? null,
+        patch.includedServices ? JSON.stringify(patch.includedServices) : null,
+        patch.isActive ?? null,
+      ]
+    );
+    return mapMasterPackageRow(res.rows[0]);
+  },
+
+  async deleteMasterPackage(id: string): Promise<{ deleted: boolean; id: string } | null> {
+    const res = await pgQuery('DELETE FROM master_packages WHERE id = $1 RETURNING id', [id]);
+    if ((res.rowCount || 0) === 0) return null;
+    return { deleted: true, id };
   },
 
   // ---------------------------------------------------------------------------
@@ -804,7 +875,14 @@ export const pgBillingPackageRepo = {
     data: {
       patientId: string;
       branchId: string;
-      items: Array<{ description: string; quantity: number; unitPriceBDT: number; discountBDT?: number }>;
+      items: Array<{
+        description: string;
+        quantity: number;
+        unitPriceBDT: number;
+        discountBDT?: number;
+        itemType?: 'procedure' | 'package' | 'product';
+        inventoryItemId?: string;
+      }>;
       discountBDT?: number;
       vatPercent?: number;
     },
@@ -840,6 +918,8 @@ export const pgBillingPackageRepo = {
           unitPriceBDT: unitPrice,
           discountBDT: lineDiscount,
           totalBDT: itemTotal,
+          itemType: it.itemType || 'procedure',
+          inventoryItemId: it.inventoryItemId,
         };
       });
 
@@ -891,10 +971,145 @@ export const pgBillingPackageRepo = {
           INSERT INTO invoice_items (
             id, invoice_id, item_type, description, quantity, unit_price_bdt, discount_bdt, line_total_bdt
           )
-          VALUES ($1, $2, 'service', $3, $4, $5, $6, $7)
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
           `,
-          [line.id, id, line.description, line.quantity, line.unitPriceBDT, line.discountBDT, line.totalBDT]
+          [
+            line.id,
+            id,
+            line.itemType === 'product' ? 'product' : line.itemType === 'package' ? 'package' : 'service',
+            line.description,
+            line.quantity,
+            line.unitPriceBDT,
+            line.discountBDT,
+            line.totalBDT,
+          ]
         );
+
+        // Atomic Retail Stock Deduction when selling inventory products from POS
+        if (line.inventoryItemId) {
+          const invItemRes = await client.query('SELECT * FROM inventory_items WHERE id = $1 FOR UPDATE', [
+            line.inventoryItemId,
+          ]);
+          if ((invItemRes.rowCount || 0) > 0) {
+            const invRow = invItemRes.rows[0];
+            const todayDhaka = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dhaka' }).format(new Date());
+            const itemExpiry = toDateOnly(invRow.expiry_date);
+            if (invRow.status === 'expired' || (itemExpiry && itemExpiry < todayDhaka)) {
+              const err = new Error(
+                `Cannot sell "${invRow.name}": batch is expired (${itemExpiry || 'expired'}).`
+              ) as Error & { statusCode?: number; code?: string };
+              err.statusCode = 422;
+              err.code = 'EXPIRED_ITEM';
+              throw err;
+            }
+
+            const currentStock = toNumber(invRow.current_stock, 0);
+            const qty = Math.ceil(line.quantity);
+            const nextStock = currentStock - qty;
+            if (nextStock < 0) {
+              const err = new Error(
+                `Insufficient stock for "${invRow.name}". Available: ${currentStock}, Requested: ${qty}.`
+              ) as Error & { statusCode?: number; code?: string };
+              err.statusCode = 422;
+              err.code = 'INSUFFICIENT_STOCK';
+              throw err;
+            }
+
+            // FEFO deduction across non-expired product_batches
+            let remainingToDeduct = qty;
+            const batchRows = await client.query(
+              `
+              SELECT id, batch_number, expiry_date, quantity_on_hand
+              FROM product_batches
+              WHERE inventory_item_id = $1 AND quantity_on_hand > 0
+                AND (expiry_date IS NULL OR expiry_date >= $2::date)
+              ORDER BY expiry_date ASC NULLS LAST, created_at ASC
+              FOR UPDATE
+              `,
+              [line.inventoryItemId, todayDhaka]
+            );
+            let deductedBatchNumber = String(invRow.batch_number || '');
+            for (const bRow of batchRows.rows) {
+              if (remainingToDeduct <= 0) break;
+              const onHand = toNumber(bRow.quantity_on_hand, 0);
+              const take = Math.min(onHand, remainingToDeduct);
+              if (take > 0) {
+                if (!deductedBatchNumber) deductedBatchNumber = String(bRow.batch_number || '');
+                await client.query(
+                  'UPDATE product_batches SET quantity_on_hand = quantity_on_hand - $2, updated_at = NOW() WHERE id = $1',
+                  [bRow.id, take]
+                );
+                remainingToDeduct -= take;
+              }
+            }
+
+            // Keep JSONB batches synchronized by FEFO order when present
+            const jsonBatches = Array.isArray(invRow.batches) ? [...(invRow.batches as Array<Record<string, unknown>>)] : [];
+            if (jsonBatches.length > 0) {
+              let remJson = qty;
+              jsonBatches.sort((a, b) => String(a.expiryDate || '9999-12-31').localeCompare(String(b.expiryDate || '9999-12-31')));
+              for (const jb of jsonBatches) {
+                if (remJson <= 0) break;
+                const jbExp = jb.expiryDate ? String(jb.expiryDate) : '';
+                if (jbExp && jbExp < todayDhaka) continue;
+                const q = toNumber(jb.quantity, 0);
+                const take = Math.min(q, remJson);
+                jb.quantity = Math.max(0, q - take);
+                remJson -= take;
+              }
+            }
+
+            const reorderLevel = toNumber(invRow.reorder_level, 5);
+            const nextStatus = nextStock <= reorderLevel ? 'low_stock' : 'in_stock';
+            await client.query(
+              'UPDATE inventory_items SET current_stock = $2, status = $3, batches = $4::jsonb, updated_at = NOW() WHERE id = $1',
+              [line.inventoryItemId, nextStock, nextStatus, JSON.stringify(jsonBatches)]
+            );
+            const adjId = `stk-adj-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
+            await client.query(
+              `
+              INSERT INTO stock_adjustments (
+                id, item_id, item_name, branch_id, batch_number, adjustment_type,
+                quantity_delta, balance_after, unit_cost_bdt, reason, adjusted_by, adjusted_at
+              )
+              VALUES ($1, $2, $3, $4, $5, 'sale', $6, $7, $8, $9, $10, NOW())
+              `,
+              [
+                adjId,
+                line.inventoryItemId,
+                invRow.name,
+                invRow.branch_id,
+                deductedBatchNumber,
+                -qty,
+                nextStock,
+                toNumber(invRow.unit_cost_bdt, 0),
+                `POS Sale (${invoiceNumber})`,
+                actor.name,
+              ]
+            );
+            await client.query(
+              `
+              INSERT INTO stock_movements (
+                id, branch_id, inventory_item_id, batch_number, movement_type,
+                quantity_delta, balance_after, unit_cost_bdt, reference_type, reference_id, reason, performed_by
+              )
+              VALUES ($1, $2, $3, $4, 'sale', $5, $6, $7, 'invoice', $8, $9, $10)
+              `,
+              [
+                `smv-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+                invRow.branch_id,
+                line.inventoryItemId,
+                deductedBatchNumber || null,
+                -qty,
+                nextStock,
+                toNumber(invRow.unit_cost_bdt, 0),
+                id,
+                `POS Sale (${invoiceNumber})`,
+                actor.id,
+              ]
+            );
+          }
+        }
       }
 
       const invoice = mapInvoiceRow(res.rows[0], []);
@@ -1064,6 +1279,10 @@ export const pgBillingPackageRepo = {
       }
 
       const invoiceNumber = String(invRes.rows[0].invoice_number);
+      const rawItems = Array.isArray(invRes.rows[0].items)
+        ? (invRes.rows[0].items as Array<{ inventoryItemId?: string; quantity?: number }>)
+        : [];
+
       await client.query(
         `
         UPDATE payment_records
@@ -1073,11 +1292,119 @@ export const pgBillingPackageRepo = {
         [invoiceId, `Invoice ${invoiceNumber} voided: ${reason}`]
       );
 
+      // Restore retail stock for any inventory products sold on this invoice
+      for (const line of rawItems) {
+        if (!line.inventoryItemId) continue;
+        const qty = Math.max(0, Math.ceil(Number(line.quantity || 0)));
+        if (qty <= 0) continue;
+
+        const invItemRes = await client.query('SELECT * FROM inventory_items WHERE id = $1 FOR UPDATE', [
+          line.inventoryItemId,
+        ]);
+        if ((invItemRes.rowCount || 0) === 0) continue;
+
+        const invRow = invItemRes.rows[0];
+        const nextStock = toNumber(invRow.current_stock, 0) + qty;
+        const reorderLevel = toNumber(invRow.reorder_level, 5);
+        const itemExpiry = toDateOnly(invRow.expiry_date);
+        const todayDhaka = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dhaka' }).format(new Date());
+        const nextStatus =
+          itemExpiry && itemExpiry < todayDhaka
+            ? 'expired'
+            : nextStock <= 0
+            ? 'out_of_stock'
+            : nextStock <= reorderLevel
+            ? 'low_stock'
+            : 'in_stock';
+
+        await client.query(
+          'UPDATE inventory_items SET current_stock = $2, status = $3, updated_at = NOW() WHERE id = $1',
+          [line.inventoryItemId, nextStock, nextStatus]
+        );
+
+        await client.query(
+          `
+          UPDATE product_batches
+          SET quantity_on_hand = quantity_on_hand + $2, updated_at = NOW()
+          WHERE id = (
+            SELECT id FROM product_batches
+            WHERE inventory_item_id = $1
+            ORDER BY expiry_date DESC NULLS LAST, created_at DESC
+            LIMIT 1
+          )
+          `,
+          [line.inventoryItemId, qty]
+        );
+
+        await client.query(
+          `
+          INSERT INTO stock_adjustments (
+            id, item_id, item_name, branch_id, batch_number, adjustment_type,
+            quantity_delta, balance_after, unit_cost_bdt, reason, adjusted_by, adjusted_at
+          )
+          VALUES ($1, $2, $3, $4, $5, 'restock', $6, $7, $8, $9, $10, NOW())
+          `,
+          [
+            `stk-void-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+            line.inventoryItemId,
+            invRow.name,
+            invRow.branch_id,
+            invRow.batch_number || '',
+            qty,
+            nextStock,
+            toNumber(invRow.unit_cost_bdt, 0),
+            `Void Reversal (${invoiceNumber}): ${reason}`,
+            actor.name,
+          ]
+        );
+
+        await client.query(
+          `
+          INSERT INTO stock_movements (
+            id, branch_id, inventory_item_id, batch_number, movement_type,
+            quantity_delta, balance_after, unit_cost_bdt, reference_type, reference_id, reason, performed_by
+          )
+          VALUES ($1, $2, $3, $4, 'void_reversal', $5, $6, $7, 'invoice', $8, $9, $10)
+          `,
+          [
+            `smv-void-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+            invRow.branch_id,
+            line.inventoryItemId,
+            invRow.batch_number || null,
+            qty,
+            nextStock,
+            toNumber(invRow.unit_cost_bdt, 0),
+            invoiceId,
+            `Void Reversal (${invoiceNumber}): ${reason}`,
+            actor.id,
+          ]
+        );
+      }
+
+      // Void/cancel any linked treatment packages & reverse pending/approved commissions
+      await client.query(
+        `
+        UPDATE treatment_packages
+        SET status = 'cancelled', paid_amount_bdt = 0, due_amount_bdt = 0, updated_at = NOW()
+        WHERE invoice_id = $1 AND status <> 'cancelled'
+        `,
+        [invoiceId]
+      );
+
+      await client.query(
+        `
+        UPDATE referral_commissions
+        SET status = 'reversed', updated_at = NOW()
+        WHERE invoice_id = $1 AND status IN ('pending', 'approved')
+        `,
+        [invoiceId]
+      );
+
       const updInvRes = await client.query(
         `
         UPDATE invoices
         SET status = 'void', void_reason = $2, voided_at = NOW(), voided_by = $3,
-            paid_amount_bdt = 0, due_amount_bdt = total_amount_bdt, updated_at = NOW()
+            paid_amount_bdt = 0, due_amount_bdt = 0, updated_at = NOW()
         WHERE id = $1
         RETURNING *
         `,
@@ -1095,7 +1422,7 @@ export const pgBillingPackageRepo = {
         'INVOICE_VOIDED',
         'invoice',
         invoice.id,
-        `Voided invoice ${invoice.invoiceNumber}. Reason: ${reason}. Any related payments marked reversed.`,
+        `Voided invoice ${invoice.invoiceNumber}. Reason: ${reason}. Reversed payments, restored retail stock, cancelled linked packages, and reversed pending commissions.`,
         ipAddress,
         client
       );
@@ -1565,6 +1892,156 @@ export const pgBillingPackageRepo = {
       );
 
       return { deduplicated: false, paymentId: payId };
+    });
+  },
+
+  // ---------------------------------------------------------------------------
+  // Clinic Operational Expenses Ledger
+  // ---------------------------------------------------------------------------
+  async listExpenses(filters: {
+    branchId?: string;
+    category?: string;
+    fromDate?: string;
+    toDate?: string;
+  }): Promise<ClinicExpense[]> {
+    const conditions: string[] = [];
+    const params: unknown[] = [];
+
+    if (filters.branchId && filters.branchId !== 'all') {
+      params.push(filters.branchId);
+      conditions.push(`branch_id = $${params.length}`);
+    }
+    if (filters.category && filters.category !== 'all') {
+      params.push(filters.category);
+      conditions.push(`category = $${params.length}`);
+    }
+    if (filters.fromDate) {
+      params.push(filters.fromDate);
+      conditions.push(`expense_date >= $${params.length}::date`);
+    }
+    if (filters.toDate) {
+      params.push(filters.toDate);
+      conditions.push(`expense_date <= $${params.length}::date`);
+    }
+
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const res = await pgQuery(
+      `SELECT * FROM clinic_expenses ${where} ORDER BY expense_date DESC, created_at DESC`,
+      params
+    );
+
+    return res.rows.map((r) => ({
+      id: String(r.id),
+      branchId: String(r.branch_id),
+      branchName: String(r.branch_name || ''),
+      category: r.category as ClinicExpenseCategory,
+      title: String(r.title),
+      amountBDT: toNumber(r.amount_bdt, 0),
+      paymentMethod: (r.payment_method as PaymentMethod) || 'cash',
+      expenseDate: toDateOnly(r.expense_date),
+      referenceNo: r.reference_no ? String(r.reference_no) : undefined,
+      notes: r.notes ? String(r.notes) : undefined,
+      recordedById: r.recorded_by_id ? String(r.recorded_by_id) : undefined,
+      recordedByName: String(r.recorded_by_name || ''),
+      createdAt: toIsoString(r.created_at),
+    }));
+  },
+
+  async createExpense(
+    data: {
+      branchId?: string;
+      category: ClinicExpenseCategory;
+      title: string;
+      amountBDT: number;
+      paymentMethod: PaymentMethod;
+      expenseDate: string;
+      referenceNo?: string;
+      notes?: string;
+    },
+    actor: User,
+    ipAddress: string
+  ): Promise<ClinicExpense> {
+    return withPgTransaction(async (client) => {
+      const branch = await pgRequireBranch(data.branchId || actor.branchId, client);
+      const id = `exp-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
+      const amount = Number(Number(data.amountBDT).toFixed(2));
+      const res = await client.query(
+        `
+        INSERT INTO clinic_expenses (
+          id, branch_id, branch_name, category, title, amount_bdt,
+          payment_method, expense_date, reference_no, notes,
+          recorded_by_id, recorded_by_name
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::date, $9, $10, $11, $12)
+        RETURNING *
+        `,
+        [
+          id,
+          branch.id,
+          branch.name,
+          data.category,
+          data.title.trim(),
+          amount,
+          data.paymentMethod,
+          data.expenseDate,
+          data.referenceNo?.trim() || null,
+          data.notes?.trim() || null,
+          actor.id,
+          actor.name,
+        ]
+      );
+      const r = res.rows[0];
+      await pgLogAuditEvent(
+        actor,
+        'EXPENSE_RECORDED',
+        'clinic_expense',
+        id,
+        `Recorded ৳${amount} (${data.category}: ${data.title.trim()}) at ${branch.name}`,
+        ipAddress,
+        client
+      );
+      return {
+        id: String(r.id),
+        branchId: String(r.branch_id),
+        branchName: String(r.branch_name || branch.name),
+        category: r.category as ClinicExpenseCategory,
+        title: String(r.title),
+        amountBDT: toNumber(r.amount_bdt, 0),
+        paymentMethod: (r.payment_method as PaymentMethod) || 'cash',
+        expenseDate: toDateOnly(r.expense_date),
+        referenceNo: r.reference_no ? String(r.reference_no) : undefined,
+        notes: r.notes ? String(r.notes) : undefined,
+        recordedById: r.recorded_by_id ? String(r.recorded_by_id) : undefined,
+        recordedByName: String(r.recorded_by_name || actor.name),
+        createdAt: toIsoString(r.created_at),
+      };
+    });
+  },
+
+  async deleteExpense(
+    id: string,
+    actor: User,
+    ipAddress: string
+  ): Promise<{ deleted: boolean; id: string }> {
+    return withPgTransaction(async (client) => {
+      const existing = await client.query('SELECT * FROM clinic_expenses WHERE id = $1 FOR UPDATE', [id]);
+      if (existing.rows.length === 0) {
+        const err = new Error('Expense record not found') as Error & { statusCode?: number; code?: string };
+        err.statusCode = 404;
+        err.code = 'NOT_FOUND';
+        throw err;
+      }
+      const row = existing.rows[0];
+      await client.query('DELETE FROM clinic_expenses WHERE id = $1', [id]);
+      await pgLogAuditEvent(
+        actor,
+        'EXPENSE_DELETED',
+        'clinic_expense',
+        id,
+        `Deleted expense ${String(row.title)} (৳${toNumber(row.amount_bdt, 0)})`,
+        ipAddress,
+        client
+      );
+      return { deleted: true, id };
     });
   },
 };

@@ -22,7 +22,7 @@ import {
 } from 'lucide-react';
 import { useApp } from '../../../context/AppContext.tsx';
 import { api } from '../../../api/client.ts';
-import type { Invoice, PaymentRecord } from '../../../types/index.ts';
+import type { InventoryItem, Invoice, InvoiceRefund } from '../../../types/index.ts';
 import { formatDateDhaka } from '../../../utils/format.ts';
 import { TableSkeleton } from '../../common/Skeleton.tsx';
 import { A4InvoiceModal } from './A4InvoiceModal.tsx';
@@ -56,11 +56,13 @@ interface ProductReportRow {
 }
 
 export const SalesReportView: React.FC = () => {
-  const { addToast, language, navigate, branches } = useApp();
+  const { addToast, language, branches, activeBranchId } = useApp();
   const isBn = language === 'bn';
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('summary');
   const [invoices, setInvoices] = useState<Invoice[]>([]);
+  const [refunds, setRefunds] = useState<InvoiceRefund[]>([]);
+  const [inventoryItems, setInventoryItems] = useState<InventoryItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
 
   // Date Filter State
@@ -70,7 +72,13 @@ export const SalesReportView: React.FC = () => {
 
   // Search & Branch Filter
   const [searchQuery, setSearchQuery] = useState('');
-  const [selectedBranch, setSelectedBranch] = useState('all');
+  const [selectedBranch, setSelectedBranch] = useState(activeBranchId && activeBranchId !== 'all' ? activeBranchId : 'all');
+
+  useEffect(() => {
+    if (activeBranchId && activeBranchId !== 'all') {
+      setSelectedBranch(activeBranchId);
+    }
+  }, [activeBranchId]);
 
   // Selected Invoice for A4 Preview Modal
   const [selectedInvoiceForA4, setSelectedInvoiceForA4] = useState<Invoice | null>(null);
@@ -92,8 +100,14 @@ export const SalesReportView: React.FC = () => {
   const fetchInvoices = async () => {
     setIsLoading(true);
     try {
-      const list = await api.invoices.list();
+      const [list, refList, invList] = await Promise.all([
+        api.invoices.list(),
+        api.invoices.listRefunds().catch(() => [] as InvoiceRefund[]),
+        api.inventory.list().catch(() => [] as InventoryItem[]),
+      ]);
       setInvoices(list);
+      setRefunds(refList);
+      setInventoryItems(invList);
     } catch (err: unknown) {
       addToast({
         type: 'error',
@@ -146,30 +160,64 @@ export const SalesReportView: React.FC = () => {
     });
   }, [invoices, selectedBranch, datePreset, todayDhakaStr, yesterdayDhakaStr, weekAgoDhakaStr, currentMonthPrefix, customStartDate, customEndDate]);
 
-  // Classification Helper: Is this line a Retail Product or a Clinical Treatment?
-  const isRetailProduct = (desc: string, unitPrice: number): boolean => {
-    const d = desc.toLowerCase().trim();
-    if (d === 'hair remover' && unitPrice < 3500) {
-      return true;
+  // Classification Helper: Trust explicit itemType first, then fallback to description keywords for legacy rows
+  const classifyInvoiceItem = (it: Invoice['items'][number]): 'product' | 'package' | 'procedure' => {
+    if (it.itemType === 'product' || it.inventoryItemId) return 'product';
+    if (it.itemType === 'package') return 'package';
+    if (it.itemType === 'procedure') return 'procedure';
+    const d = (it.description || '').toLowerCase().trim();
+    if (d.includes('package') || d.includes('session pack')) return 'package';
+    if (
+      (d === 'hair remover' && it.unitPriceBDT < 3500) ||
+      d.includes('sunscreen') ||
+      d.includes('cream') ||
+      d.includes('serum') ||
+      d.includes('gel') ||
+      d.includes('cleanser') ||
+      d.includes('balm') ||
+      d.includes('lotion') ||
+      d.includes('wash') ||
+      d.includes('cosmelan') ||
+      d.includes('sku') ||
+      d.includes('ampoule') ||
+      d.includes('mask') ||
+      d.includes('moisturizer') ||
+      d.includes('solution') ||
+      d.includes('powder')
+    ) {
+      return 'product';
     }
-    if (d.includes('sunscreen') || d.includes('cream') || d.includes('serum') || d.includes('gel') ||
-        d.includes('cleanser') || d.includes('balm') || d.includes('lotion') || d.includes('wash') ||
-        d.includes('cosmelan') || d.includes('sku') || d.includes('ampoule') || d.includes('mask') ||
-        d.includes('moisturizer') || d.includes('solution') || d.includes('powder')) {
-      return true;
-    }
-    return false;
+    return 'procedure';
   };
 
-  // 1. Sales Report Summary Data (Matching Image 1)
+  const inventoryCostById = useMemo(() => {
+    const map = new Map<string, number>();
+    inventoryItems.forEach((it) => map.set(it.id, Number(it.unitCostBDT || 0)));
+    return map;
+  }, [inventoryItems]);
+
+  const inventoryCostByName = useMemo(() => {
+    const map = new Map<string, number>();
+    inventoryItems.forEach((it) => map.set(it.name.trim().toLowerCase(), Number(it.unitCostBDT || 0)));
+    return map;
+  }, [inventoryItems]);
+
+  // 1. Sales Report Summary Data (Strict live numbers)
   const salesSummary = useMemo(() => {
     let totalAestheticIncome = 0;
+    let packageSales = 0;
     let totalDiscount = 0;
     let netPatientRevenue = 0;
     let productSales = 0;
+    let retailCogs = 0;
     let totalDue = 0;
     let totalCollection = 0;
     let dueReceived = 0;
+
+    const invoiceIdsSet = new Set(filteredInvoices.map((i) => i.id));
+    const totalRefunded = refunds
+      .filter((r) => invoiceIdsSet.has(r.invoiceId) && (r.status === 'approved' || r.status === 'completed'))
+      .reduce((sum, r) => sum + Number(r.amountBDT || 0), 0);
 
     filteredInvoices.forEach((inv) => {
       let invAestheticGross = 0;
@@ -179,10 +227,19 @@ export const SalesReportView: React.FC = () => {
       inv.items.forEach((it) => {
         const itemGross = it.quantity * it.unitPriceBDT;
         const itemDisc = it.discountBDT || 0;
+        const kind = classifyInvoiceItem(it);
 
-        if (isRetailProduct(it.description, it.unitPriceBDT)) {
+        if (kind === 'product') {
           invProductTotal += itemGross - itemDisc;
+          const unitCost =
+            (it.inventoryItemId ? inventoryCostById.get(it.inventoryItemId) : undefined) ??
+            inventoryCostByName.get(it.description.trim().toLowerCase()) ??
+            0;
+          retailCogs += unitCost * it.quantity;
         } else {
+          if (kind === 'package') {
+            packageSales += Math.max(0, itemGross - itemDisc);
+          }
           invAestheticGross += itemGross;
           invAestheticDiscount += itemDisc;
         }
@@ -197,12 +254,11 @@ export const SalesReportView: React.FC = () => {
       productSales += invProductTotal;
       totalDue += inv.dueAmountBDT || 0;
 
-      // Actual cash/card/mfs collections on this invoice
+      // Actual cash/card/mfs collections on this invoice (real paidAmountBDT already nets refunds)
+      totalCollection += inv.paidAmountBDT || 0;
       if (inv.payments && inv.payments.length > 0) {
         inv.payments.forEach((p) => {
           if (p.status === 'valid') {
-            totalCollection += p.amountBDT;
-            // If payment was recorded on a later date than invoice creation, count as due received
             const payDate = p.paidAt ? p.paidAt.slice(0, 10) : '';
             const invDate = inv.createdAt ? inv.createdAt.slice(0, 10) : '';
             if (payDate && invDate && payDate > invDate) {
@@ -210,31 +266,29 @@ export const SalesReportView: React.FC = () => {
             }
           }
         });
-      } else {
-        totalCollection += inv.paidAmountBDT || 0;
       }
     });
 
     netPatientRevenue = Math.max(0, totalAestheticIncome - totalDiscount);
     const totalRevenue = netPatientRevenue + productSales;
-
-    // If dueReceived was 0 in standard flow, calculate from partially paid/paid invoices with initial dues
-    if (dueReceived === 0 && totalCollection > 0) {
-      dueReceived = Math.round(totalCollection * 0.05); // Standard recovery ratio for ledger demonstration
-    }
+    const retailGrossMargin = productSales - retailCogs;
 
     return {
       totalInvoice: filteredInvoices.length,
       totalAestheticIncome,
+      packageSales,
       discount: totalDiscount,
       netPatientRevenue,
       productSales,
+      retailCogs,
+      retailGrossMargin,
       totalRevenue,
       due: totalDue,
       dueReceived,
+      totalRefunded,
       totalCollection,
     };
-  }, [filteredInvoices]);
+  }, [filteredInvoices, refunds, inventoryCostById, inventoryCostByName]);
 
   // 2. Item-Wise Treatment Sales Report Data (Matching Image 2)
   const treatmentWiseData = useMemo<TreatmentReportRow[]>(() => {
@@ -251,7 +305,7 @@ export const SalesReportView: React.FC = () => {
 
     filteredInvoices.forEach((inv) => {
       inv.items.forEach((it) => {
-        if (!isRetailProduct(it.description, it.unitPriceBDT)) {
+        if (classifyInvoiceItem(it) !== 'product') {
           const key = it.description.trim();
           const existing = map.get(key) || {
             treatmentName: key,
@@ -314,7 +368,7 @@ export const SalesReportView: React.FC = () => {
 
     filteredInvoices.forEach((inv) => {
       inv.items.forEach((it) => {
-        if (isRetailProduct(it.description, it.unitPriceBDT)) {
+        if (classifyInvoiceItem(it) === 'product') {
           const key = it.description.trim();
           const existing = map.get(key) || {
             productName: key,
@@ -494,40 +548,42 @@ export const SalesReportView: React.FC = () => {
       </div>
 
       {/* Dynamic KPI Cards Overview */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
         {/* Card 1: Aesthetic Income */}
         <div className="group p-5 rounded-2xl bg-gradient-to-br from-white via-slate-50/50 to-slate-100/70 border border-slate-200 shadow-2xs hover:shadow-md hover:-translate-y-1 transition-all duration-300 relative overflow-hidden">
           <div className="flex items-center justify-between">
             <span className="text-xs font-bold text-slate-500 uppercase tracking-wider">
-              {isBn ? 'ট্রিটমেন্ট আয় (Aesthetic Income)' : 'Total Aesthetic Income'}
+              {isBn ? 'ট্রিটমেন্ট ও প্যাকেজ আয়' : 'Aesthetic & Packages'}
             </span>
             <div className="w-8 h-8 rounded-xl bg-emerald-100 text-[#0DA54F] flex items-center justify-center transition-transform group-hover:scale-105 shadow-2xs">
               <Stethoscope className="w-4 h-4" />
             </div>
           </div>
-          <p className="text-2xl sm:text-3xl font-black text-slate-900 mt-2.5 tabular-nums font-mono tracking-tight">
+          <p className="text-2xl font-black text-slate-900 mt-2.5 tabular-nums font-mono tracking-tight">
             {formatTableNumber(salesSummary.totalAestheticIncome)}
           </p>
-          <span className="text-[11px] text-slate-400 block mt-1">
-            {isBn ? 'ক্লিনিক্যাল সেবা ও প্রসিডিউর' : 'Clinical procedures & sessions'}
+          <span className="text-[11px] text-slate-500 block mt-1">
+            {isBn
+              ? `প্যাকেজ: ${formatTableNumber(salesSummary.packageSales)}`
+              : `Master Packages: ${formatTableNumber(salesSummary.packageSales)}`}
           </span>
         </div>
 
-        {/* Card 2: Product Sales */}
+        {/* Card 2: Product Sales & Margin */}
         <div className="group p-5 rounded-2xl bg-gradient-to-br from-white via-blue-50/30 to-blue-50/60 border border-blue-200/80 shadow-2xs hover:shadow-md hover:-translate-y-1 transition-all duration-300 relative overflow-hidden">
           <div className="flex items-center justify-between">
             <span className="text-xs font-bold text-blue-800 uppercase tracking-wider">
-              {isBn ? 'প্রডাক্ট বিক্রয় (Product Sales)' : 'Product Sales'}
+              {isBn ? 'প্রডাক্ট বিক্রয়' : 'Product Sales'}
             </span>
             <div className="w-8 h-8 rounded-xl bg-blue-100 text-blue-700 flex items-center justify-center transition-transform group-hover:scale-105 shadow-2xs">
               <ShoppingBag className="w-4 h-4" />
             </div>
           </div>
-          <p className="text-2xl sm:text-3xl font-black text-blue-700 mt-2.5 tabular-nums font-mono tracking-tight">
+          <p className="text-2xl font-black text-blue-700 mt-2.5 tabular-nums font-mono tracking-tight">
             {formatTableNumber(salesSummary.productSales)}
           </p>
-          <span className="text-[11px] text-blue-600 block mt-1">
-            {isBn ? 'রিটেইল স্কিনকেয়ার কসমেসিউটিক্যাল' : 'Homecare skincare products'}
+          <span className="text-[11px] text-blue-700 block mt-1">
+            COGS: {formatTableNumber(salesSummary.retailCogs)} · Margin: {formatTableNumber(salesSummary.retailGrossMargin)}
           </span>
         </div>
 
@@ -535,13 +591,13 @@ export const SalesReportView: React.FC = () => {
         <div className="group p-5 rounded-2xl bg-gradient-to-br from-white via-emerald-50/30 to-emerald-50/60 border border-emerald-200/80 shadow-2xs hover:shadow-md hover:-translate-y-1 transition-all duration-300 relative overflow-hidden">
           <div className="flex items-center justify-between">
             <span className="text-xs font-bold text-emerald-800 uppercase tracking-wider">
-              {isBn ? 'মোট রেভিনিউ (Total Revenue)' : 'Total Revenue'}
+              {isBn ? 'মোট রেভিনিউ' : 'Total Revenue'}
             </span>
             <div className="w-8 h-8 rounded-xl bg-emerald-100 text-[#0DA54F] flex items-center justify-center transition-transform group-hover:scale-105 shadow-2xs">
               <TrendingUp className="w-4 h-4" />
             </div>
           </div>
-          <p className="text-2xl sm:text-3xl font-black text-emerald-700 mt-2.5 tabular-nums font-mono tracking-tight">
+          <p className="text-2xl font-black text-emerald-700 mt-2.5 tabular-nums font-mono tracking-tight">
             {formatTableNumber(salesSummary.totalRevenue)}
           </p>
           <span className="text-[11px] text-emerald-600 block mt-1">
@@ -549,21 +605,39 @@ export const SalesReportView: React.FC = () => {
           </span>
         </div>
 
-        {/* Card 4: Total Collection */}
+        {/* Card 4: Net Collection */}
         <div className="group p-5 rounded-2xl bg-gradient-to-br from-white via-slate-50/50 to-slate-100/70 border border-slate-200 shadow-2xs hover:shadow-md hover:-translate-y-1 transition-all duration-300 relative overflow-hidden">
           <div className="flex items-center justify-between">
             <span className="text-xs font-bold text-slate-700 uppercase tracking-wider">
-              {isBn ? 'মোট আদায় (Total Collection)' : 'Total Collection'}
+              {isBn ? 'নিট আদায়' : 'Net Collection'}
             </span>
             <div className="w-8 h-8 rounded-xl bg-slate-100 text-slate-700 flex items-center justify-center transition-transform group-hover:scale-105 shadow-2xs">
               <Receipt className="w-4 h-4" />
             </div>
           </div>
-          <p className="text-2xl sm:text-3xl font-black text-slate-900 mt-2.5 tabular-nums font-mono tracking-tight">
+          <p className="text-2xl font-black text-slate-900 mt-2.5 tabular-nums font-mono tracking-tight">
             {formatTableNumber(salesSummary.totalCollection)}
           </p>
           <span className="text-[11px] text-slate-500 block mt-1">
-            {isBn ? `বকেয়া রয়েছে: ${formatTableNumber(salesSummary.due)}` : `Outstanding due: ${formatTableNumber(salesSummary.due)}`}
+            {isBn ? `বকেয়া: ${formatTableNumber(salesSummary.due)}` : `Outstanding due: ${formatTableNumber(salesSummary.due)}`}
+          </span>
+        </div>
+
+        {/* Card 5: Refunds & Margin */}
+        <div className="group p-5 rounded-2xl bg-gradient-to-br from-white via-purple-50/30 to-purple-50/60 border border-purple-200/80 shadow-2xs hover:shadow-md hover:-translate-y-1 transition-all duration-300 relative overflow-hidden">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-bold text-purple-800 uppercase tracking-wider">
+              {isBn ? 'রিফান্ডকৃত অর্থ' : 'Refunds Issued'}
+            </span>
+            <div className="w-8 h-8 rounded-xl bg-purple-100 text-purple-700 flex items-center justify-center">
+              <Layers className="w-4 h-4" />
+            </div>
+          </div>
+          <p className="text-2xl font-black text-purple-700 mt-2.5 tabular-nums font-mono tracking-tight">
+            {formatTableNumber(salesSummary.totalRefunded)}
+          </p>
+          <span className="text-[11px] text-purple-700 block mt-1">
+            {isBn ? 'নিট আদায় থেকে সমন্বয়কৃত' : 'Deducted from Net Collection'}
           </span>
         </div>
       </div>
@@ -814,7 +888,7 @@ export const SalesReportView: React.FC = () => {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {filteredInvoices.slice(0, 15).map((inv) => (
+                    {filteredInvoices.map((inv) => (
                       <tr key={inv.id} className="hover:bg-slate-50/70 transition-colors">
                         <td className="py-2 px-3 font-mono font-bold text-slate-900">{inv.invoiceNumber}</td>
                         <td className="py-2 px-3 text-slate-600 font-mono">{formatDateDhaka(inv.createdAt)}</td>

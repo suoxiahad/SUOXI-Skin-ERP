@@ -56,6 +56,7 @@ export const TreatmentsListView: React.FC<TreatmentsListViewProps> = ({
 
   const [categories, setCategories] = useState<TreatmentCategoryDto[]>([]);
   const [treatments, setTreatments] = useState<TreatmentServiceDto[]>([]);
+  const [resourceOptions, setResourceOptions] = useState<Array<{ id: string; name: string; type: string }>>([]);
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [activeOnly, setActiveOnly] = useState(false);
@@ -65,9 +66,12 @@ export const TreatmentsListView: React.FC<TreatmentsListViewProps> = ({
   // Drawer states
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   const [editingTreatment, setEditingTreatment] = useState<TreatmentServiceDto | null>(null);
+  const [confirmDeleteTreatmentId, setConfirmDeleteTreatmentId] = useState<string | null>(null);
 
   // Category modal states
   const [isCategoryModalOpen, setIsCategoryModalOpen] = useState(false);
+  const [editingCategoryId, setEditingCategoryId] = useState<string | null>(null);
+  const [confirmDeleteCategoryId, setConfirmDeleteCategoryId] = useState<string | null>(null);
   const [catNameEn, setCatNameEn] = useState('');
   const [catNameBn, setCatNameBn] = useState('');
   const [catCode, setCatCode] = useState('');
@@ -113,16 +117,26 @@ export const TreatmentsListView: React.FC<TreatmentsListViewProps> = ({
     try {
       setIsLoading(true);
       setError(null);
-      const [catsRes, srvsRes] = await Promise.all([
+      const [catsRes, srvsRes, resRes] = await Promise.all([
         catalogApi.getCategories(),
         catalogApi.listTreatments({
           categoryId: selectedCategory !== 'all' ? selectedCategory : undefined,
           activeOnly,
           search: searchQuery.trim() || undefined,
         }),
+        catalogApi.getResources().catch(() => []),
       ]);
       setCategories(catsRes);
       setTreatments(srvsRes);
+      if (Array.isArray(resRes) && resRes.length > 0) {
+        setResourceOptions(
+          resRes.map((r) => ({
+            id: r.id,
+            name: r.name,
+            type: r.resource_type || 'room',
+          }))
+        );
+      }
     } catch (err: any) {
       setError(err.message || 'Failed to load treatment catalog');
     } finally {
@@ -152,6 +166,8 @@ export const TreatmentsListView: React.FC<TreatmentsListViewProps> = ({
   }, [isAddCategoryOpen]);
 
   const openAddCategoryModal = () => {
+    setEditingCategoryId(null);
+    setConfirmDeleteCategoryId(null);
     setCatNameEn('');
     setCatNameBn('');
     setCatCode('');
@@ -160,7 +176,18 @@ export const TreatmentsListView: React.FC<TreatmentsListViewProps> = ({
     setIsCategoryModalOpen(true);
   };
 
+  const openEditCategory = (cat: TreatmentCategoryDto) => {
+    setEditingCategoryId(cat.id);
+    setCatNameEn(cat.name);
+    setCatNameBn(cat.name_bn || '');
+    setCatCode(cat.code || '');
+    setCatDescription(cat.description || '');
+    setCatError(null);
+  };
+
   const closeCategoryModal = () => {
+    setEditingCategoryId(null);
+    setConfirmDeleteCategoryId(null);
     setIsCategoryModalOpen(false);
     onCloseAddCategory?.();
   };
@@ -181,7 +208,7 @@ export const TreatmentsListView: React.FC<TreatmentsListViewProps> = ({
     setFormDuration(60);
     setFormFollowupDays(14);
     setFormRequiresClinical(false);
-    setFormAllowedResources(['res-room-1']);
+    setFormAllowedResources(resourceOptions[0]?.id ? [resourceOptions[0].id] : ['res-room-1']);
     setFormIsActive(true);
     setFormError(null);
     setIsDrawerOpen(true);
@@ -198,25 +225,55 @@ export const TreatmentsListView: React.FC<TreatmentsListViewProps> = ({
 
     try {
       setCatSubmitting(true);
-      const newCat = await catalogApi.createCategory({
-        name: catNameEn.trim(),
-        name_bn: catNameBn.trim() || undefined,
-        code: catCode.trim() || undefined,
-        description: catDescription.trim() || undefined,
-      });
+      if (editingCategoryId) {
+        const updated = await catalogApi.updateCategory(editingCategoryId, {
+          name: catNameEn.trim(),
+          name_bn: catNameBn.trim() || undefined,
+          description: catDescription.trim() || undefined,
+        });
+        setCategories((prev) => prev.map((c) => (c.id === editingCategoryId ? updated : c)));
+        showToast('success', `Category "${updated.name}" updated successfully`);
+        setEditingCategoryId(null);
+        setCatNameEn('');
+        setCatNameBn('');
+        setCatCode('');
+        setCatDescription('');
+        loadData();
+      } else {
+        const newCat = await catalogApi.createCategory({
+          name: catNameEn.trim(),
+          name_bn: catNameBn.trim() || undefined,
+          code: catCode.trim() || undefined,
+          description: catDescription.trim() || undefined,
+        });
 
-      setCategories((prev) => {
-        if (prev.some((c) => c.id === newCat.id)) return prev;
-        return [...prev, newCat];
-      });
+        setCategories((prev) => {
+          if (prev.some((c) => c.id === newCat.id)) return prev;
+          return [...prev, newCat];
+        });
 
-      setSelectedCategory(newCat.code);
-      showToast('success', `Category "${newCat.name}" created successfully`);
-      closeCategoryModal();
+        setSelectedCategory(newCat.code);
+        showToast('success', `Category "${newCat.name}" created successfully`);
+        closeCategoryModal();
+      }
     } catch (err: any) {
-      setCatError(err.message || 'Failed to create category');
+      setCatError(err.message || 'Failed to save category');
     } finally {
       setCatSubmitting(false);
+    }
+  };
+
+  const handleDeleteCategory = async (catId: string) => {
+    setCatError(null);
+    try {
+      await catalogApi.deleteCategory(catId);
+      setCategories((prev) => prev.filter((c) => c.id !== catId));
+      setConfirmDeleteCategoryId(null);
+      if (selectedCategory !== 'all') setSelectedCategory('all');
+      showToast('success', 'Category deleted successfully');
+    } catch (err: any) {
+      setCatError(err.message || 'Failed to delete category');
+      setConfirmDeleteCategoryId(null);
     }
   };
 
@@ -339,19 +396,52 @@ export const TreatmentsListView: React.FC<TreatmentsListViewProps> = ({
     }
   };
 
+  const handleDeleteFollowupRule = async (ruleId: string) => {
+    if (!rulesDrawerService) return;
+    try {
+      await catalogApi.deleteFollowupRule(rulesDrawerService.id, ruleId);
+      setRulesList((prev) => prev.filter((r) => r.id !== ruleId));
+      showToast('success', 'Follow-up rule deleted');
+    } catch (err: any) {
+      showToast('error', err.message || 'Failed to delete follow-up rule');
+    }
+  };
+
+  const handleToggleTreatmentStatus = async (t: TreatmentServiceDto) => {
+    try {
+      await catalogApi.updateTreatment(t.id, { is_active: !t.is_active });
+      showToast('success', `"${t.name}" marked ${!t.is_active ? 'Active' : 'Inactive'}`);
+      loadData();
+    } catch (err: any) {
+      showToast('error', err.message || 'Failed to update service status');
+    }
+  };
+
+  const handleDeleteTreatment = async (id: string) => {
+    try {
+      await catalogApi.deleteTreatment(id);
+      setTreatments((prev) => prev.filter((t) => t.id !== id));
+      setConfirmDeleteTreatmentId(null);
+      showToast('success', 'Treatment service deleted');
+    } catch (err: any) {
+      showToast('error', err.message || 'Failed to delete treatment');
+      setConfirmDeleteTreatmentId(null);
+    }
+  };
+
   const toggleResource = (resId: string) => {
     setFormAllowedResources((prev) =>
       prev.includes(resId) ? prev.filter((r) => r !== resId) : [...prev, resId]
     );
   };
 
-  const standardResourceOptions = [
-    { id: 'res-room-1', name: 'Room 1 (Facial Suite)', type: 'room' },
-    { id: 'res-room-2', name: 'Room 2 (Consultation & PRP)', type: 'room' },
-    { id: 'res-room-laser', name: 'Laser Suite (Q-Switch / Carbon)', type: 'room' },
-    { id: 'res-dev-hydra', name: 'HydraFacial MD Elite Device', type: 'device' },
-    { id: 'res-dev-laser', name: 'Nd:YAG Laser Device', type: 'device' },
-  ];
+  const standardResourceOptions =
+    resourceOptions.length > 0
+      ? resourceOptions
+      : [
+          { id: 'res-room-1', name: 'Room 1 (Consultation & Procedure)', type: 'room' },
+          { id: 'res-room-2', name: 'Room 2 (Facial & PRP Suite)', type: 'room' },
+        ];
 
   // =========================================================================
   // 1. STANDALONE SINGLE PAGE: ADD / EDIT TREATMENT SERVICE
@@ -714,9 +804,30 @@ export const TreatmentsListView: React.FC<TreatmentsListViewProps> = ({
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
           {/* Left Column: Form */}
           <div className="lg:col-span-5 bg-white rounded-2xl border border-slate-200/90 p-6 shadow-xs h-fit space-y-4">
-            <h2 className="text-sm font-bold text-slate-900 flex items-center gap-2 border-b border-slate-100 pb-3">
-              <Plus className="w-4 h-4 text-[#0DA54F]" />
-              <span>{isBn ? 'নতুন ক্যাটাগরি তৈরি করুন' : 'Add New Category'}</span>
+            <h2 className="text-sm font-bold text-slate-900 flex items-center justify-between border-b border-slate-100 pb-3">
+              <span className="flex items-center gap-2">
+                {editingCategoryId ? <Edit2 className="w-4 h-4 text-[#0DA54F]" /> : <Plus className="w-4 h-4 text-[#0DA54F]" />}
+                <span>
+                  {editingCategoryId
+                    ? (isBn ? 'ক্যাটাগরি সম্পাদনা করুন' : 'Edit Category')
+                    : (isBn ? 'নতুন ক্যাটাগরি তৈরি করুন' : 'Add New Category')}
+                </span>
+              </span>
+              {editingCategoryId && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingCategoryId(null);
+                    setCatNameEn('');
+                    setCatNameBn('');
+                    setCatCode('');
+                    setCatDescription('');
+                  }}
+                  className="text-[11px] font-semibold text-slate-500 hover:text-slate-800 cursor-pointer"
+                >
+                  New
+                </button>
+              )}
             </h2>
 
             {catError && (
@@ -856,6 +967,41 @@ export const TreatmentsListView: React.FC<TreatmentsListViewProps> = ({
                       <span className="px-2 py-1 rounded-md text-[11px] font-semibold bg-emerald-100/70 text-emerald-800">
                         {count} {isBn ? 'সেবা' : 'services'}
                       </span>
+                      <button
+                        type="button"
+                        onClick={() => openEditCategory(c)}
+                        className="p-1.5 text-slate-500 hover:text-slate-900 hover:bg-white rounded-lg border border-transparent hover:border-slate-200 cursor-pointer"
+                        title="Edit category"
+                      >
+                        <Edit2 className="w-3.5 h-3.5" />
+                      </button>
+                      {confirmDeleteCategoryId === c.id ? (
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteCategory(c.id)}
+                            className="px-2 py-1 bg-rose-600 text-white text-[10px] font-bold rounded-md cursor-pointer"
+                          >
+                            Confirm
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteCategoryId(null)}
+                            className="px-2 py-1 bg-white border border-slate-200 text-slate-600 text-[10px] font-semibold rounded-md cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteCategoryId(c.id)}
+                          className="p-1.5 text-rose-500 hover:text-rose-700 hover:bg-rose-50 rounded-lg cursor-pointer"
+                          title="Delete category"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </div>
                   </div>
                 );
@@ -988,9 +1134,19 @@ export const TreatmentsListView: React.FC<TreatmentsListViewProps> = ({
                         <p className="text-slate-600 mt-1">{r.instructions || r.instructions_bn}</p>
                       )}
                     </div>
-                    <span className="px-2 py-1 bg-emerald-50 text-emerald-700 text-[10px] font-semibold rounded-md border border-emerald-200">
-                      Active Protocol
-                    </span>
+                    <div className="flex items-center gap-2">
+                      <span className="px-2 py-1 bg-emerald-50 text-emerald-700 text-[10px] font-semibold rounded-md border border-emerald-200">
+                        Active Protocol
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteFollowupRule(r.id)}
+                        className="p-1.5 text-rose-500 hover:text-rose-700 hover:bg-rose-50 rounded-lg cursor-pointer"
+                        title="Delete rule"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>
@@ -1270,21 +1426,28 @@ export const TreatmentsListView: React.FC<TreatmentsListViewProps> = ({
 
                     {/* Active */}
                     <td className="py-3.5 px-4 text-center">
-                      {t.is_active ? (
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-50 text-emerald-800 border border-emerald-200">
-                          <CheckCircle2 className="w-3 h-3 text-emerald-600" />
-                          <span>Active</span>
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-slate-100 text-slate-600 border border-slate-200">
-                          <XCircle className="w-3 h-3 text-slate-400" />
-                          <span>Inactive</span>
-                        </span>
-                      )}
+                      <button
+                        type="button"
+                        onClick={() => handleToggleTreatmentStatus(t)}
+                        title={t.is_active ? 'Click to deactivate service' : 'Click to activate service'}
+                        className="cursor-pointer"
+                      >
+                        {t.is_active ? (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100">
+                            <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                            <span>Active</span>
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-slate-100 text-slate-600 border border-slate-200 hover:bg-slate-200">
+                            <XCircle className="w-3 h-3 text-slate-400" />
+                            <span>Inactive</span>
+                          </span>
+                        )}
+                      </button>
                     </td>
 
                     {/* Actions */}
-                    <td className="py-3.5 px-4 text-right space-x-1.5 whitespace-nowrap">
+                    <td className="py-3.5 px-4 text-right space-x-1 whitespace-nowrap">
                       <button
                         onClick={() => openEditDrawer(t)}
                         className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer"
@@ -1308,6 +1471,34 @@ export const TreatmentsListView: React.FC<TreatmentsListViewProps> = ({
                       >
                         <Apple className="w-4 h-4" />
                       </button>
+
+                      {confirmDeleteTreatmentId === t.id ? (
+                        <span className="inline-flex items-center gap-1 ml-1">
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteTreatment(t.id)}
+                            className="px-2 py-1 bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-bold rounded-md cursor-pointer"
+                          >
+                            Delete
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteTreatmentId(null)}
+                            className="px-1.5 py-1 bg-slate-100 text-slate-600 text-[10px] font-semibold rounded-md cursor-pointer"
+                          >
+                            No
+                          </button>
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteTreatmentId(t.id)}
+                          className="p-1.5 text-rose-500 hover:text-rose-700 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
+                          title="Delete treatment"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      )}
                     </td>
                   </tr>
                 ))}

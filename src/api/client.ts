@@ -16,11 +16,18 @@ import type {
   MasterPackage,
   PackageDeduction,
   Invoice,
+  InvoiceRefund,
+  DailyClosingReport,
   PaymentRecord,
+  ClinicExpense,
+  ClinicExpenseCategory,
+  PaymentMethod,
   InventoryItem,
   StockAdjustment,
   Supplier,
+  SupplierPayment,
   PurchaseOrder,
+  PurchaseReturn,
   GoodsReceivedNote,
   ReferralCommission,
   AuditEvent,
@@ -52,6 +59,8 @@ import type {
   InstrumentCondition,
   StoreLedgerEntry,
   StoreLedgerSummary,
+  ReceptionQueueItem,
+  ReceptionQueueStatus,
 } from '../types/index.ts';
 import type {
   ReferrerDto,
@@ -480,6 +489,24 @@ export const api = {
       });
       return normalizeAppointment(res.data || res);
     },
+    getAvailability: async (
+      providerId: string,
+      date: string,
+      duration = 30
+    ): Promise<{
+      providerId: string;
+      providerName: string;
+      date: string;
+      slots: Array<{ time: string; endTime?: string; available: boolean; reason?: string }>;
+    }> => {
+      const query = new URLSearchParams({
+        providerId,
+        date,
+        duration: String(duration),
+      });
+      const res = await request<any>(`/api/v1/appointments/availability?${query.toString()}`);
+      return res.data || res;
+    },
   },
 
   callCenter: {
@@ -687,6 +714,19 @@ export const api = {
       });
       return res.data;
     },
+    updateMaster: async (id: string, data: Partial<MasterPackage>): Promise<MasterPackage> => {
+      const res = await request<MasterPackage>(`/api/v1/packages/master/${id}`, {
+        method: 'PATCH',
+        body: JSON.stringify(data),
+      });
+      return res.data;
+    },
+    deleteMaster: async (id: string): Promise<{ deleted: boolean; id: string }> => {
+      const res = await request<{ deleted: boolean; id: string }>(`/api/v1/packages/master/${id}`, {
+        method: 'DELETE',
+      });
+      return res.data;
+    },
     assignToPatient: async (data: Partial<TreatmentPackage>): Promise<TreatmentPackage> => {
       const res = await request<TreatmentPackage>('/api/v1/packages', {
         method: 'POST',
@@ -751,6 +791,8 @@ export const api = {
         quantity: number;
         unitPriceBDT: number;
         discountBDT?: number;
+        itemType?: 'procedure' | 'package' | 'product';
+        inventoryItemId?: string;
       }>;
       discountBDT?: number;
       vatPercent?: number;
@@ -784,6 +826,266 @@ export const api = {
       const res = await request<Invoice>(`/api/v1/invoices/${invoiceId}/void`, {
         method: 'POST',
         body: JSON.stringify({ reason }),
+      });
+      return res.data;
+    },
+    listRefunds: async (invoiceId?: string): Promise<InvoiceRefund[]> => {
+      const url = invoiceId
+        ? `/api/v1/refunds?invoiceId=${encodeURIComponent(invoiceId)}`
+        : '/api/v1/refunds';
+      const res = await request<InvoiceRefund[]>(url);
+      return res.data;
+    },
+    createRefund: async (data: {
+      invoiceId: string;
+      paymentId: string;
+      amountBDT: number;
+      method?: string;
+      transactionRef?: string;
+      reason: string;
+    }): Promise<InvoiceRefund> => {
+      const res = await request<InvoiceRefund>('/api/v1/refunds', {
+        method: 'POST',
+        idempotent: true,
+        body: JSON.stringify(data),
+      });
+      return res.data;
+    },
+  },
+
+  dailyClosings: {
+    list: async (branchId?: string): Promise<DailyClosingReport[]> => {
+      const url =
+        branchId && branchId !== 'all'
+          ? `/api/v1/daily-closings?branchId=${encodeURIComponent(branchId)}`
+          : '/api/v1/daily-closings';
+      const res = await request<DailyClosingReport[]>(url);
+      return res.data;
+    },
+    create: async (data: {
+      closingDate: string;
+      branchId?: string;
+      branchName?: string;
+      openingCashBDT: number;
+      expectedCashBDT: number;
+      actualCashCountedBDT: number;
+      cashDifferenceBDT: number;
+      cardSettlementBDT: number;
+      mfsBkashSettlementBDT: number;
+      mfsNagadSettlementBDT: number;
+      bankTransferBDT: number;
+      totalCollectedBDT: number;
+      totalInvoicesCount: number;
+      notes?: string;
+      status?: 'draft' | 'submitted' | 'approved';
+    }): Promise<DailyClosingReport> => {
+      const res = await request<DailyClosingReport>('/api/v1/daily-closings', {
+        method: 'POST',
+        body: JSON.stringify(data),
+      });
+      return res.data;
+    },
+  },
+
+  expenses: {
+    list: async (params?: { branchId?: string; category?: string; fromDate?: string; toDate?: string }): Promise<ClinicExpense[]> => {
+      const query = new URLSearchParams();
+      if (params?.branchId) query.set('branchId', params.branchId);
+      if (params?.category) query.set('category', params.category);
+      if (params?.fromDate) query.set('fromDate', params.fromDate);
+      if (params?.toDate) query.set('toDate', params.toDate);
+      const url = `/api/v1/expenses${query.toString() ? `?${query.toString()}` : ''}`;
+      const res = await request<ClinicExpense[]>(url);
+      return res.data;
+    },
+    create: async (data: {
+      branchId?: string;
+      category: ClinicExpenseCategory;
+      title: string;
+      amountBDT: number;
+      paymentMethod: PaymentMethod;
+      expenseDate: string;
+      referenceNo?: string;
+      notes?: string;
+    }): Promise<ClinicExpense> => {
+      const res = await request<ClinicExpense>('/api/v1/expenses', {
+        method: 'POST',
+        body: JSON.stringify(data),
+      });
+      return res.data;
+    },
+    remove: async (id: string): Promise<{ deleted: boolean; id: string }> => {
+      const res = await request<{ deleted: boolean; id: string }>(`/api/v1/expenses/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      });
+      return res.data;
+    },
+  },
+
+  catalog: {
+    listCategories: async (): Promise<
+      Array<{
+        id: string;
+        code: string;
+        name: string;
+        nameBn?: string;
+        description?: string;
+        isActive: boolean;
+      }>
+    > => {
+      const res = await request<Array<Record<string, unknown>>>('/api/v1/catalog/categories');
+      return (res.data || []).map((row) => ({
+        id: String(row.id || ''),
+        code: String(row.code || ''),
+        name: String(row.name || ''),
+        nameBn: (row.nameBn || row.name_bn) ? String(row.nameBn || row.name_bn) : undefined,
+        description: row.description ? String(row.description) : undefined,
+        isActive: row.isActive !== undefined ? Boolean(row.isActive) : Boolean(row.is_active ?? true),
+      }));
+    },
+    createCategory: async (data: {
+      name: string;
+      nameBn?: string;
+      code?: string;
+      description?: string;
+    }) => {
+      const res = await request<Record<string, unknown>>('/api/v1/catalog/categories', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: data.name,
+          name_bn: data.nameBn,
+          code: data.code,
+          description: data.description,
+        }),
+      });
+      return res.data;
+    },
+    updateCategory: async (
+      id: string,
+      data: { name?: string; nameBn?: string; description?: string; isActive?: boolean }
+    ) => {
+      const res = await request<Record<string, unknown>>(`/api/v1/catalog/categories/${id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          name: data.name,
+          name_bn: data.nameBn,
+          description: data.description,
+          is_active: data.isActive,
+        }),
+      });
+      return res.data;
+    },
+    deleteCategory: async (id: string): Promise<{ deleted: boolean; id: string }> => {
+      const res = await request<{ deleted: boolean; id: string }>(`/api/v1/catalog/categories/${id}`, {
+        method: 'DELETE',
+      });
+      return res.data;
+    },
+    listTreatments: async (params?: {
+      categoryId?: string;
+      activeOnly?: boolean;
+      search?: string;
+    }): Promise<
+      Array<{
+        id: string;
+        code: string;
+        name: string;
+        nameBn?: string;
+        categoryId: string;
+        categoryName: string;
+        basePriceBDT: number;
+        defaultDurationMinutes: number;
+        isActive: boolean;
+      }>
+    > => {
+      const query = new URLSearchParams();
+      if (params?.categoryId && params.categoryId !== 'all') query.set('categoryId', params.categoryId);
+      if (params?.activeOnly) query.set('activeOnly', 'true');
+      if (params?.search) query.set('search', params.search);
+      const url = `/api/v1/catalog/treatments${query.toString() ? `?${query.toString()}` : ''}`;
+      const res = await request<Array<Record<string, unknown>>>(url);
+      return (res.data || []).map((row) => ({
+        id: String(row.id || ''),
+        code: String(row.code || row.service_code || ''),
+        name: String(row.name || ''),
+        nameBn: (row.nameBn || row.name_bn) ? String(row.nameBn || row.name_bn) : undefined,
+        categoryId: String(row.categoryId || row.category_id || ''),
+        categoryName: String(row.categoryName || row.category_name || 'Clinical Procedure'),
+        basePriceBDT: Number(row.basePriceBDT ?? row.base_price ?? 0) || 0,
+        defaultDurationMinutes: Number(row.defaultDurationMinutes ?? row.default_duration_minutes ?? 30) || 30,
+        isActive: row.isActive !== undefined ? Boolean(row.isActive) : Boolean(row.is_active ?? true),
+      }));
+    },
+    updateTreatment: async (id: string, data: Record<string, unknown>) => {
+      const res = await request<Record<string, unknown>>(`/api/v1/catalog/treatments/${id}`, {
+        method: 'PATCH',
+        body: JSON.stringify(data),
+      });
+      return res.data;
+    },
+    deleteTreatment: async (id: string): Promise<{ deleted: boolean; id: string }> => {
+      const res = await request<{ deleted: boolean; id: string }>(`/api/v1/catalog/treatments/${id}`, {
+        method: 'DELETE',
+      });
+      return res.data;
+    },
+    deleteFollowupRule: async (serviceId: string, ruleId: string): Promise<{ deleted: boolean; id: string }> => {
+      const res = await request<{ deleted: boolean; id: string }>(
+        `/api/v1/catalog/treatments/${serviceId}/followup-rules/${ruleId}`,
+        { method: 'DELETE' }
+      );
+      return res.data;
+    },
+  },
+
+  resources: {
+    list: async (branchId?: string): Promise<
+      Array<{
+        id: string;
+        branch_id?: string;
+        name: string;
+        resource_type: 'room' | 'device' | string;
+        is_active?: boolean;
+      }>
+    > => {
+      const url = branchId ? `/api/v1/resources?branchId=${encodeURIComponent(branchId)}` : '/api/v1/resources';
+      const res = await request<Array<{ id: string; branch_id?: string; name: string; resource_type: string; is_active?: boolean }>>(url);
+      return res.data || [];
+    },
+  },
+
+  reception: {
+    listQueue: async (params?: { branchId?: string; date?: string }): Promise<ReceptionQueueItem[]> => {
+      const sp = new URLSearchParams();
+      if (params?.branchId) sp.set('branchId', params.branchId);
+      if (params?.date) sp.set('date', params.date);
+      const q = sp.toString() ? `?${sp.toString()}` : '';
+      const res = await request<ReceptionQueueItem[]>(`/api/v1/reception/queue${q}`);
+      return res.data || [];
+    },
+    checkIn: async (data: {
+      branchId?: string;
+      patientId: string;
+      patientName: string;
+      patientPhone?: string;
+      appointmentId?: string;
+      doctorId?: string;
+      doctorName: string;
+      roomName: string;
+      serviceCategory?: string;
+      fitzpatrickScale?: string;
+      allergies?: string[];
+    }): Promise<ReceptionQueueItem> => {
+      const res = await request<ReceptionQueueItem>('/api/v1/reception/queue', {
+        method: 'POST',
+        body: JSON.stringify(data),
+      });
+      return res.data;
+    },
+    updateStatus: async (id: string, status: ReceptionQueueStatus): Promise<ReceptionQueueItem> => {
+      const res = await request<ReceptionQueueItem>(`/api/v1/reception/queue/${id}/status`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status }),
       });
       return res.data;
     },
@@ -829,8 +1131,12 @@ export const api = {
       });
       return res.data;
     },
-    listAdjustments: async (): Promise<StockAdjustment[]> => {
-      const res = await request<StockAdjustment[]>('/api/v1/inventory/adjustments');
+    listAdjustments: async (branchId?: string): Promise<StockAdjustment[]> => {
+      const url =
+        branchId && branchId !== 'all'
+          ? `/api/v1/inventory/adjustments?branchId=${encodeURIComponent(branchId)}`
+          : '/api/v1/inventory/adjustments';
+      const res = await request<StockAdjustment[]>(url);
       return res.data;
     },
     listSuppliers: async (): Promise<Supplier[]> => {
@@ -844,13 +1150,54 @@ export const api = {
       });
       return res.data;
     },
+    updateSupplier: async (id: string, data: Partial<Supplier>): Promise<Supplier> => {
+      const res = await request<Supplier>(`/api/v1/inventory/suppliers/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify(data),
+      });
+      return res.data;
+    },
+    listSupplierPayments: async (supplierId?: string): Promise<SupplierPayment[]> => {
+      const url = supplierId
+        ? `/api/v1/inventory/supplier-payments?supplierId=${encodeURIComponent(supplierId)}`
+        : '/api/v1/inventory/supplier-payments';
+      const res = await request<SupplierPayment[]>(url);
+      return res.data;
+    },
+    paySupplier: async (
+      supplierId: string,
+      data: {
+        amountBDT: number;
+        method: PaymentMethod;
+        transactionRef?: string;
+        paidDate?: string;
+        notes?: string;
+        branchId?: string;
+        recordExpense?: boolean;
+      }
+    ): Promise<{ supplier: Supplier; payment: SupplierPayment }> => {
+      const res = await request<{ supplier: Supplier; payment: SupplierPayment }>(
+        `/api/v1/inventory/suppliers/${encodeURIComponent(supplierId)}/payments`,
+        {
+          method: 'POST',
+          idempotent: true,
+          body: JSON.stringify(data),
+        }
+      );
+      return res.data;
+    },
     listPurchases: async (): Promise<PurchaseOrder[]> => {
       const res = await request<PurchaseOrder[]>('/api/v1/inventory/purchases');
+      return res.data;
+    },
+    listGrns: async (): Promise<GoodsReceivedNote[]> => {
+      const res = await request<GoodsReceivedNote[]>('/api/v1/inventory/grns');
       return res.data;
     },
     createPurchase: async (data: {
       supplierId: string;
       expectedDeliveryDate: string;
+      invoiceNo?: string;
       items: Array<{ itemId: string; orderedQty: number; unitCostBDT: number }>;
       notes?: string;
     }): Promise<PurchaseOrder> => {
@@ -858,6 +1205,45 @@ export const api = {
         method: 'POST',
         body: JSON.stringify(data),
       });
+      return res.data;
+    },
+    payPurchase: async (
+      poId: string,
+      data: {
+        amountBDT: number;
+        method: PaymentMethod;
+        transactionRef?: string;
+        paidDate?: string;
+        notes?: string;
+        branchId?: string;
+        recordExpense?: boolean;
+      }
+    ): Promise<{ po: PurchaseOrder; supplier: Supplier; payment: SupplierPayment }> => {
+      const res = await request<{ po: PurchaseOrder; supplier: Supplier; payment: SupplierPayment }>(
+        `/api/v1/inventory/purchases/${encodeURIComponent(poId)}/payments`,
+        {
+          method: 'POST',
+          idempotent: true,
+          body: JSON.stringify(data),
+        }
+      );
+      return res.data;
+    },
+    returnPurchase: async (
+      poId: string,
+      data: {
+        reason: string;
+        items: Array<{ itemId: string; returnQty: number }>;
+      }
+    ): Promise<{ po: PurchaseOrder; purchaseReturn: PurchaseReturn }> => {
+      const res = await request<{ po: PurchaseOrder; purchaseReturn: PurchaseReturn }>(
+        `/api/v1/inventory/purchases/${encodeURIComponent(poId)}/return`,
+        {
+          method: 'POST',
+          idempotent: true,
+          body: JSON.stringify(data),
+        }
+      );
       return res.data;
     },
     receiveGRN: async (
@@ -1378,6 +1764,7 @@ export const api = {
       unitCostBDT: number;
       vendorName?: string;
       storageLocation?: string;
+      expiryDate?: string;
       branchId?: string;
     }): Promise<StoreItem> => {
       const res = await request<StoreItem>('/api/v1/store/items', {
@@ -1391,7 +1778,7 @@ export const api = {
       data: Partial<
         Pick<
           StoreItem,
-          'name' | 'category' | 'subCategory' | 'unit' | 'reorderLevel' | 'unitCostBDT' | 'vendorName' | 'storageLocation' | 'isActive'
+          'name' | 'category' | 'subCategory' | 'unit' | 'reorderLevel' | 'unitCostBDT' | 'vendorName' | 'storageLocation' | 'expiryDate' | 'isActive'
         >
       >
     ): Promise<StoreItem> => {
@@ -1409,6 +1796,8 @@ export const api = {
         vendorName?: string;
         referenceNo?: string;
         notes?: string;
+        recordExpense?: boolean;
+        paymentMethod?: PaymentMethod;
       }
     ): Promise<{ item: StoreItem; ledgerEntry: StoreLedgerEntry }> => {
       const res = await request<{ item: StoreItem; ledgerEntry: StoreLedgerEntry }>(

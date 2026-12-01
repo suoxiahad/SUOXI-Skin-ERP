@@ -26,7 +26,7 @@ import {
 import { useApp } from '../../../context/AppContext.tsx';
 import { api } from '../../../api/client.ts';
 import type { Appointment, AppointmentStatus, Patient } from '../../../types/index.ts';
-import { formatDateDhaka, formatTime12h, getStatusBadgeClass } from '../../../utils/format.ts';
+import { formatDateDhaka, formatShortDayMonth, formatTime12h, getDhakaDateOffsetISO, getStatusBadgeClass } from '../../../utils/format.ts';
 import { TableSkeleton } from '../../common/Skeleton.tsx';
 import { EmptyState } from '../../common/EmptyState.tsx';
 import { ConfirmReasonModal } from '../../common/ConfirmReasonModal.tsx';
@@ -80,8 +80,8 @@ export const AppointmentList: React.FC = () => {
     setError('');
     try {
       let dateParam: string | undefined;
-      if (dateFilter === 'today') dateParam = '2026-10-17';
-      if (dateFilter === 'tomorrow') dateParam = '2026-10-18';
+      if (dateFilter === 'today') dateParam = getDhakaDateOffsetISO(0);
+      if (dateFilter === 'tomorrow') dateParam = getDhakaDateOffsetISO(1);
 
       const [data] = await Promise.all([
         api.appointments.list({
@@ -357,7 +357,7 @@ export const AppointmentList: React.FC = () => {
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Today (17 Oct)
+              Today ({formatShortDayMonth(getDhakaDateOffsetISO(0))})
             </button>
             <button
               onClick={() => setDateFilter('tomorrow')}
@@ -367,7 +367,7 @@ export const AppointmentList: React.FC = () => {
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Tomorrow (18 Oct)
+              Tomorrow ({formatShortDayMonth(getDhakaDateOffsetISO(1))})
             </button>
             <button
               onClick={() => setDateFilter('all')}

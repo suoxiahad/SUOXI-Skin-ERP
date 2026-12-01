@@ -56,6 +56,59 @@ export async function pgCreateCatalogCategory(
   };
 }
 
+export async function pgUpdateCatalogCategory(
+  id: string,
+  patch: Partial<{ name: string; nameBn: string; description: string; isActive: boolean }>,
+  actor: User,
+  ipAddress: string
+) {
+  const res = await pgQuery(
+    `
+    UPDATE catalog_categories
+    SET name = COALESCE($2, name),
+        name_bn = COALESCE($3, name_bn),
+        description = COALESCE($4, description),
+        is_active = COALESCE($5, is_active),
+        updated_at = NOW()
+    WHERE id = $1
+    RETURNING *
+    `,
+    [id, patch.name ?? null, patch.nameBn ?? null, patch.description ?? null, patch.isActive ?? null]
+  );
+  if ((res.rowCount || 0) === 0) return null;
+  await pgLogAuditEvent(actor, 'CATALOG_CATEGORY_UPDATED', 'catalog_category', id, `Updated category ${id}`, ipAddress);
+  const r = res.rows[0];
+  return {
+    id: r.id,
+    code: r.code,
+    name: r.name,
+    nameBn: r.name_bn || undefined,
+    description: r.description || '',
+    sortOrder: toNumber(r.sort_order),
+    isActive: Boolean(r.is_active),
+  };
+}
+
+export async function pgDeleteCatalogCategory(id: string, actor: User, ipAddress: string) {
+  const countRes = await pgQuery<{ cnt: string }>(
+    'SELECT COUNT(*)::text AS cnt FROM treatment_services WHERE category_id = $1',
+    [id]
+  );
+  const cnt = Number(countRes.rows[0]?.cnt || 0);
+  if (cnt > 0) {
+    const err = new Error(
+      `Cannot delete category because ${cnt} treatment service(s) belong to it.`
+    ) as Error & { statusCode?: number; code?: string };
+    err.statusCode = 409;
+    err.code = 'CONFLICT';
+    throw err;
+  }
+  const res = await pgQuery('DELETE FROM catalog_categories WHERE id = $1 RETURNING id, name', [id]);
+  if ((res.rowCount || 0) === 0) return null;
+  await pgLogAuditEvent(actor, 'CATALOG_CATEGORY_DELETED', 'catalog_category', id, `Deleted category ${res.rows[0].name}`, ipAddress);
+  return { deleted: true, id };
+}
+
 export async function pgListTreatmentServices(filters?: { categoryId?: string; activeOnly?: boolean; search?: string }) {
   const conds: string[] = [];
   const params: unknown[] = [];
@@ -210,6 +263,21 @@ export async function pgUpdateTreatmentService(
   };
 }
 
+export async function pgDeleteTreatmentService(id: string, actor: User, ipAddress: string) {
+  const existing = await pgQuery('SELECT id, name FROM treatment_services WHERE id = $1', [id]);
+  if ((existing.rowCount || 0) === 0) return null;
+  try {
+    await pgQuery('DELETE FROM treatment_services WHERE id = $1', [id]);
+    await pgLogAuditEvent(actor, 'TREATMENT_SERVICE_DELETED', 'treatment_service', id, `Deleted service ${existing.rows[0].name}`, ipAddress);
+    return { deleted: true, id, archived: false };
+  } catch {
+    // Fallback to soft-archive if referenced by historical appointments/sessions
+    await pgQuery('UPDATE treatment_services SET is_active = FALSE, updated_at = NOW() WHERE id = $1', [id]);
+    await pgLogAuditEvent(actor, 'TREATMENT_SERVICE_ARCHIVED', 'treatment_service', id, `Archived service ${existing.rows[0].name}`, ipAddress);
+    return { deleted: true, id, archived: true };
+  }
+}
+
 export async function pgListTreatmentFollowUpRules(treatmentId?: string) {
   const res = treatmentId
     ? await pgQuery('SELECT * FROM treatment_followup_rules WHERE treatment_id = $1 ORDER BY delay_days ASC', [treatmentId])
@@ -242,6 +310,13 @@ export async function pgCreateTreatmentFollowUpRule(
   );
   await pgLogAuditEvent(actor, 'FOLLOWUP_RULE_CREATED', 'treatment_followup_rule', id, `Created follow-up rule for ${treatmentId}`, ipAddress);
   return res.rows[0];
+}
+
+export async function pgDeleteTreatmentFollowUpRule(ruleId: string, actor: User, ipAddress: string) {
+  const res = await pgQuery('DELETE FROM treatment_followup_rules WHERE id = $1 RETURNING id', [ruleId]);
+  if ((res.rowCount || 0) === 0) return null;
+  await pgLogAuditEvent(actor, 'FOLLOWUP_RULE_DELETED', 'treatment_followup_rule', ruleId, `Deleted follow-up rule ${ruleId}`, ipAddress);
+  return { deleted: true, id: ruleId };
 }
 
 // ============================================================================
@@ -510,3 +585,183 @@ export async function pgGetSlotAvailability(params: {
     slots,
   };
 }
+
+// ============================================================================
+// 5. LIVE RECEPTION CHECK-IN QUEUE
+// ============================================================================
+
+function getDhakaTodayIso(): string {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dhaka' }).format(new Date());
+}
+
+export async function pgListReceptionQueue(params: { branchId?: string; date?: string }) {
+  const targetDate = params.date || getDhakaTodayIso();
+  const conds: string[] = ['queue_date = $1::date'];
+  const values: unknown[] = [targetDate];
+  if (params.branchId && params.branchId !== 'all') {
+    values.push(params.branchId);
+    conds.push(`branch_id = $${values.length}`);
+  }
+  const res = await pgQuery(
+    `SELECT * FROM reception_queue WHERE ${conds.join(' AND ')} ORDER BY created_at DESC`,
+    values
+  );
+  return res.rows.map((r) => ({
+    id: r.id,
+    tokenNumber: r.token_number,
+    queueDate: toDateOnly(r.queue_date),
+    branchId: r.branch_id,
+    patientId: r.patient_id,
+    patientName: r.patient_name,
+    patientPhone: r.patient_phone || '',
+    appointmentId: r.appointment_id || undefined,
+    doctorId: r.doctor_id || undefined,
+    doctorName: r.doctor_name || '',
+    roomName: r.room_name || '',
+    serviceCategory: r.service_category || 'Aesthetic Consultation',
+    status: r.status,
+    checkInTime: r.check_in_time || '',
+    fitzpatrickScale: r.fitzpatrick_scale || undefined,
+    allergies: Array.isArray(r.allergies) ? r.allergies : [],
+    createdAt: toIsoString(r.created_at),
+  }));
+}
+
+export async function pgCheckInReceptionQueue(
+  payload: {
+    branchId: string;
+    patientId: string;
+    patientName: string;
+    patientPhone?: string;
+    appointmentId?: string;
+    doctorId?: string;
+    doctorName: string;
+    roomName: string;
+    serviceCategory?: string;
+    fitzpatrickScale?: string;
+    allergies?: string[];
+  },
+  actor: User,
+  ipAddress: string
+) {
+  const queueDate = getDhakaTodayIso();
+  const countRes = await pgQuery<{ cnt: string }>(
+    'SELECT COUNT(*)::text AS cnt FROM reception_queue WHERE branch_id = $1 AND queue_date = $2::date',
+    [payload.branchId, queueDate]
+  );
+  const seq = Number(countRes.rows[0]?.cnt || 0) + 1;
+  const tokenNumber = `T-${100 + seq}`;
+  const id = `rq-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
+  const checkInTime = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Dhaka',
+    hour: '2-digit',
+    minute: '2-digit',
+  }).format(new Date());
+
+  const res = await pgQuery(
+    `
+    INSERT INTO reception_queue (
+      id, token_number, queue_date, branch_id, patient_id, patient_name, patient_phone,
+      appointment_id, doctor_id, doctor_name, room_name, service_category,
+      status, check_in_time, fitzpatrick_scale, allergies, created_by
+    )
+    VALUES ($1, $2, $3::date, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'Waiting in Lounge', $13, $14, $15::jsonb, $16)
+    RETURNING *
+    `,
+    [
+      id,
+      tokenNumber,
+      queueDate,
+      payload.branchId,
+      payload.patientId,
+      payload.patientName,
+      payload.patientPhone || '',
+      payload.appointmentId || null,
+      payload.doctorId || null,
+      payload.doctorName,
+      payload.roomName,
+      payload.serviceCategory || 'Aesthetic Consultation',
+      checkInTime,
+      payload.fitzpatrickScale || null,
+      JSON.stringify(Array.isArray(payload.allergies) ? payload.allergies : []),
+      actor.id,
+    ]
+  );
+
+  if (payload.appointmentId) {
+    await pgQuery(
+      `UPDATE appointments SET status = CASE WHEN status = 'booked' THEN 'confirmed' ELSE status END, updated_at = NOW() WHERE id = $1`,
+      [payload.appointmentId]
+    ).catch(() => {});
+  }
+
+  await pgLogAuditEvent(
+    actor,
+    'RECEPTION_CHECKIN',
+    'reception_queue',
+    id,
+    `Checked in ${payload.patientName} (${tokenNumber}) to ${payload.roomName} for ${payload.doctorName}`,
+    ipAddress
+  );
+
+  const r = res.rows[0];
+  return {
+    id: r.id,
+    tokenNumber: r.token_number,
+    queueDate: toDateOnly(r.queue_date),
+    branchId: r.branch_id,
+    patientId: r.patient_id,
+    patientName: r.patient_name,
+    patientPhone: r.patient_phone || '',
+    appointmentId: r.appointment_id || undefined,
+    doctorId: r.doctor_id || undefined,
+    doctorName: r.doctor_name || '',
+    roomName: r.room_name || '',
+    serviceCategory: r.service_category || 'Aesthetic Consultation',
+    status: r.status,
+    checkInTime: r.check_in_time || '',
+    fitzpatrickScale: r.fitzpatrick_scale || undefined,
+    allergies: Array.isArray(r.allergies) ? r.allergies : [],
+    createdAt: toIsoString(r.created_at),
+  };
+}
+
+export async function pgUpdateReceptionQueueStatus(
+  id: string,
+  status: string,
+  actor: User,
+  ipAddress: string
+) {
+  const res = await pgQuery(
+    `UPDATE reception_queue SET status = $2, updated_at = NOW() WHERE id = $1 RETURNING *`,
+    [id, status]
+  );
+  if ((res.rowCount || 0) === 0) return null;
+  const r = res.rows[0];
+  if (r.appointment_id && (status === 'In Consultation' || status === 'Completed')) {
+    await pgQuery(`UPDATE appointments SET status = 'visited', updated_at = NOW() WHERE id = $1`, [
+      r.appointment_id,
+    ]).catch(() => {});
+  }
+  await pgLogAuditEvent(actor, 'RECEPTION_QUEUE_UPDATED', 'reception_queue', id, `Queue ${r.token_number} -> ${status}`, ipAddress);
+  return {
+    id: r.id,
+    tokenNumber: r.token_number,
+    queueDate: toDateOnly(r.queue_date),
+    branchId: r.branch_id,
+    patientId: r.patient_id,
+    patientName: r.patient_name,
+    patientPhone: r.patient_phone || '',
+    appointmentId: r.appointment_id || undefined,
+    doctorId: r.doctor_id || undefined,
+    doctorName: r.doctor_name || '',
+    roomName: r.room_name || '',
+    serviceCategory: r.service_category || 'Aesthetic Consultation',
+    status: r.status,
+    checkInTime: r.check_in_time || '',
+    fitzpatrickScale: r.fitzpatrick_scale || undefined,
+    allergies: Array.isArray(r.allergies) ? r.allergies : [],
+    createdAt: toIsoString(r.created_at),
+  };
+}
+

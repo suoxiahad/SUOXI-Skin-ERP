@@ -17,10 +17,11 @@ import {
   Eye,
   Clock,
   ArrowRight,
+  RotateCcw,
 } from 'lucide-react';
 import { useApp } from '../../../context/AppContext.tsx';
 import { api } from '../../../api/client.ts';
-import type { Invoice, PaymentMethod } from '../../../types/index.ts';
+import type { Invoice, InvoiceRefund, PaymentMethod } from '../../../types/index.ts';
 import { formatBDT, formatDateDhaka, getStatusBadgeClass } from '../../../utils/format.ts';
 import { TableSkeleton } from '../../common/Skeleton.tsx';
 import { EmptyState } from '../../common/EmptyState.tsx';
@@ -30,10 +31,11 @@ import { A4InvoiceModal } from './A4InvoiceModal.tsx';
 type DateFilterPreset = 'today' | 'yesterday' | 'this_week' | 'this_month' | 'all' | 'custom';
 
 export const InvoiceList: React.FC = () => {
-  const { addToast, language, branches } = useApp();
+  const { addToast, language, branches, activeBranchId } = useApp();
   const isBn = language === 'bn';
 
   const [invoices, setInvoices] = useState<Invoice[]>([]);
+  const [refunds, setRefunds] = useState<InvoiceRefund[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [statusFilter, setStatusFilter] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -53,19 +55,26 @@ export const InvoiceList: React.FC = () => {
 
   const [voidingInvoiceId, setVoidingInvoiceId] = useState<string | null>(null);
 
-  // New Invoice Modal
-  const [isCreateInvoiceOpen, setIsCreateInvoiceOpen] = useState(false);
-  const [newPatientId, setNewPatientId] = useState('');
-  const [newItemDesc, setNewItemDesc] = useState('HydraFacial Deluxe Session');
-  const [newItemPrice, setNewItemPrice] = useState<number>(7500);
+  // Refund Modal State
+  const [refundInvoice, setRefundInvoice] = useState<Invoice | null>(null);
+  const [refundPaymentId, setRefundPaymentId] = useState<string>('');
+  const [refundAmount, setRefundAmount] = useState<number>(0);
+  const [refundMethod, setRefundMethod] = useState<string>('cash');
+  const [refundRef, setRefundRef] = useState<string>('');
+  const [refundReason, setRefundReason] = useState<string>('');
+  const [isSubmittingRefund, setIsSubmittingRefund] = useState(false);
 
   const fetchInvoices = async () => {
     setIsLoading(true);
     try {
-      const list = await api.invoices.list({
-        status: statusFilter !== 'all' ? statusFilter : undefined,
-      });
+      const [list, refundList] = await Promise.all([
+        api.invoices.list({
+          status: statusFilter !== 'all' ? statusFilter : undefined,
+        }),
+        api.invoices.listRefunds().catch(() => [] as InvoiceRefund[]),
+      ]);
       setInvoices(list);
+      setRefunds(refundList);
     } catch (err: unknown) {
       addToast({
         type: 'error',
@@ -84,7 +93,77 @@ export const InvoiceList: React.FC = () => {
   const openPaymentModal = (inv: Invoice) => {
     setPaymentInvoice(inv);
     setPayAmount(inv.dueAmountBDT);
-    setPayRef(`BKH-${Math.floor(100000 + Math.random() * 900000)}`);
+    setPayRef('');
+  };
+
+  const getPaymentRefundedAmount = (paymentId: string): number => {
+    return refunds
+      .filter((r) => r.paymentId === paymentId && (r.status === 'approved' || r.status === 'completed'))
+      .reduce((sum, r) => sum + Number(r.amountBDT || 0), 0);
+  };
+
+  const getInvoiceRefundedAmount = (invoiceId: string): number => {
+    return refunds
+      .filter((r) => r.invoiceId === invoiceId && (r.status === 'approved' || r.status === 'completed'))
+      .reduce((sum, r) => sum + Number(r.amountBDT || 0), 0);
+  };
+
+  const openRefundModal = (inv: Invoice) => {
+    const validPayments = (inv.payments || []).filter((p) => p.status === 'valid');
+    const firstRefundable =
+      validPayments.find((p) => p.amountBDT - getPaymentRefundedAmount(p.id) > 0.01) || validPayments[0];
+    setRefundInvoice(inv);
+    if (firstRefundable) {
+      const rem = Math.max(0, firstRefundable.amountBDT - getPaymentRefundedAmount(firstRefundable.id));
+      setRefundPaymentId(firstRefundable.id);
+      setRefundAmount(rem);
+      setRefundMethod(firstRefundable.method || 'cash');
+    } else {
+      setRefundPaymentId('');
+      setRefundAmount(0);
+      setRefundMethod('cash');
+    }
+    setRefundRef('');
+    setRefundReason('');
+  };
+
+  const handleSubmitRefund = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!refundInvoice || !refundPaymentId) return;
+    if (refundAmount <= 0) {
+      addToast({ type: 'error', title: 'Invalid Refund Amount', description: 'Refund amount must be greater than ৳ 0.' });
+      return;
+    }
+    if (refundReason.trim().length < 3) {
+      addToast({ type: 'error', title: 'Reason Required', description: 'Please enter a clear reason for issuing this refund.' });
+      return;
+    }
+    setIsSubmittingRefund(true);
+    try {
+      const created = await api.invoices.createRefund({
+        invoiceId: refundInvoice.id,
+        paymentId: refundPaymentId,
+        amountBDT: refundAmount,
+        method: refundMethod,
+        transactionRef: refundRef.trim() || undefined,
+        reason: refundReason.trim(),
+      });
+      addToast({
+        type: 'success',
+        title: isBn ? 'রিফান্ড সম্পন্ন হয়েছে' : 'Refund Issued & Recorded',
+        description: `Refund #${created.refundNumber} for ${formatBDT(created.amountBDT)} recorded.`,
+      });
+      setRefundInvoice(null);
+      await fetchInvoices();
+    } catch (err: unknown) {
+      addToast({
+        type: 'error',
+        title: 'Refund Failed',
+        description: (err as Error).message,
+      });
+    } finally {
+      setIsSubmittingRefund(false);
+    }
   };
 
   const handleRecordPayment = async (e: React.FormEvent) => {
@@ -167,9 +246,12 @@ export const InvoiceList: React.FC = () => {
 
   const currentMonthPrefix = todayDhakaStr.slice(0, 7);
 
-  // 1. Date Filtered Invoices (Acts as foundation for Today Report and date-filtered KPIs)
+  // 1. Date & Branch Filtered Invoices (Acts as foundation for Today Report and date-filtered KPIs)
   const dateFilteredInvoices = useMemo(() => {
     return invoices.filter((inv) => {
+      if (activeBranchId && activeBranchId !== 'all' && inv.branchId !== activeBranchId) {
+        return false;
+      }
       const invDateStr = (inv.createdAt || '').slice(0, 10);
       if (!invDateStr) return true;
 
@@ -193,7 +275,7 @@ export const InvoiceList: React.FC = () => {
       // 'all'
       return true;
     });
-  }, [invoices, datePreset, customStartDate, customEndDate, todayDhakaStr, yesterdayDhakaStr, weekAgoDhakaStr, currentMonthPrefix]);
+  }, [invoices, activeBranchId, datePreset, customStartDate, customEndDate, todayDhakaStr, yesterdayDhakaStr, weekAgoDhakaStr, currentMonthPrefix]);
 
   // 2. Search Filter applied on top of date-filtered set
   const displayedInvoices = useMemo(() => {
@@ -465,6 +547,7 @@ export const InvoiceList: React.FC = () => {
               <option value="unpaid">{isBn ? 'বকেয়া / আনপেইড' : 'Unpaid Only'}</option>
               <option value="partially_paid">{isBn ? 'আংশিক পরিশোধিত' : 'Partially Paid'}</option>
               <option value="paid">{isBn ? 'সম্পূর্ণ পরিশোধিত' : 'Fully Paid'}</option>
+              <option value="refunded">{isBn ? 'রিফান্ডকৃত' : 'Refunded'}</option>
               <option value="void">{isBn ? 'বাতিলকৃত ইনভয়েস' : 'Voided Invoices'}</option>
             </select>
           </div>
@@ -570,6 +653,11 @@ export const InvoiceList: React.FC = () => {
                         >
                           <span className="capitalize">{inv.status.replace('_', ' ')}</span>
                         </span>
+                        {getInvoiceRefundedAmount(inv.id) > 0 && (
+                          <span className="block text-[10px] text-purple-700 font-semibold mt-0.5">
+                            Refunded: {formatBDT(getInvoiceRefundedAmount(inv.id))}
+                          </span>
+                        )}
                         {inv.voidReason && (
                           <span className="block text-[10px] text-slate-400 truncate max-w-[110px]">
                             {inv.voidReason}
@@ -588,7 +676,7 @@ export const InvoiceList: React.FC = () => {
                             <FileText className="w-4 h-4" />
                           </button>
 
-                          {inv.status !== 'paid' && inv.status !== 'void' && (
+                          {inv.status !== 'paid' && inv.status !== 'void' && inv.status !== 'refunded' && inv.dueAmountBDT > 0 && (
                             <button
                               onClick={() => openPaymentModal(inv)}
                               className="px-2.5 py-1 text-xs font-semibold text-white bg-[#0DA54F] hover:bg-[#0a8740] rounded-md transition-colors shadow-2xs cursor-pointer"
@@ -596,6 +684,17 @@ export const InvoiceList: React.FC = () => {
                               Collect Due
                             </button>
                           )}
+
+                          {inv.status !== 'void' &&
+                            (inv.payments || []).some((p) => p.status === 'valid' && p.amountBDT - getPaymentRefundedAmount(p.id) > 0.01) && (
+                              <button
+                                onClick={() => openRefundModal(inv)}
+                                className="p-1 text-slate-400 hover:text-purple-700 hover:bg-purple-50 rounded-md transition-colors cursor-pointer"
+                                title={isBn ? 'রিফান্ড ইস্যু করুন' : 'Issue Refund'}
+                              >
+                                <RotateCcw className="w-4 h-4" />
+                              </button>
+                            )}
 
                           {inv.status !== 'void' && (
                             <button
@@ -717,6 +816,137 @@ export const InvoiceList: React.FC = () => {
                   className="px-4 py-1.5 text-xs font-semibold text-white bg-[#0DA54F] hover:bg-[#0a8740] rounded-lg transition-colors shadow-xs"
                 >
                   {isSubmittingPay ? 'Processing...' : `Issue Receipt for ${formatBDT(payAmount)}`}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Issue Refund Modal */}
+      {refundInvoice && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40 backdrop-blur-xs">
+          <div className="w-full max-w-md bg-white rounded-xl shadow-xl border border-slate-200 overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+            <div className="p-4 border-b border-slate-100 bg-purple-50/60 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <RotateCcw className="w-4 h-4 text-purple-700" />
+                <h3 className="font-bold text-slate-800 text-sm">
+                  {isBn ? 'রিফান্ড ইস্যু করুন' : 'Issue Payment Refund'} ({refundInvoice.invoiceNumber})
+                </h3>
+              </div>
+              <button onClick={() => setRefundInvoice(null)} className="text-slate-400 hover:text-slate-600 p-1">
+                ✕
+              </button>
+            </div>
+
+            <form onSubmit={handleSubmitRefund} className="p-4 space-y-3.5 text-xs">
+              <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 space-y-1">
+                <div className="flex justify-between">
+                  <span className="text-slate-500">Patient:</span>
+                  <span className="font-semibold text-slate-800">{refundInvoice.patientName}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-500">Net Paid Available:</span>
+                  <span className="font-semibold text-emerald-700">{formatBDT(refundInvoice.paidAmountBDT)}</span>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">Select Payment Receipt to Refund *</label>
+                <select
+                  value={refundPaymentId}
+                  onChange={(e) => {
+                    const pid = e.target.value;
+                    setRefundPaymentId(pid);
+                    const p = (refundInvoice.payments || []).find((x) => x.id === pid);
+                    if (p) {
+                      const rem = Math.max(0, p.amountBDT - getPaymentRefundedAmount(p.id));
+                      setRefundAmount(rem);
+                      setRefundMethod(p.method || 'cash');
+                    }
+                  }}
+                  className="w-full rounded-lg border border-slate-300 p-2 bg-white font-medium"
+                >
+                  {(refundInvoice.payments || [])
+                    .filter((p) => p.status === 'valid')
+                    .map((p) => {
+                      const rem = Math.max(0, p.amountBDT - getPaymentRefundedAmount(p.id));
+                      return (
+                        <option key={p.id} value={p.id} disabled={rem <= 0.01}>
+                          {p.receiptNumber} • {p.method.toUpperCase()} • Refundable: {formatBDT(rem)}
+                        </option>
+                      );
+                    })}
+                </select>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Refund Amount (৳) *</label>
+                  <input
+                    type="number"
+                    min="1"
+                    step="1"
+                    required
+                    value={refundAmount || ''}
+                    onChange={(e) => setRefundAmount(parseFloat(e.target.value) || 0)}
+                    className="w-full rounded-lg border border-slate-300 p-2 font-mono font-bold text-right"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Refund Channel</label>
+                  <select
+                    value={refundMethod}
+                    onChange={(e) => setRefundMethod(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 p-2 bg-white"
+                  >
+                    <option value="cash">Cash Counter</option>
+                    <option value="bkash">bKash</option>
+                    <option value="nagad">Nagad</option>
+                    <option value="card">Card Reversal</option>
+                    <option value="bank_transfer">Bank Transfer</option>
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">Reference / Slip # (Optional)</label>
+                <input
+                  type="text"
+                  value={refundRef}
+                  onChange={(e) => setRefundRef(e.target.value)}
+                  placeholder="Optional reversal TrxID or voucher #"
+                  className="w-full rounded-lg border border-slate-300 p-2 font-mono"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">Mandatory Refund Reason *</label>
+                <textarea
+                  rows={2}
+                  required
+                  minLength={3}
+                  value={refundReason}
+                  onChange={(e) => setRefundReason(e.target.value)}
+                  placeholder="e.g. Service cancelled by patient prior to procedure"
+                  className="w-full rounded-lg border border-slate-300 p-2"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setRefundInvoice(null)}
+                  className="px-3 py-1.5 font-medium text-slate-600 hover:bg-slate-100 rounded-lg"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSubmittingRefund}
+                  className="px-4 py-1.5 font-semibold text-white bg-purple-700 hover:bg-purple-800 rounded-lg shadow-xs disabled:opacity-60"
+                >
+                  {isSubmittingRefund ? 'Processing...' : `Confirm Refund (${formatBDT(refundAmount)})`}
                 </button>
               </div>
             </form>

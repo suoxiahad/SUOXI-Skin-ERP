@@ -11,6 +11,7 @@ import crypto from 'node:crypto';
 import type {
   InstrumentCondition,
   InstrumentCustodyStatus,
+  PaymentMethod,
   StoreInstrument,
   StoreItem,
   StoreItemCategory,
@@ -47,6 +48,7 @@ function mapStoreItemRow(row: Record<string, unknown>): StoreItem {
     unitCostBDT: toNumber(row.unit_cost_bdt),
     vendorName: row.vendor_name ? String(row.vendor_name) : undefined,
     storageLocation: row.storage_location ? String(row.storage_location) : undefined,
+    expiryDate: row.expiry_date ? toDateOnly(row.expiry_date) : undefined,
     isSellable: false,
     branchId: String(row.branch_id),
     branchName: String(row.branch_name || ''),
@@ -191,6 +193,7 @@ export const pgClinicStoreRepo = {
       unitCostBDT: number;
       vendorName?: string;
       storageLocation?: string;
+      expiryDate?: string;
       branchId?: string;
     },
     actor: User,
@@ -210,10 +213,10 @@ export const pgClinicStoreRepo = {
         `
         INSERT INTO clinic_store_items (
           id, item_code, name, category, sub_category, unit,
-          current_stock, reorder_level, unit_cost_bdt, vendor_name, storage_location,
+          current_stock, reorder_level, unit_cost_bdt, vendor_name, storage_location, expiry_date,
           is_sellable, branch_id, branch_name, status, is_active
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, FALSE, $12, $13, $14, TRUE)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::date, FALSE, $13, $14, $15, TRUE)
         RETURNING *
         `,
         [
@@ -228,6 +231,7 @@ export const pgClinicStoreRepo = {
           input.unitCostBDT,
           input.vendorName?.trim() || null,
           input.storageLocation?.trim() || null,
+          input.expiryDate || null,
           branch.id,
           branch.name,
           status,
@@ -288,6 +292,7 @@ export const pgClinicStoreRepo = {
       unitCostBDT: number;
       vendorName: string;
       storageLocation: string;
+      expiryDate: string | null;
       isActive: boolean;
     }>,
     actor: User,
@@ -311,8 +316,9 @@ export const pgClinicStoreRepo = {
             unit_cost_bdt = $7,
             vendor_name = $8,
             storage_location = $9,
-            is_active = $10,
-            status = $11,
+            expiry_date = $10::date,
+            is_active = $11,
+            status = $12,
             updated_at = NOW()
         WHERE id = $1
         RETURNING *
@@ -327,6 +333,7 @@ export const pgClinicStoreRepo = {
           patch.unitCostBDT ?? cur.unitCostBDT,
           patch.vendorName !== undefined ? patch.vendorName : cur.vendorName || null,
           patch.storageLocation !== undefined ? patch.storageLocation : cur.storageLocation || null,
+          patch.expiryDate !== undefined ? patch.expiryDate || null : cur.expiryDate || null,
           patch.isActive !== undefined ? patch.isActive : cur.isActive,
           nextStatus,
         ]
@@ -353,6 +360,8 @@ export const pgClinicStoreRepo = {
       vendorName?: string;
       referenceNo?: string;
       notes?: string;
+      recordExpense?: boolean;
+      paymentMethod?: PaymentMethod;
     },
     actor: User,
     ipAddress: string
@@ -382,6 +391,7 @@ export const pgClinicStoreRepo = {
       const item = mapStoreItemRow(upd.rows[0] as Record<string, unknown>);
 
       const totalValue = Number((input.quantity * effectiveCost).toFixed(2));
+      const refNo = input.referenceNo?.trim() || `STK-IN-${Date.now().toString().slice(-4)}`;
       const ldgRes = await client.query(
         `
         INSERT INTO clinic_store_ledger (
@@ -402,13 +412,42 @@ export const pgClinicStoreRepo = {
           nextStock,
           effectiveCost,
           totalValue,
-          input.referenceNo?.trim() || `STK-IN-${Date.now().toString().slice(-4)}`,
+          refNo,
           input.notes?.trim() || `Store purchase / restock from ${nextVendor || 'Vendor'}`,
           actor.name,
           item.branchId,
           item.branchName,
         ]
       );
+
+      if (input.recordExpense !== false && totalValue > 0) {
+        const todayDhaka = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dhaka' }).format(new Date());
+        const expCategory =
+          item.category === 'Office & Front-Desk Supplies' ? 'Petty Cash & Misc' : 'Clinical Supplies & Consumables';
+        await client.query(
+          `
+          INSERT INTO clinic_expenses (
+            id, branch_id, branch_name, category, title, amount_bdt,
+            payment_method, expense_date, reference_no, notes, recorded_by_id, recorded_by_name
+          )
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8::date, $9, $10, $11, $12)
+          `,
+          [
+            `exp-str-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+            item.branchId,
+            item.branchName,
+            expCategory,
+            `Clinic Store Stock-In: ${item.name} (+${input.quantity} ${item.unit})`,
+            totalValue,
+            input.paymentMethod || 'cash',
+            todayDhaka,
+            refNo,
+            input.notes?.trim() || `Vendor: ${nextVendor || 'N/A'}`,
+            actor.id,
+            actor.name,
+          ]
+        );
+      }
 
       const ledgerEntry = mapStoreLedgerRow(ldgRes.rows[0] as Record<string, unknown>);
       await pgLogAuditEvent(

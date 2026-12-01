@@ -296,6 +296,52 @@ export class CatalogService {
     return newCategory;
   }
 
+  public updateCategory(
+    id: string,
+    data: { name?: string; name_bn?: string; description?: string; is_active?: boolean }
+  ): TreatmentCategoryDto {
+    const cat = this.categories.get(id);
+    if (!cat) {
+      throw new NotFoundError(`Category '${id}' not found`);
+    }
+    if (data.name !== undefined && data.name.trim()) {
+      cat.name = data.name.trim();
+    }
+    if (data.name_bn !== undefined) {
+      cat.name_bn = data.name_bn.trim() || undefined;
+    }
+    if (data.description !== undefined) {
+      cat.description = data.description.trim() || undefined;
+    }
+    if (data.is_active !== undefined) {
+      cat.is_active = Boolean(data.is_active);
+    }
+    this.categories.set(id, cat);
+    // Cascade category_name update onto services in this category
+    for (const [sid, srv] of this.services.entries()) {
+      if (srv.category_id === id) {
+        srv.category_name = cat.name;
+        this.services.set(sid, srv);
+      }
+    }
+    return cat;
+  }
+
+  public deleteCategory(id: string): { deleted: boolean; id: string } {
+    const cat = this.categories.get(id);
+    if (!cat) {
+      throw new NotFoundError(`Category '${id}' not found`);
+    }
+    const linked = Array.from(this.services.values()).filter((s) => s.category_id === id);
+    if (linked.length > 0) {
+      throw new ConflictError(
+        `Cannot delete category "${cat.name}" because ${linked.length} treatment service(s) belong to it. Reassign or remove those treatments first.`
+      );
+    }
+    this.categories.delete(id);
+    return { deleted: true, id };
+  }
+
   // ============================================================================
   // Treatment Services
   // ============================================================================
@@ -477,6 +523,29 @@ export class CatalogService {
     return service;
   }
 
+  public async deleteService(
+    id: string,
+    user: { id: string; role: string }
+  ): Promise<{ deleted: boolean; id: string }> {
+    const service = this.services.get(id);
+    if (!service) {
+      throw new NotFoundError(`Treatment service '${id}' not found`);
+    }
+    this.services.delete(id);
+    this.followupRules.delete(id);
+
+    await logAudit(null, {
+      actorUserId: user.id,
+      action: 'TREATMENT_SERVICE_DELETE',
+      entityType: 'treatment_services',
+      entityId: id,
+      ipAddress: '127.0.0.1',
+      payloadAfter: { deletedId: id, serviceCode: service.service_code, name: service.name },
+    });
+
+    return { deleted: true, id };
+  }
+
   // ============================================================================
   // Follow-up Rules
   // ============================================================================
@@ -534,6 +603,31 @@ export class CatalogService {
     });
 
     return newRule;
+  }
+
+  public async deleteFollowupRule(
+    serviceId: string,
+    ruleId: string,
+    user: { id: string; role: string }
+  ): Promise<{ deleted: boolean; id: string }> {
+    const rules = this.followupRules.get(serviceId) || [];
+    const idx = rules.findIndex((r) => r.id === ruleId);
+    if (idx === -1) {
+      throw new NotFoundError(`Follow-up rule '${ruleId}' not found`);
+    }
+    const [removed] = rules.splice(idx, 1);
+    this.followupRules.set(serviceId, rules);
+
+    await logAudit(null, {
+      actorUserId: user.id,
+      action: 'TREATMENT_FOLLOWUP_RULE_DELETE',
+      entityType: 'treatment_followup_rules',
+      entityId: ruleId,
+      ipAddress: '127.0.0.1',
+      payloadAfter: removed,
+    });
+
+    return { deleted: true, id: ruleId };
   }
 
   // ============================================================================

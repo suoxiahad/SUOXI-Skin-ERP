@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   Boxes,
   Search,
@@ -7,270 +7,224 @@ import {
   Calendar,
   Printer,
   Download,
-  Building2,
-  TrendingUp,
   AlertTriangle,
-  ChevronDown,
-  Tag,
-  CheckCircle2,
+  Sliders,
+  X,
 } from 'lucide-react';
 import { useApp } from '../../../context/AppContext.tsx';
+import { api } from '../../../api/client.ts';
+import type { InventoryItem, PurchaseOrder, StockAdjustment } from '../../../types/index.ts';
+import { formatBDT, formatDateDhaka, getDhakaDateOffsetISO } from '../../../utils/format.ts';
+import { TableSkeleton } from '../../common/Skeleton.tsx';
+import { EmptyState } from '../../common/EmptyState.tsx';
 
-export interface WarehouseStockItem {
-  id: string;
-  productId: string; // e.g. P00002, P00003
-  productName: string;
-  category: string;
-  purchases: {
-    purchase: number;
-    return: number;
-    damage: number;
-  };
-  sale: {
-    sold: number;
-    return: number;
-  };
-  unit: string;
-  rate: number; // Unit purchase price
-  reorderLevel?: number;
-  dateAdded?: string;
+interface ComputedStockRow {
+  item: InventoryItem;
+  purchasedQty: number;
+  purchaseReturnQty: number;
+  damageQty: number;
+  soldQty: number;
+  saleReturnQty: number;
+  currentStock: number;
+  rate: number;
+  stockValue: number;
+  isLowStock: boolean;
+  isExpiringSoon: boolean;
+  isExpired: boolean;
 }
 
 export const StockOverviewView: React.FC = () => {
-  const { addToast, navigate } = useApp();
+  const { addToast, navigate, language, activeBranchId } = useApp();
+  const isBn = language === 'bn';
 
-  // Primary Warehouse Stock Dataset matching user requirements & real clinic inventory
-  const [stockItems, setStockItems] = useState<WarehouseStockItem[]>([
-    {
-      id: 'ws-1',
-      productId: 'P00002',
-      productName: 'Ultrasonic Nebulizer (Portable) JM-063801B',
-      category: 'Diagnostic Lab',
-      purchases: { purchase: 8, return: 0, damage: 0 },
-      sale: { sold: 1, return: 0 },
-      unit: 'Pcs',
-      rate: 4000,
-      reorderLevel: 2,
-      dateAdded: '2026-10-24',
-    },
-    {
-      id: 'ws-2',
-      productId: 'P00003',
-      productName: 'On Call Plus Glucometer',
-      category: 'Diagnostic Lab',
-      purchases: { purchase: 7, return: 0, damage: 0 },
-      sale: { sold: 7, return: 0 },
-      unit: 'Pcs',
-      rate: 900,
-      reorderLevel: 3,
-      dateAdded: '2026-10-24',
-    },
-    {
-      id: 'ws-3',
-      productId: 'P00004',
-      productName: 'BP Machine MDF',
-      category: 'Diagnostic Lab',
-      purchases: { purchase: 5, return: 0, damage: 0 },
-      sale: { sold: 1, return: 0 },
-      unit: 'Pcs',
-      rate: 2500,
-      reorderLevel: 2,
-      dateAdded: '2026-10-24',
-    },
-    {
-      id: 'ws-4',
-      productId: 'P00005',
-      productName: 'Stethoscope MDF',
-      category: 'Diagnostic Lab',
-      purchases: { purchase: 5, return: 0, damage: 0 },
-      sale: { sold: 2, return: 0 },
-      unit: 'Pcs',
-      rate: 1000,
-      reorderLevel: 2,
-      dateAdded: '2026-10-24',
-    },
-    {
-      id: 'ws-5',
-      productId: 'P00006',
-      productName: 'HydraFacial MD GlySal Peel Solution (15% Glycolic + 1.5% Salicylic)',
-      category: 'Aesthetic Consumables',
-      purchases: { purchase: 20, return: 0, damage: 0 },
-      sale: { sold: 2, return: 0 },
-      unit: 'Pcs',
-      rate: 4500,
-      reorderLevel: 5,
-      dateAdded: '2026-10-18',
-    },
-    {
-      id: 'ws-6',
-      productId: 'P00007',
-      productName: 'Activated Carbon Cream for Q-Switched Nd:YAG Laser',
-      category: 'Laser Consumables',
-      purchases: { purchase: 10, return: 0, damage: 0 },
-      sale: { sold: 6, return: 0 },
-      unit: 'Pcs',
-      rate: 3200,
-      reorderLevel: 4,
-      dateAdded: '2026-10-18',
-    },
-    {
-      id: 'ws-7',
-      productId: 'P00008',
-      productName: 'SkinCeuticals C E Ferulic Antioxidant Serum',
-      category: 'Skincare Products',
-      purchases: { purchase: 15, return: 0, damage: 0 },
-      sale: { sold: 3, return: 0 },
-      unit: 'Pcs',
-      rate: 14500,
-      reorderLevel: 4,
-      dateAdded: '2026-10-24',
-    },
-    {
-      id: 'ws-8',
-      productId: 'P00009',
-      productName: 'Mesoestetic Cosmelan 2 Maintenance Cream',
-      category: 'Skincare Products',
-      purchases: { purchase: 10, return: 0, damage: 0 },
-      sale: { sold: 2, return: 0 },
-      unit: 'Pcs',
-      rate: 16500,
-      reorderLevel: 3,
-      dateAdded: '2026-10-24',
-    },
-    {
-      id: 'ws-9',
-      productId: 'P00010',
-      productName: 'Sterile 30G Disposable Mesotherapy Needles',
-      category: 'Disposables',
-      purchases: { purchase: 25, return: 0, damage: 0 },
-      sale: { sold: 5, return: 0 },
-      unit: 'Pcs',
-      rate: 3500,
-      reorderLevel: 5,
-      dateAdded: '2026-10-24',
-    },
-    {
-      id: 'ws-10',
-      productId: 'P00011',
-      productName: 'Teosyal RHA 2 Resilient Hyaluronic Dermal Filler',
-      category: 'Injectables',
-      purchases: { purchase: 6, return: 0, damage: 0 },
-      sale: { sold: 2, return: 0 },
-      unit: 'Pcs',
-      rate: 3000,
-      reorderLevel: 2,
-      dateAdded: '2026-10-24',
-    },
-    {
-      id: 'ws-11',
-      productId: 'P00012',
-      productName: 'Centella Asiatica Soothing Barrier Recovery Gel (100ml)',
-      category: 'Post-Care Creams',
-      purchases: { purchase: 12, return: 0, damage: 0 },
-      sale: { sold: 4, return: 0 },
-      unit: 'Pcs',
-      rate: 2300,
-      reorderLevel: 3,
-      dateAdded: '2026-10-23',
-    },
-    {
-      id: 'ws-12',
-      productId: 'P00013',
-      productName: 'Physical Tinted Sunscreen SPF 50+ PA++++ (50ml)',
-      category: 'Skincare Products',
-      purchases: { purchase: 35, return: 0, damage: 0 },
-      sale: { sold: 7, return: 0 },
-      unit: 'Pcs',
-      rate: 800,
-      reorderLevel: 10,
-      dateAdded: '2026-10-24',
-    },
-    {
-      id: 'ws-13',
-      productId: 'P00014',
-      productName: 'Tens Machine TISTA',
-      category: 'Devices & Equipment',
-      purchases: { purchase: 20, return: 0, damage: 0 },
-      sale: { sold: 4, return: 0 },
-      unit: 'Pcs',
-      rate: 4800,
-      reorderLevel: 5,
-      dateAdded: '2025-06-29',
-    },
-    {
-      id: 'ws-14',
-      productId: 'P00015',
-      productName: 'Three Trading Clinical Disposables Pack',
-      category: 'Disposables',
-      purchases: { purchase: 20, return: 0, damage: 0 },
-      sale: { sold: 5, return: 0 },
-      unit: 'Pcs',
-      rate: 2300,
-      reorderLevel: 5,
-      dateAdded: '2025-05-20',
-    },
-  ]);
+  const [inventoryItems, setInventoryItems] = useState<InventoryItem[]>([]);
+  const [adjustments, setAdjustments] = useState<StockAdjustment[]>([]);
+  const [purchases, setPurchases] = useState<PurchaseOrder[]>([]);
+  const [isLoading, setIsLoading] = useState(true);
 
   // Filtering States
   const [dateFilter, setDateFilter] = useState<'today' | 'yesterday' | 'week' | 'month' | 'all' | 'custom'>('all');
+  const [customFrom, setCustomFrom] = useState<string>(() => getDhakaDateOffsetISO(-30));
+  const [customTo, setCustomTo] = useState<string>(() => getDhakaDateOffsetISO(0));
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
+  const [alertFilter, setAlertFilter] = useState<'all' | 'low_stock' | 'expiring'>('all');
   const [searchQuery, setSearchQuery] = useState('');
 
-  // Categories extraction
+  // Quick Stock Adjustment Modal State
+  const [adjustModalItem, setAdjustModalItem] = useState<InventoryItem | null>(null);
+  const [adjustType, setAdjustType] = useState<
+    'restock' | 'clinic_use' | 'tester' | 'damaged' | 'expired' | 'audit_correction'
+  >('clinic_use');
+  const [adjustQty, setAdjustQty] = useState<string>('1');
+  const [adjustReason, setAdjustReason] = useState<string>('');
+  const [isSubmittingAdjust, setIsSubmittingAdjust] = useState(false);
+
+  const branchParam = activeBranchId && activeBranchId !== 'all' ? activeBranchId : undefined;
+
+  const fetchStockData = async () => {
+    setIsLoading(true);
+    try {
+      const [itemsRes, adjRes, poRes] = await Promise.all([
+        api.inventory.list({ branchId: branchParam }),
+        api.inventory.listAdjustments(activeBranchId),
+        api.inventory.listPurchases().catch(() => [] as PurchaseOrder[]),
+      ]);
+      setInventoryItems(itemsRes.filter((it) => it.isActive !== false));
+      setAdjustments(adjRes);
+      setPurchases(poRes);
+    } catch (err: unknown) {
+      addToast({
+        type: 'error',
+        title: isBn ? 'স্টক ডাটা লোড ব্যর্থ' : 'Failed to load stock overview',
+        description: (err as Error).message,
+      });
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void fetchStockData();
+  }, [activeBranchId]);
+
+  const todayDhaka = getDhakaDateOffsetISO(0);
+  const yesterdayDhaka = getDhakaDateOffsetISO(-1);
+  const weekAgoDhaka = getDhakaDateOffsetISO(-6);
+  const monthPrefix = todayDhaka.slice(0, 7);
+  const expiryWarningCutoff = getDhakaDateOffsetISO(30);
+
+  const isDateInRange = (isoDate: string | undefined): boolean => {
+    if (dateFilter === 'all') return true;
+    const day = (isoDate || '').slice(0, 10);
+    if (!day) return false;
+    if (dateFilter === 'today') return day === todayDhaka;
+    if (dateFilter === 'yesterday') return day === yesterdayDhaka;
+    if (dateFilter === 'week') return day >= weekAgoDhaka && day <= todayDhaka;
+    if (dateFilter === 'month') return day.startsWith(monthPrefix);
+    if (dateFilter === 'custom') {
+      if (customFrom && day < customFrom) return false;
+      if (customTo && day > customTo) return false;
+      return true;
+    }
+    return true;
+  };
+
   const categories = useMemo(() => {
     const set = new Set<string>();
-    stockItems.forEach((it) => set.add(it.category));
+    inventoryItems.forEach((it) => {
+      if (it.category) set.add(it.category);
+    });
     return ['all', ...Array.from(set)];
-  }, [stockItems]);
+  }, [inventoryItems]);
 
-  // Filtered Items
-  const filteredItems = useMemo(() => {
-    return stockItems.filter((item) => {
-      // Category filter
-      if (categoryFilter !== 'all' && item.category !== categoryFilter) {
-        return false;
+  // Compute real per-item metrics from live InventoryItem, StockAdjustments & POs
+  const stockRows = useMemo<ComputedStockRow[]>(() => {
+    const periodAdjustments = adjustments.filter((adj) => isDateInRange(adj.adjustedAt));
+
+    return inventoryItems.map((item) => {
+      const itemAdj = periodAdjustments.filter((a) => a.itemId === item.id);
+      let restockQty = 0;
+      let damageQty = 0;
+      let soldQty = 0;
+      let saleReturnQty = 0;
+      let purchaseReturnQty = 0;
+
+      itemAdj.forEach((adj) => {
+        const delta = Number(adj.quantityDelta || 0);
+        if (adj.adjustmentType === 'restock' && delta > 0) {
+          restockQty += delta;
+        } else if (
+          (adj.adjustmentType === 'damaged' ||
+            adj.adjustmentType === 'expired' ||
+            adj.adjustmentType === 'clinic_use' ||
+            adj.adjustmentType === 'tester') &&
+          delta < 0
+        ) {
+          damageQty += Math.abs(delta);
+        } else if (adj.adjustmentType === 'sale') {
+          if (delta < 0) soldQty += Math.abs(delta);
+          else if (delta > 0) saleReturnQty += delta;
+        } else if (adj.adjustmentType === 'audit_correction') {
+          if (delta > 0) restockQty += delta;
+          else if (delta < 0) purchaseReturnQty += Math.abs(delta);
+        }
+      });
+
+      // Also track received PO qty in period if adjustments had no restock logs for a seeded PO
+      if (restockQty === 0 && dateFilter === 'all') {
+        const poReceivedSum = purchases.reduce((sum, po) => {
+          const line = (po.items || []).find((li) => li.itemId === item.id);
+          return sum + Number(line?.receivedQty || 0);
+        }, 0);
+        const impliedOpening = Math.max(
+          poReceivedSum,
+          item.currentStock + purchaseReturnQty + damageQty + Math.max(0, soldQty - saleReturnQty)
+        );
+        restockQty = impliedOpening;
       }
-      // Search filter
+
+      const expDate = (item.expiryDate || '').slice(0, 10);
+      const isExpired = Boolean(expDate && expDate < todayDhaka) || item.status === 'expired';
+      const isExpiringSoon = Boolean(expDate && expDate >= todayDhaka && expDate <= expiryWarningCutoff);
+      const isLowStock = item.currentStock <= item.reorderLevel;
+
+      return {
+        item,
+        purchasedQty: restockQty,
+        purchaseReturnQty,
+        damageQty,
+        soldQty,
+        saleReturnQty,
+        currentStock: item.currentStock,
+        rate: item.unitCostBDT,
+        stockValue: item.currentStock * item.unitCostBDT,
+        isLowStock,
+        isExpiringSoon,
+        isExpired,
+      };
+    });
+  }, [inventoryItems, adjustments, purchases, dateFilter, customFrom, customTo, todayDhaka, expiryWarningCutoff]);
+
+  const alertCounts = useMemo(() => {
+    let lowStock = 0;
+    let expiring = 0;
+    stockRows.forEach((r) => {
+      if (r.isLowStock) lowStock++;
+      if (r.isExpiringSoon || r.isExpired) expiring++;
+    });
+    return { lowStock, expiring };
+  }, [stockRows]);
+
+  const filteredRows = useMemo(() => {
+    return stockRows.filter((row) => {
+      if (categoryFilter !== 'all' && row.item.category !== categoryFilter) return false;
+      if (alertFilter === 'low_stock' && !row.isLowStock) return false;
+      if (alertFilter === 'expiring' && !row.isExpiringSoon && !row.isExpired) return false;
+
       if (searchQuery.trim()) {
         const q = searchQuery.toLowerCase().trim();
-        const matchesId = item.productId.toLowerCase().includes(q);
-        const matchesName = item.productName.toLowerCase().includes(q);
-        const matchesCat = item.category.toLowerCase().includes(q);
-        if (!matchesId && !matchesName && !matchesCat) return false;
+        const matchesCode = (row.item.itemCode || '').toLowerCase().includes(q);
+        const matchesName = row.item.name.toLowerCase().includes(q);
+        const matchesBrand = (row.item.brand || '').toLowerCase().includes(q);
+        const matchesCat = (row.item.category || '').toLowerCase().includes(q);
+        const matchesBatch = (row.item.batchNumber || '').toLowerCase().includes(q);
+        if (!matchesCode && !matchesName && !matchesBrand && !matchesCat && !matchesBatch) return false;
       }
       return true;
     });
-  }, [stockItems, categoryFilter, searchQuery]);
+  }, [stockRows, categoryFilter, alertFilter, searchQuery]);
 
-  // Computations for stock values
-  // Formula: Stock Qty = (Purchases.purchase - Purchases.return - Purchases.damage) - (Sale.sold - Sale.return)
-  const computeStockQty = (item: WarehouseStockItem) => {
-    const netPurchases = item.purchases.purchase - item.purchases.return - item.purchases.damage;
-    const netSales = item.sale.sold - item.sale.return;
-    return Math.max(0, netPurchases - netSales);
-  };
-
-  const computeStockValue = (item: WarehouseStockItem) => {
-    const qty = computeStockQty(item);
-    return qty * item.rate;
-  };
-
-  // Grand Totals Summary
   const grandTotals = useMemo(() => {
-    return filteredItems.reduce(
-      (acc, item) => {
-        const qty = computeStockQty(item);
-        const val = qty * item.rate;
-        return {
-          totalPurchases: acc.totalPurchases + item.purchases.purchase,
-          totalPurchaseReturns: acc.totalPurchaseReturns + item.purchases.return,
-          totalDamages: acc.totalDamages + item.purchases.damage,
-          totalSold: acc.totalSold + item.sale.sold,
-          totalSalesReturns: acc.totalSalesReturns + item.sale.return,
-          totalStockQty: acc.totalStockQty + qty,
-          totalStockValue: acc.totalStockValue + val,
-        };
-      },
+    return filteredRows.reduce(
+      (acc, r) => ({
+        totalPurchases: acc.totalPurchases + r.purchasedQty,
+        totalPurchaseReturns: acc.totalPurchaseReturns + r.purchaseReturnQty,
+        totalDamages: acc.totalDamages + r.damageQty,
+        totalSold: acc.totalSold + r.soldQty,
+        totalSalesReturns: acc.totalSalesReturns + r.saleReturnQty,
+        totalStockQty: acc.totalStockQty + r.currentStock,
+        totalStockValue: acc.totalStockValue + r.stockValue,
+      }),
       {
         totalPurchases: 0,
         totalPurchaseReturns: 0,
@@ -281,51 +235,50 @@ export const StockOverviewView: React.FC = () => {
         totalStockValue: 0,
       }
     );
-  }, [filteredItems]);
+  }, [filteredRows]);
 
-  // Number format helper (NO currency symbol as required)
-  const formatNumber = (num: number) => {
-    return Number(num).toLocaleString('en-US');
-  };
+  const formatNumber = (num: number) => Number(num).toLocaleString('en-US');
 
-  // Export to CSV
   const handleExportCSV = () => {
     const headers = [
       'Product ID',
       'Product Name',
       'Category',
-      'Purchases (Purchase)',
-      'Purchases (Return)',
-      'Purchases (Damage)',
+      'Batch No',
+      'Expiry Date',
+      'In / Restock',
+      'Out / Audit (-)',
+      'Clinic Use / Damage',
       'Sale (Sold)',
       'Sale (Return)',
-      'Stock Qty',
-      'Rate',
-      'Stock Value',
+      'Current Stock Qty',
+      'Unit Cost Rate (BDT)',
+      'Stock Value (BDT)',
     ];
 
-    const rows = filteredItems.map((it) => {
-      const qty = computeStockQty(it);
-      const val = computeStockValue(it);
-      return [
-        `"${it.productId}"`,
-        `"${it.productName.replace(/"/g, '""')}"`,
-        `"${it.category}"`,
-        it.purchases.purchase,
-        it.purchases.return,
-        it.purchases.damage,
-        it.sale.sold,
-        it.sale.return,
-        `"${qty} ${it.unit}"`,
-        it.rate,
-        val,
-      ].join(',');
-    });
+    const rows = filteredRows.map((r) =>
+      [
+        `"${r.item.itemCode}"`,
+        `"${r.item.name.replace(/"/g, '""')}"`,
+        `"${r.item.category}"`,
+        `"${r.item.batchNumber || ''}"`,
+        `"${r.item.expiryDate || ''}"`,
+        r.purchasedQty,
+        r.purchaseReturnQty,
+        r.damageQty,
+        r.soldQty,
+        r.saleReturnQty,
+        `"${r.currentStock} ${r.item.unit}"`,
+        r.rate,
+        r.stockValue,
+      ].join(',')
+    );
 
-    // Summary row
     rows.push(
       [
         '"GRAND TOTAL SUMMARY"',
+        '""',
+        '""',
         '""',
         '""',
         grandTotals.totalPurchases,
@@ -333,7 +286,7 @@ export const StockOverviewView: React.FC = () => {
         grandTotals.totalDamages,
         grandTotals.totalSold,
         grandTotals.totalSalesReturns,
-        `"${grandTotals.totalStockQty} Pcs"`,
+        `"${grandTotals.totalStockQty}"`,
         '""',
         grandTotals.totalStockValue,
       ].join(',')
@@ -343,20 +296,73 @@ export const StockOverviewView: React.FC = () => {
     const encodedUri = encodeURI(csvContent);
     const link = document.createElement('a');
     link.setAttribute('href', encodedUri);
-    link.setAttribute('download', `Stock_Report_${new Date().toISOString().slice(0, 10)}.csv`);
+    link.setAttribute('download', `Stock_Report_${todayDhaka}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
 
     addToast({
       type: 'success',
-      title: 'Report Exported',
-      description: 'Stock report CSV has been downloaded successfully.',
+      title: isBn ? 'রিপোর্ট ডাউনলোড সম্পন্ন' : 'Report Exported',
+      description: 'Live stock report CSV has been downloaded.',
     });
   };
 
-  const handlePrint = () => {
-    window.print();
+  const openAdjustModal = (item: InventoryItem) => {
+    setAdjustModalItem(item);
+    setAdjustType('clinic_use');
+    setAdjustQty('1');
+    setAdjustReason('');
+  };
+
+  const handleAdjustSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!adjustModalItem) return;
+    const rawNum = parseInt(adjustQty, 10);
+    if (!Number.isFinite(rawNum) || rawNum === 0) {
+      addToast({ type: 'error', title: 'Invalid Quantity', description: 'Enter a non-zero quantity.' });
+      return;
+    }
+    if (!adjustReason.trim()) {
+      addToast({ type: 'error', title: 'Reason Required', description: 'Provide an audit reason for this stock movement.' });
+      return;
+    }
+
+    const signedDelta =
+      adjustType === 'restock'
+        ? Math.abs(rawNum)
+        : adjustType === 'audit_correction'
+        ? rawNum
+        : -Math.abs(rawNum);
+
+    setIsSubmittingAdjust(true);
+    try {
+      const res = await api.inventory.adjust({
+        itemId: adjustModalItem.id,
+        adjustmentType: adjustType,
+        quantityDelta: signedDelta,
+        reason: adjustReason.trim(),
+        batchNumber: adjustModalItem.batchNumber,
+      });
+
+      setInventoryItems((prev) => prev.map((it) => (it.id === res.item.id ? res.item : it)));
+      setAdjustments((prev) => [res.adjustment, ...prev]);
+
+      addToast({
+        type: 'success',
+        title: isBn ? 'স্টক সমন্বয় সম্পন্ন' : 'Stock Adjusted',
+        description: `${res.item.name}: new balance ${res.item.currentStock} ${res.item.unit}.`,
+      });
+      setAdjustModalItem(null);
+    } catch (err: unknown) {
+      addToast({
+        type: 'error',
+        title: 'Adjustment Failed',
+        description: (err as Error).message,
+      });
+    } finally {
+      setIsSubmittingAdjust(false);
+    }
   };
 
   return (
@@ -369,29 +375,41 @@ export const StockOverviewView: React.FC = () => {
           </div>
           <div>
             <h1 className="text-xl font-bold text-slate-900 tracking-tight">
-              Inventory & Warehouse Management Report: Stock Report
+              {isBn ? 'ইনভেন্টরি ও ওয়্যারহাউজ স্টক রিপোর্ট' : 'Inventory & Warehouse Stock Report'}
             </h1>
+            <p className="text-xs text-slate-500">
+              {isBn
+                ? 'লাইভ স্টক ব্যালেন্স, ব্যাচ মেয়াদ, বিক্রয় ও ক্রয় মুভমেন্ট'
+                : 'Real-time branch stock valuation, batch expiry tracking & period movements'}
+            </p>
           </div>
         </div>
 
         {/* Action Controls */}
         <div className="flex items-center gap-2 flex-wrap">
           <button
-            onClick={handlePrint}
+            onClick={fetchStockData}
+            className="px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold rounded-xl flex items-center gap-1.5 transition-colors cursor-pointer"
+            title="Refresh Stock"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+            <span>{isBn ? 'রিফ্রেশ' : 'Refresh'}</span>
+          </button>
+
+          <button
+            onClick={() => window.print()}
             className="px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold rounded-xl flex items-center gap-1.5 transition-colors cursor-pointer"
-            title="Print Report"
           >
             <Printer className="w-4 h-4 text-slate-600" />
-            <span>Print Report</span>
+            <span>{isBn ? 'প্রিন্ট রিপোর্ট' : 'Print Report'}</span>
           </button>
 
           <button
             onClick={handleExportCSV}
             className="px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold rounded-xl flex items-center gap-1.5 transition-colors cursor-pointer"
-            title="Export CSV"
           >
             <Download className="w-4 h-4 text-slate-600" />
-            <span>Export CSV</span>
+            <span>{isBn ? 'এক্সপোর্ট CSV' : 'Export CSV'}</span>
           </button>
 
           <button
@@ -399,7 +417,7 @@ export const StockOverviewView: React.FC = () => {
             className="px-3.5 py-2 bg-[#0DA54F] hover:bg-[#0a8740] text-white text-xs font-semibold rounded-xl flex items-center gap-1.5 shadow-xs transition-all cursor-pointer"
           >
             <Plus className="w-4 h-4" />
-            <span>New Purchase</span>
+            <span>{isBn ? 'নতুন পারচেজ' : 'New Purchase'}</span>
           </button>
         </div>
       </div>
@@ -408,30 +426,32 @@ export const StockOverviewView: React.FC = () => {
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3.5">
         <div className="bg-white p-4 rounded-xl border border-slate-200/90 shadow-2xs">
           <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 block mb-1">
-            Total Products
+            Total SKUs
           </span>
-          <div className="text-2xl font-mono font-bold text-slate-900">{filteredItems.length}</div>
-          <span className="text-[11px] text-slate-400 mt-1 block">Active master items</span>
+          <div className="text-2xl font-mono font-bold text-slate-900">{filteredRows.length}</div>
+          <span className="text-[11px] text-slate-400 mt-1 block">Active catalog items</span>
         </div>
 
         <div className="bg-white p-4 rounded-xl border border-slate-200/90 shadow-2xs">
           <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 block mb-1">
-            Total Purchases
+            Stock Inflow
           </span>
           <div className="text-2xl font-mono font-bold text-blue-600">
             {formatNumber(grandTotals.totalPurchases)}
           </div>
-          <span className="text-[11px] text-slate-400 mt-1 block">Cumulative intake units</span>
+          <span className="text-[11px] text-slate-400 mt-1 block">
+            {dateFilter === 'all' ? 'Cumulative intake units' : 'Units in selected period'}
+          </span>
         </div>
 
         <div className="bg-white p-4 rounded-xl border border-slate-200/90 shadow-2xs">
           <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 block mb-1">
-            Total Sold Units
+            POS Sold Units
           </span>
           <div className="text-2xl font-mono font-bold text-purple-600">
             {formatNumber(grandTotals.totalSold)}
           </div>
-          <span className="text-[11px] text-slate-400 mt-1 block">Dispensed or consumed</span>
+          <span className="text-[11px] text-slate-400 mt-1 block">Retail counter dispensed</span>
         </div>
 
         <div className="bg-white p-4 rounded-xl border border-slate-200/90 shadow-2xs">
@@ -439,9 +459,11 @@ export const StockOverviewView: React.FC = () => {
             Current Stock
           </span>
           <div className="text-2xl font-mono font-bold text-emerald-600">
-            {formatNumber(grandTotals.totalStockQty)} Pcs
+            {formatNumber(grandTotals.totalStockQty)} units
           </div>
-          <span className="text-[11px] text-slate-400 mt-1 block">Available in warehouse</span>
+          <span className="text-[11px] text-amber-600 mt-1 block font-medium">
+            {alertCounts.lowStock} low stock • {alertCounts.expiring} expiry alerts
+          </span>
         </div>
 
         <div className="bg-white p-4 rounded-xl border border-slate-200/90 shadow-2xs col-span-2 sm:col-span-1">
@@ -449,13 +471,13 @@ export const StockOverviewView: React.FC = () => {
             Total Stock Value
           </span>
           <div className="text-2xl font-mono font-bold text-slate-900">
-            {formatNumber(grandTotals.totalStockValue)}
+            {formatBDT(grandTotals.totalStockValue)}
           </div>
-          <span className="text-[11px] text-slate-400 mt-1 block">Valuation at unit rate</span>
+          <span className="text-[11px] text-slate-400 mt-1 block">Valuation at unit cost</span>
         </div>
       </div>
 
-      {/* Filter Toolbar: Date Filters, Category, Search, Records Count */}
+      {/* Filter Toolbar: Date Filters, Alert Filters, Category, Search */}
       <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-2xs space-y-3">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
           {/* Date Filter Tabs */}
@@ -487,20 +509,38 @@ export const StockOverviewView: React.FC = () => {
             ))}
           </div>
 
-          {/* Records count indicator */}
           <div className="text-xs text-slate-500 shrink-0">
-            Records count: <strong className="text-slate-800">{filteredItems.length}</strong> (Product-wise stock rows)
+            Records count: <strong className="text-slate-800">{filteredRows.length}</strong>
           </div>
         </div>
 
-        {/* Secondary Row: Category Selector & Search */}
+        {dateFilter === 'custom' && (
+          <div className="flex flex-wrap items-center gap-3 p-2.5 bg-slate-50 rounded-lg border border-slate-200 text-xs">
+            <span className="font-semibold text-slate-700">Movement Date Range:</span>
+            <input
+              type="date"
+              value={customFrom}
+              onChange={(e) => setCustomFrom(e.target.value)}
+              className="px-2.5 py-1 bg-white border border-slate-200 rounded-md font-mono text-xs"
+            />
+            <span className="text-slate-400">to</span>
+            <input
+              type="date"
+              value={customTo}
+              onChange={(e) => setCustomTo(e.target.value)}
+              className="px-2.5 py-1 bg-white border border-slate-200 rounded-md font-mono text-xs"
+            />
+          </div>
+        )}
+
+        {/* Secondary Row: Category Selector, Alert Filter & Search */}
         <div className="flex flex-col sm:flex-row items-center gap-3 pt-2 border-t border-slate-100">
           <div className="flex items-center gap-2 w-full sm:w-auto">
             <label className="text-xs font-semibold text-slate-700 shrink-0">Category:</label>
             <select
               value={categoryFilter}
               onChange={(e) => setCategoryFilter(e.target.value)}
-              className="px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs font-medium text-slate-800 focus:outline-none focus:border-[#0DA54F] w-full sm:w-56"
+              className="px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs font-medium text-slate-800 focus:outline-none focus:border-[#0DA54F] w-full sm:w-48"
             >
               <option value="all">All Categories</option>
               {categories
@@ -513,21 +553,54 @@ export const StockOverviewView: React.FC = () => {
             </select>
           </div>
 
+          <div className="flex items-center gap-1.5 text-xs shrink-0">
+            <button
+              onClick={() => setAlertFilter('all')}
+              className={`px-2.5 py-1.5 rounded-lg font-medium cursor-pointer ${
+                alertFilter === 'all' ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-600'
+              }`}
+            >
+              All Items
+            </button>
+            <button
+              onClick={() => setAlertFilter('low_stock')}
+              className={`px-2.5 py-1.5 rounded-lg font-medium cursor-pointer flex items-center gap-1 ${
+                alertFilter === 'low_stock'
+                  ? 'bg-amber-600 text-white'
+                  : 'bg-amber-50 text-amber-800 border border-amber-200'
+              }`}
+            >
+              <AlertTriangle className="w-3 h-3" />
+              <span>Low Stock ({alertCounts.lowStock})</span>
+            </button>
+            <button
+              onClick={() => setAlertFilter('expiring')}
+              className={`px-2.5 py-1.5 rounded-lg font-medium cursor-pointer ${
+                alertFilter === 'expiring'
+                  ? 'bg-rose-600 text-white'
+                  : 'bg-rose-50 text-rose-700 border border-rose-200'
+              }`}
+            >
+              Expiring Soon ({alertCounts.expiring})
+            </button>
+          </div>
+
           <div className="relative flex-1 w-full">
             <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
-              placeholder="Search Product ID, Name, Category..."
+              placeholder="Search Product Code, Name, Brand, Batch..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               className="w-full pl-9 pr-3 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs focus:bg-white focus:outline-none focus:border-[#0DA54F]"
             />
           </div>
 
-          {(categoryFilter !== 'all' || searchQuery) && (
+          {(categoryFilter !== 'all' || alertFilter !== 'all' || searchQuery) && (
             <button
               onClick={() => {
                 setCategoryFilter('all');
+                setAlertFilter('all');
                 setSearchQuery('');
               }}
               className="text-xs text-slate-500 hover:text-slate-800 underline cursor-pointer shrink-0"
@@ -538,165 +611,189 @@ export const StockOverviewView: React.FC = () => {
         </div>
       </div>
 
-      {/* Main Table Matching Attached Report Exactly */}
+      {/* Main Live Table */}
       <div className="bg-white rounded-xl border border-slate-200 shadow-2xs overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-xs border-collapse">
-            {/* Two-Tier Grouped Headers */}
-            <thead>
-              <tr className="bg-slate-100/90 text-slate-700 border-b border-slate-200 font-bold uppercase text-[11px]">
-                <th
-                  rowSpan={2}
-                  className="py-3 px-3 text-left border-r border-slate-200 font-bold text-slate-900 tracking-wider whitespace-nowrap"
-                >
-                  Product ID
-                </th>
-                <th
-                  rowSpan={2}
-                  className="py-3 px-3 text-left border-r border-slate-200 font-bold text-slate-900 tracking-wider min-w-[240px]"
-                >
-                  Product Name
-                </th>
-                <th
-                  rowSpan={2}
-                  className="py-3 px-3 text-left border-r border-slate-200 font-bold text-slate-900 tracking-wider min-w-[140px]"
-                >
-                  Category
-                </th>
-                <th
-                  colSpan={3}
-                  className="py-2 px-3 text-center border-r border-slate-200 bg-amber-50 text-amber-900 tracking-wider font-bold"
-                >
-                  Purchases
-                </th>
-                <th
-                  colSpan={2}
-                  className="py-2 px-3 text-center border-r border-slate-200 bg-emerald-50 text-emerald-900 tracking-wider font-bold"
-                >
-                  Sale
-                </th>
-                <th
-                  rowSpan={2}
-                  className="py-3 px-3 text-center border-r border-slate-200 font-bold text-slate-900 tracking-wider whitespace-nowrap"
-                >
-                  Stock Qty
-                </th>
-                <th
-                  rowSpan={2}
-                  className="py-3 px-3 text-right border-r border-slate-200 font-bold text-slate-900 tracking-wider whitespace-nowrap"
-                >
-                  Rate
-                </th>
-                <th
-                  rowSpan={2}
-                  className="py-3 px-3 text-right font-bold text-slate-900 tracking-wider whitespace-nowrap"
-                >
-                  Stock Value
-                </th>
-              </tr>
-              {/* Secondary Sub-headers */}
-              <tr className="bg-slate-50 border-b border-slate-200 text-[10px] font-bold uppercase text-slate-600">
-                {/* Under Purchases */}
-                <th className="py-2 px-3 text-center border-r border-slate-200 bg-amber-50/50">Purchase</th>
-                <th className="py-2 px-3 text-center border-r border-slate-200 bg-amber-50/50">Return</th>
-                <th className="py-2 px-3 text-center border-r border-slate-200 bg-amber-50/50">Damage</th>
-                {/* Under Sale */}
-                <th className="py-2 px-3 text-center border-r border-slate-200 bg-emerald-50/50">Sold</th>
-                <th className="py-2 px-3 text-center border-r border-slate-200 bg-emerald-50/50">Return</th>
-              </tr>
-            </thead>
-
-            {/* Table Body */}
-            <tbody className="divide-y divide-slate-100 font-normal">
-              {filteredItems.length === 0 ? (
-                <tr>
-                  <td colSpan={11} className="py-8 text-center text-slate-400">
-                    No products found matching the criteria.
-                  </td>
+        {isLoading ? (
+          <div className="p-4">
+            <TableSkeleton cols={10} rows={6} />
+          </div>
+        ) : filteredRows.length === 0 ? (
+          <EmptyState
+            title={isBn ? 'কোনো স্টক আইটেম পাওয়া যায়নি' : 'No Inventory Stock Found'}
+            description={
+              isBn
+                ? 'ফিল্টার পরিবর্তন করুন অথবা প্রডাক্ট ক্যাটালগ থেকে নতুন পণ্য যোগ করুন।'
+                : 'Adjust filters or add products in Product Catalog.'
+            }
+          />
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs border-collapse">
+              <thead>
+                <tr className="bg-slate-100/90 text-slate-700 border-b border-slate-200 font-bold uppercase text-[11px]">
+                  <th
+                    rowSpan={2}
+                    className="py-3 px-3 text-left border-r border-slate-200 font-bold text-slate-900 tracking-wider whitespace-nowrap"
+                  >
+                    Code
+                  </th>
+                  <th
+                    rowSpan={2}
+                    className="py-3 px-3 text-left border-r border-slate-200 font-bold text-slate-900 tracking-wider min-w-[240px]"
+                  >
+                    Product Name & Batch
+                  </th>
+                  <th
+                    rowSpan={2}
+                    className="py-3 px-3 text-left border-r border-slate-200 font-bold text-slate-900 tracking-wider min-w-[130px]"
+                  >
+                    Category
+                  </th>
+                  <th
+                    colSpan={3}
+                    className="py-2 px-3 text-center border-r border-slate-200 bg-amber-50 text-amber-900 tracking-wider font-bold"
+                  >
+                    Inflow & Clinic Usage
+                  </th>
+                  <th
+                    colSpan={2}
+                    className="py-2 px-3 text-center border-r border-slate-200 bg-emerald-50 text-emerald-900 tracking-wider font-bold"
+                  >
+                    POS Sale
+                  </th>
+                  <th
+                    rowSpan={2}
+                    className="py-3 px-3 text-center border-r border-slate-200 font-bold text-slate-900 tracking-wider whitespace-nowrap"
+                  >
+                    Stock Qty
+                  </th>
+                  <th
+                    rowSpan={2}
+                    className="py-3 px-3 text-right border-r border-slate-200 font-bold text-slate-900 tracking-wider whitespace-nowrap"
+                  >
+                    Cost Rate
+                  </th>
+                  <th
+                    rowSpan={2}
+                    className="py-3 px-3 text-right border-r border-slate-200 font-bold text-slate-900 tracking-wider whitespace-nowrap"
+                  >
+                    Stock Value
+                  </th>
+                  <th
+                    rowSpan={2}
+                    className="py-3 px-3 text-center font-bold text-slate-900 tracking-wider whitespace-nowrap no-print"
+                  >
+                    Adjust
+                  </th>
                 </tr>
-              ) : (
-                filteredItems.map((item) => {
-                  const stockQty = computeStockQty(item);
-                  const stockValue = computeStockValue(item);
-                  const isZeroStock = stockQty === 0;
+                <tr className="bg-slate-50 border-b border-slate-200 text-[10px] font-bold uppercase text-slate-600">
+                  <th className="py-2 px-2.5 text-center border-r border-slate-200 bg-amber-50/50">In/Restock</th>
+                  <th className="py-2 px-2.5 text-center border-r border-slate-200 bg-amber-50/50">Audit (-)</th>
+                  <th className="py-2 px-2.5 text-center border-r border-slate-200 bg-amber-50/50">Use/Dmg</th>
+                  <th className="py-2 px-2.5 text-center border-r border-slate-200 bg-emerald-50/50">Sold</th>
+                  <th className="py-2 px-2.5 text-center border-r border-slate-200 bg-emerald-50/50">Return</th>
+                </tr>
+              </thead>
+
+              <tbody className="divide-y divide-slate-100 font-normal">
+                {filteredRows.map((row) => {
+                  const { item } = row;
+                  const isZeroStock = row.currentStock === 0;
 
                   return (
                     <tr
                       key={item.id}
                       className="hover:bg-slate-50/80 transition-colors border-b border-slate-100"
                     >
-                      {/* Product ID */}
                       <td className="py-3 px-3 border-r border-slate-100 font-mono font-bold text-slate-800 whitespace-nowrap">
-                        {item.productId}
+                        {item.itemCode}
                       </td>
 
-                      {/* Product Name */}
-                      <td className="py-3 px-3 border-r border-slate-100 font-medium text-slate-900">
-                        {item.productName}
+                      <td className="py-3 px-3 border-r border-slate-100">
+                        <div className="font-medium text-slate-900">{item.name}</div>
+                        <div className="flex flex-wrap items-center gap-1.5 mt-1 text-[10px]">
+                          <span className="font-mono text-slate-400">
+                            Lot: {item.batchNumber || '—'}
+                          </span>
+                          {item.expiryDate && (
+                            <span
+                              className={`px-1.5 py-0.5 rounded font-mono font-semibold ${
+                                row.isExpired
+                                  ? 'bg-rose-100 text-rose-800'
+                                  : row.isExpiringSoon
+                                  ? 'bg-amber-100 text-amber-800'
+                                  : 'bg-slate-100 text-slate-600'
+                              }`}
+                            >
+                              Exp: {formatDateDhaka(item.expiryDate)}
+                            </span>
+                          )}
+                          {row.isLowStock && (
+                            <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200 font-semibold">
+                              Low Stock (Min {item.reorderLevel})
+                            </span>
+                          )}
+                        </div>
                       </td>
 
-                      {/* Category */}
                       <td className="py-3 px-3 border-r border-slate-100 text-slate-600 whitespace-nowrap">
                         {item.category}
                       </td>
 
-                      {/* Purchases: Purchase */}
-                      <td className="py-3 px-3 border-r border-slate-100 text-center font-mono font-semibold text-slate-700 bg-amber-50/20">
-                        {item.purchases.purchase}
+                      <td className="py-3 px-2.5 border-r border-slate-100 text-center font-mono font-semibold text-slate-700 bg-amber-50/20">
+                        {row.purchasedQty}
+                      </td>
+                      <td className="py-3 px-2.5 border-r border-slate-100 text-center font-mono text-slate-500 bg-amber-50/20">
+                        {row.purchaseReturnQty}
+                      </td>
+                      <td className="py-3 px-2.5 border-r border-slate-100 text-center font-mono text-slate-500 bg-amber-50/20">
+                        {row.damageQty}
                       </td>
 
-                      {/* Purchases: Return */}
-                      <td className="py-3 px-3 border-r border-slate-100 text-center font-mono text-slate-500 bg-amber-50/20">
-                        {item.purchases.return}
+                      <td className="py-3 px-2.5 border-r border-slate-100 text-center font-mono font-semibold text-slate-800 bg-emerald-50/20">
+                        {row.soldQty}
+                      </td>
+                      <td className="py-3 px-2.5 border-r border-slate-100 text-center font-mono text-slate-500 bg-emerald-50/20">
+                        {row.saleReturnQty}
                       </td>
 
-                      {/* Purchases: Damage */}
-                      <td className="py-3 px-3 border-r border-slate-100 text-center font-mono text-slate-500 bg-amber-50/20">
-                        {item.purchases.damage}
-                      </td>
-
-                      {/* Sale: Sold */}
-                      <td className="py-3 px-3 border-r border-slate-100 text-center font-mono font-semibold text-slate-800 bg-emerald-50/20">
-                        {item.sale.sold}
-                      </td>
-
-                      {/* Sale: Return */}
-                      <td className="py-3 px-3 border-r border-slate-100 text-center font-mono text-slate-500 bg-emerald-50/20">
-                        {item.sale.return}
-                      </td>
-
-                      {/* Stock Qty */}
                       <td className="py-3 px-3 border-r border-slate-100 text-center font-mono whitespace-nowrap">
                         <span
                           className={`font-bold ${
                             isZeroStock
-                              ? 'text-slate-400'
-                              : stockQty <= (item.reorderLevel || 3)
+                              ? 'text-rose-600'
+                              : row.isLowStock
                               ? 'text-amber-600'
                               : 'text-slate-900'
                           }`}
                         >
-                          {stockQty} {item.unit}
+                          {row.currentStock} {item.unit}
                         </span>
                       </td>
 
-                      {/* Rate (Pure number, NO currency icon) */}
                       <td className="py-3 px-3 border-r border-slate-100 text-right font-mono text-slate-700 whitespace-nowrap">
-                        {formatNumber(item.rate)}
+                        {formatNumber(row.rate)}
                       </td>
 
-                      {/* Stock Value (Pure number, NO currency icon) */}
-                      <td className="py-3 px-3 text-right font-mono font-bold text-slate-900 whitespace-nowrap">
-                        {formatNumber(stockValue)}
+                      <td className="py-3 px-3 border-r border-slate-100 text-right font-mono font-bold text-slate-900 whitespace-nowrap">
+                        {formatNumber(row.stockValue)}
+                      </td>
+
+                      <td className="py-3 px-3 text-center no-print">
+                        <button
+                          onClick={() => openAdjustModal(item)}
+                          className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-emerald-50 hover:text-[#0DA54F] text-slate-700 font-semibold text-[11px] inline-flex items-center gap-1 cursor-pointer transition-colors"
+                          title="Quick Stock Adjustment"
+                        >
+                          <Sliders className="w-3 h-3" />
+                          <span>Adjust</span>
+                        </button>
                       </td>
                     </tr>
                   );
-                })
-              )}
-            </tbody>
+                })}
+              </tbody>
 
-            {/* Grand Total Summary Footer */}
-            {filteredItems.length > 0 && (
               <tfoot>
                 <tr className="bg-slate-100/95 border-t-2 border-slate-300 font-bold text-slate-900">
                   <td
@@ -705,52 +802,120 @@ export const StockOverviewView: React.FC = () => {
                   >
                     GRAND TOTAL SUMMARY:
                   </td>
-
-                  {/* Total Purchases */}
-                  <td className="py-3 px-3 text-center font-mono text-blue-700 border-r border-slate-200">
+                  <td className="py-3 px-2.5 text-center font-mono text-blue-700 border-r border-slate-200">
                     {formatNumber(grandTotals.totalPurchases)}
                   </td>
-
-                  {/* Total Purchase Return */}
-                  <td className="py-3 px-3 text-center font-mono text-slate-600 border-r border-slate-200">
+                  <td className="py-3 px-2.5 text-center font-mono text-slate-600 border-r border-slate-200">
                     {formatNumber(grandTotals.totalPurchaseReturns)}
                   </td>
-
-                  {/* Total Damages */}
-                  <td className="py-3 px-3 text-center font-mono text-slate-600 border-r border-slate-200">
+                  <td className="py-3 px-2.5 text-center font-mono text-slate-600 border-r border-slate-200">
                     {formatNumber(grandTotals.totalDamages)}
                   </td>
-
-                  {/* Total Sold */}
-                  <td className="py-3 px-3 text-center font-mono text-purple-700 border-r border-slate-200">
+                  <td className="py-3 px-2.5 text-center font-mono text-purple-700 border-r border-slate-200">
                     {formatNumber(grandTotals.totalSold)}
                   </td>
-
-                  {/* Total Sales Return */}
-                  <td className="py-3 px-3 text-center font-mono text-slate-600 border-r border-slate-200">
+                  <td className="py-3 px-2.5 text-center font-mono text-slate-600 border-r border-slate-200">
                     {formatNumber(grandTotals.totalSalesReturns)}
                   </td>
-
-                  {/* Total Stock Qty */}
                   <td className="py-3 px-3 text-center font-mono text-emerald-700 font-bold border-r border-slate-200 whitespace-nowrap">
-                    {formatNumber(grandTotals.totalStockQty)} Pcs
+                    {formatNumber(grandTotals.totalStockQty)} units
                   </td>
-
-                  {/* Rate column empty in total */}
                   <td className="py-3 px-3 text-right font-mono text-slate-400 border-r border-slate-200">
                     —
                   </td>
-
-                  {/* Grand Total Stock Value (Pure number, NO currency icon) */}
-                  <td className="py-3 px-3 text-right font-mono text-slate-900 font-bold whitespace-nowrap text-sm">
-                    {formatNumber(grandTotals.totalStockValue)}
+                  <td className="py-3 px-3 text-right font-mono text-slate-900 font-bold border-r border-slate-200 whitespace-nowrap text-sm">
+                    {formatBDT(grandTotals.totalStockValue)}
                   </td>
+                  <td className="no-print" />
                 </tr>
               </tfoot>
-            )}
-          </table>
-        </div>
+            </table>
+          </div>
+        )}
       </div>
+
+      {/* Quick Stock Adjustment Modal */}
+      {adjustModalItem && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40 backdrop-blur-xs">
+          <div className="bg-white rounded-2xl max-w-md w-full border border-slate-200 shadow-xl overflow-hidden">
+            <div className="p-4 border-b border-slate-100 flex items-center justify-between bg-slate-50">
+              <div>
+                <h3 className="font-bold text-sm text-slate-900">Quick Stock Adjustment</h3>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  {adjustModalItem.name} • Current: <strong className="font-mono">{adjustModalItem.currentStock} {adjustModalItem.unit}</strong>
+                </p>
+              </div>
+              <button
+                onClick={() => setAdjustModalItem(null)}
+                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleAdjustSubmit} className="p-5 space-y-4 text-xs">
+              <div className="space-y-1">
+                <label className="font-semibold text-slate-700">Movement Type *</label>
+                <select
+                  value={adjustType}
+                  onChange={(e) => setAdjustType(e.target.value as any)}
+                  className="w-full p-2.5 border border-slate-200 rounded-lg bg-white font-medium"
+                >
+                  <option value="clinic_use">In-Clinic Procedure Usage (-)</option>
+                  <option value="tester">Tester / Display Sample (-)</option>
+                  <option value="damaged">Damaged / Broken Seal (-)</option>
+                  <option value="expired">Expired Write-Off (-)</option>
+                  <option value="restock">Manual Restock (+)</option>
+                  <option value="audit_correction">Audit Correction (+/-)</option>
+                </select>
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-semibold text-slate-700">
+                  {adjustType === 'audit_correction' ? 'Delta (+/- Units) *' : 'Quantity (Units) *'}
+                </label>
+                <input
+                  type="number"
+                  required
+                  min={adjustType === 'audit_correction' ? undefined : 1}
+                  value={adjustQty}
+                  onChange={(e) => setAdjustQty(e.target.value)}
+                  className="w-full p-2.5 border border-slate-200 rounded-lg font-mono font-bold"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-semibold text-slate-700">Reason / Audit Notes *</label>
+                <input
+                  type="text"
+                  required
+                  placeholder="e.g. Consumed in HydraFacial session / broken dropper"
+                  value={adjustReason}
+                  onChange={(e) => setAdjustReason(e.target.value)}
+                  className="w-full p-2.5 border border-slate-200 rounded-lg"
+                />
+              </div>
+
+              <div className="pt-2 border-t border-slate-100 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setAdjustModalItem(null)}
+                  className="px-4 py-2 rounded-xl text-slate-600 hover:bg-slate-100 font-semibold cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSubmittingAdjust}
+                  className="px-5 py-2 rounded-xl bg-[#0DA54F] hover:bg-[#0a8740] text-white font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  {isSubmittingAdjust ? 'Saving...' : 'Apply Adjustment'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

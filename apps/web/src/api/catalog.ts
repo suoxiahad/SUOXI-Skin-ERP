@@ -22,6 +22,20 @@ export const catalogApi = {
     description?: string;
   }) => api.post<TreatmentCategoryDto>('/catalog/categories', data),
 
+  updateCategory: (
+    id: string,
+    data: { name?: string; name_bn?: string; description?: string; is_active?: boolean }
+  ) => api.patch<TreatmentCategoryDto>(`/catalog/categories/${id}`, data),
+
+  deleteCategory: (id: string) =>
+    api.delete<{ deleted: boolean; id: string }>(`/catalog/categories/${id}`),
+
+  // Resources (Rooms & Devices)
+  getResources: (branchId?: string) =>
+    api.get<Array<{ id: string; name: string; resource_type: 'room' | 'device' | string; branch_id?: string }>>(
+      branchId ? `/resources?branchId=${encodeURIComponent(branchId)}` : '/resources'
+    ),
+
   // Treatments
   listTreatments: (params?: { categoryId?: string; activeOnly?: boolean; search?: string }) => {
     const query = new URLSearchParams();
@@ -40,12 +54,18 @@ export const catalogApi = {
   updateTreatment: (id: string, data: UpdateTreatmentServiceRequest) =>
     api.patch<TreatmentServiceDto>(`/catalog/treatments/${id}`, data),
 
+  deleteTreatment: (id: string) =>
+    api.delete<{ deleted: boolean; id: string }>(`/catalog/treatments/${id}`),
+
   // Follow-up Rules
   getFollowupRules: (serviceId: string) =>
     api.get<TreatmentFollowupRuleDto[]>(`/catalog/treatments/${serviceId}/followup-rules`),
 
   createFollowupRule: (serviceId: string, data: CreateFollowupRuleRequest) =>
     api.post<TreatmentFollowupRuleDto>(`/catalog/treatments/${serviceId}/followup-rules`, data),
+
+  deleteFollowupRule: (serviceId: string, ruleId: string) =>
+    api.delete<{ deleted: boolean; id: string }>(`/catalog/treatments/${serviceId}/followup-rules/${ruleId}`),
 
   // Guidance Library
   listGuidance: (params?: { serviceId?: string; status?: string }) => {

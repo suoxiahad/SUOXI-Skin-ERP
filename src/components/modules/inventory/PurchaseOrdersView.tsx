@@ -24,16 +24,19 @@ import {
   Boxes,
   Eye,
   Check,
+  Banknote,
+  RotateCcw,
+  X,
 } from 'lucide-react';
 import { useApp } from '../../../context/AppContext.tsx';
 import { api } from '../../../api/client.ts';
-import type { PurchaseOrder, Supplier, InventoryItem, GoodsReceivedNote } from '../../../types/index.ts';
-import { formatBDT, formatDateDhaka } from '../../../utils/format.ts';
+import type { PurchaseOrder, Supplier, InventoryItem, GoodsReceivedNote, PaymentMethod } from '../../../types/index.ts';
+import { formatBDT, formatDateDhaka, getDhakaDateOffsetISO } from '../../../utils/format.ts';
 import { TableSkeleton } from '../../common/Skeleton.tsx';
 import { EmptyState } from '../../common/EmptyState.tsx';
 
 type DateFilterPreset = 'today' | 'yesterday' | 'this_week' | 'this_month' | 'all' | 'custom';
-type ActiveTab = 'date_wise' | 'product_wise';
+type ActiveTab = 'date_wise' | 'product_wise' | 'grn_history';
 
 interface FlattenedPurchaseRow {
   uniqueKey: string;
@@ -72,16 +75,17 @@ export const formatTableNumber = (val: number | undefined | null): string => {
 };
 
 export const PurchaseOrdersView: React.FC = () => {
-  const { addToast, language, navigate } = useApp();
+  const { addToast, language, activeBranchId } = useApp();
   const isBn = language === 'bn';
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('date_wise');
   const [orders, setOrders] = useState<PurchaseOrder[]>([]);
+  const [grns, setGrns] = useState<GoodsReceivedNote[]>([]);
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [inventoryList, setInventoryList] = useState<InventoryItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
 
-  // Date Filter State (Defaults to 'all' or 'this_month' with one-click today report)
+  // Date Filter State
   const [datePreset, setDatePreset] = useState<DateFilterPreset>('all');
   const [customStartDate, setCustomStartDate] = useState<string>('');
   const [customEndDate, setCustomEndDate] = useState<string>('');
@@ -118,20 +122,40 @@ export const PurchaseOrdersView: React.FC = () => {
   >([]);
   const [isReceivingGrn, setIsReceivingGrn] = useState(false);
 
+  // Pay PO Modal State
+  const [payingPo, setPayingPo] = useState<PurchaseOrder | null>(null);
+  const [poPayAmount, setPoPayAmount] = useState('');
+  const [poPayMethod, setPoPayMethod] = useState<PaymentMethod>('bank_transfer');
+  const [poPayRef, setPoPayRef] = useState('');
+  const [poPayDate, setPoPayDate] = useState(() => getDhakaDateOffsetISO(0));
+  const [poPayNotes, setPoPayNotes] = useState('');
+  const [poRecordExpense, setPoRecordExpense] = useState(true);
+  const [isPayingPo, setIsPayingPo] = useState(false);
+
+  // Purchase Return Modal State
+  const [returningPo, setReturningPo] = useState<PurchaseOrder | null>(null);
+  const [returnReason, setReturnReason] = useState('');
+  const [returnQtyMap, setReturnQtyMap] = useState<Record<string, number>>({});
+  const [isSubmittingReturn, setIsSubmittingReturn] = useState(false);
+
   // View PO details modal
   const [viewingPo, setViewingPo] = useState<PurchaseOrder | null>(null);
 
   const fetchData = async () => {
     setIsLoading(true);
     try {
-      const [pos, sups, invs] = await Promise.all([
+      const [pos, sups, invs, grnList] = await Promise.all([
         api.inventory.listPurchases(),
         api.inventory.listSuppliers(),
-        api.inventory.list(),
+        api.inventory.list({
+          branchId: activeBranchId && activeBranchId !== 'all' ? activeBranchId : undefined,
+        }),
+        api.inventory.listGrns().catch(() => [] as GoodsReceivedNote[]),
       ]);
       setOrders(pos);
       setSuppliers(sups);
-      setInventoryList(invs);
+      setInventoryList(invs.filter((it) => it.isActive !== false));
+      setGrns(grnList);
       if (sups.length > 0 && !selectedSupplierId) {
         setSelectedSupplierId(sups[0].id);
       }
@@ -148,7 +172,7 @@ export const PurchaseOrdersView: React.FC = () => {
 
   useEffect(() => {
     fetchData();
-  }, []);
+  }, [activeBranchId]);
 
   // Date calculation helpers (Dhaka Asia timezone aware)
   const now = new Date();
@@ -191,8 +215,7 @@ export const PurchaseOrdersView: React.FC = () => {
             linePaid = 0;
             lineDue = itemTotal;
           } else {
-            // Partial
-            const paidRatio = po.totalBDT > 0 ? (po.paidBDT || 0) / po.totalBDT : 0.8;
+            const paidRatio = po.totalBDT > 0 ? Math.min(1, Math.max(0, (po.paidBDT || 0) / po.totalBDT)) : 0;
             linePaid = Math.round(itemTotal * paidRatio);
             lineDue = Math.max(0, itemTotal - linePaid);
           }
@@ -461,6 +484,7 @@ export const PurchaseOrdersView: React.FC = () => {
       const created = await api.inventory.createPurchase({
         supplierId: selectedSupplierId,
         expectedDeliveryDate: delivery,
+        invoiceNo: invoiceNumberInput.trim() || undefined,
         items: poLineItems.map((item) => ({
           itemId: item.itemId,
           orderedQty: item.orderedQty,
@@ -468,12 +492,6 @@ export const PurchaseOrdersView: React.FC = () => {
         })),
         notes: poNotes.trim() || undefined,
       });
-
-      // Augment created with custom invoice number if provided
-      if (invoiceNumberInput.trim()) {
-        created.invoiceNo = invoiceNumberInput.trim();
-        created.poNumber = invoiceNumberInput.trim();
-      }
 
       setOrders([created, ...orders]);
       addToast({
@@ -529,6 +547,7 @@ export const PurchaseOrdersView: React.FC = () => {
       });
 
       setOrders((prev) => prev.map((p) => (p.id === res.po.id ? res.po : p)));
+      setGrns((prev) => [res.grn, ...prev]);
       addToast({
         type: 'success',
         title: isBn ? 'পণ্য সফলভাবে রিসিভ হয়েছে (GRN)' : 'Goods Received & Stock Incremented',
@@ -543,6 +562,97 @@ export const PurchaseOrdersView: React.FC = () => {
       });
     } finally {
       setIsReceivingGrn(false);
+    }
+  };
+
+  const openPayPoModal = (po: PurchaseOrder) => {
+    const due = po.dueBDT ?? Math.max(0, po.totalBDT - (po.paidBDT || 0));
+    setPayingPo(po);
+    setPoPayAmount(due > 0 ? String(due) : '');
+    setPoPayMethod('bank_transfer');
+    setPoPayRef('');
+    setPoPayDate(getDhakaDateOffsetISO(0));
+    setPoPayNotes('');
+    setPoRecordExpense(true);
+  };
+
+  const handlePayPoSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!payingPo) return;
+    const amt = Number(poPayAmount);
+    if (!Number.isFinite(amt) || amt <= 0) {
+      addToast({ type: 'error', title: 'Invalid Amount', description: 'Enter a positive payment amount.' });
+      return;
+    }
+    setIsPayingPo(true);
+    try {
+      const res = await api.inventory.payPurchase(payingPo.id, {
+        amountBDT: amt,
+        method: poPayMethod,
+        transactionRef: poPayRef.trim() || undefined,
+        paidDate: poPayDate,
+        notes: poPayNotes.trim() || undefined,
+        branchId: activeBranchId && activeBranchId !== 'all' ? activeBranchId : undefined,
+        recordExpense: poRecordExpense,
+      });
+      setOrders((prev) => prev.map((p) => (p.id === res.po.id ? res.po : p)));
+      addToast({
+        type: 'success',
+        title: isBn ? 'PO পেমেন্ট সম্পন্ন' : 'PO Payment Settled',
+        description: `${formatBDT(amt)} recorded for ${res.po.invoiceNo || res.po.poNumber}.`,
+      });
+      setPayingPo(null);
+    } catch (err: unknown) {
+      addToast({ type: 'error', title: 'Payment Failed', description: (err as Error).message });
+    } finally {
+      setIsPayingPo(false);
+    }
+  };
+
+  const openReturnModal = (po: PurchaseOrder) => {
+    setReturningPo(po);
+    setReturnReason('');
+    const initMap: Record<string, number> = {};
+    po.items.forEach((it) => {
+      initMap[it.itemId] = 0;
+    });
+    setReturnQtyMap(initMap);
+  };
+
+  const handleReturnSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!returningPo) return;
+    const itemsToReturn = Object.entries(returnQtyMap)
+      .filter(([, qty]) => qty > 0)
+      .map(([itemId, returnQty]) => ({ itemId, returnQty }));
+
+    if (itemsToReturn.length === 0) {
+      addToast({ type: 'error', title: 'No Return Qty', description: 'Specify at least 1 unit to return.' });
+      return;
+    }
+    if (!returnReason.trim()) {
+      addToast({ type: 'error', title: 'Reason Required', description: 'Provide a reason for the purchase return.' });
+      return;
+    }
+
+    setIsSubmittingReturn(true);
+    try {
+      const res = await api.inventory.returnPurchase(returningPo.id, {
+        reason: returnReason.trim(),
+        items: itemsToReturn,
+      });
+      setOrders((prev) => prev.map((p) => (p.id === res.po.id ? res.po : p)));
+      addToast({
+        type: 'success',
+        title: isBn ? 'পারচেজ রিটার্ন সম্পন্ন' : 'Purchase Return Processed',
+        description: `${res.purchaseReturn.returnNumber} recorded (${formatBDT(res.purchaseReturn.totalReturnBDT)}).`,
+      });
+      setReturningPo(null);
+      void fetchData();
+    } catch (err: unknown) {
+      addToast({ type: 'error', title: 'Return Failed', description: (err as Error).message });
+    } finally {
+      setIsSubmittingReturn(false);
     }
   };
 
@@ -697,6 +807,18 @@ export const PurchaseOrdersView: React.FC = () => {
           >
             <Package className="w-4 h-4" />
             <span>Product Wise Report</span>
+          </button>
+
+          <button
+            onClick={() => setActiveTab('grn_history')}
+            className={`flex-1 sm:flex-none px-5 py-2.5 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-2 cursor-pointer ${
+              activeTab === 'grn_history'
+                ? 'bg-[#0DA54F] text-white shadow-xs'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/70'
+            }`}
+          >
+            <PackageCheck className="w-4 h-4" />
+            <span>GRN History ({grns.length})</span>
           </button>
         </div>
 
@@ -969,15 +1091,44 @@ export const PurchaseOrdersView: React.FC = () => {
                           {isFirst && (
                             <td
                               rowSpan={group.items.length}
-                              className="py-2.5 px-3 text-center align-middle border border-slate-300 bg-white no-print"
+                              className="py-2.5 px-2 text-center align-middle border border-slate-300 bg-white no-print whitespace-nowrap"
                             >
-                              <button
-                                onClick={() => setViewingPo(group.rawPo)}
-                                className="p-1.5 text-slate-400 hover:text-slate-800 hover:bg-slate-100 rounded transition-colors inline-flex items-center justify-center cursor-pointer"
-                                title="View PO Details"
-                              >
-                                <Eye className="w-3.5 h-3.5" />
-                              </button>
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  onClick={() => setViewingPo(group.rawPo)}
+                                  className="p-1.5 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded transition-colors cursor-pointer"
+                                  title="View PO Details"
+                                >
+                                  <Eye className="w-3.5 h-3.5" />
+                                </button>
+                                {group.rawPo.status !== 'received' && (
+                                  <button
+                                    onClick={() => openGrnModal(group.rawPo)}
+                                    className="p-1.5 text-[#0DA54F] hover:bg-emerald-50 rounded transition-colors cursor-pointer"
+                                    title="Receive GRN"
+                                  >
+                                    <PackageCheck className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                                {(group.rawPo.dueBDT ?? Math.max(0, group.rawPo.totalBDT - (group.rawPo.paidBDT || 0))) > 0 && (
+                                  <button
+                                    onClick={() => openPayPoModal(group.rawPo)}
+                                    className="p-1.5 text-blue-600 hover:bg-blue-50 rounded transition-colors cursor-pointer"
+                                    title="Record PO Payment"
+                                  >
+                                    <Banknote className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                                {(group.rawPo.status === 'received' || group.rawPo.status === 'partially_received') && (
+                                  <button
+                                    onClick={() => openReturnModal(group.rawPo)}
+                                    className="p-1.5 text-amber-600 hover:bg-amber-50 rounded transition-colors cursor-pointer"
+                                    title="Purchase Return"
+                                  >
+                                    <RotateCcw className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                              </div>
                             </td>
                           )}
                         </tr>
@@ -1138,6 +1289,71 @@ export const PurchaseOrdersView: React.FC = () => {
                     <td className="border border-slate-300 no-print"></td>
                   </tr>
                 </tfoot>
+              </table>
+            )}
+          </div>
+        )}
+
+        {/* Tab 3: GRN History */}
+        {activeTab === 'grn_history' && (
+          <div className="overflow-x-auto">
+            {isLoading ? (
+              <div className="p-5">
+                <TableSkeleton cols={7} rows={5} />
+              </div>
+            ) : grns.length === 0 ? (
+              <div className="p-10 text-center space-y-2">
+                <PackageCheck className="w-10 h-10 text-slate-300 mx-auto" />
+                <h3 className="text-sm font-bold text-slate-800">No Goods Received Notes Yet</h3>
+                <p className="text-xs text-slate-500">
+                  Receive a pending Purchase Order to generate a batch-tracked GRN entry.
+                </p>
+              </div>
+            ) : (
+              <table className="w-full text-left text-xs border-collapse border border-slate-300">
+                <thead className="bg-slate-100 text-slate-800 font-bold border-b border-slate-300">
+                  <tr>
+                    <th className="py-3 px-3.5 border border-slate-300">GRN #</th>
+                    <th className="py-3 px-3.5 border border-slate-300">PO / Invoice</th>
+                    <th className="py-3 px-3.5 border border-slate-300">Supplier</th>
+                    <th className="py-3 px-3.5 border border-slate-300">Received Date</th>
+                    <th className="py-3 px-3.5 border border-slate-300">Received By</th>
+                    <th className="py-3 px-3.5 border border-slate-300">Batches & Items</th>
+                    <th className="py-3 px-3.5 text-right border border-slate-300">Total Cost</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {grns.map((grn) => (
+                    <tr key={grn.id} className="hover:bg-slate-50">
+                      <td className="py-2.5 px-3.5 font-mono font-bold text-slate-900 border border-slate-300">
+                        {grn.grnNumber}
+                      </td>
+                      <td className="py-2.5 px-3.5 font-mono text-slate-700 border border-slate-300">
+                        {grn.invoiceRefNumber || grn.poNumber || '—'}
+                      </td>
+                      <td className="py-2.5 px-3.5 font-semibold text-slate-800 border border-slate-300">
+                        {grn.supplierName}
+                      </td>
+                      <td className="py-2.5 px-3.5 text-slate-600 border border-slate-300 whitespace-nowrap">
+                        {formatDateDhaka(grn.receivedDate)}
+                      </td>
+                      <td className="py-2.5 px-3.5 text-slate-600 border border-slate-300">
+                        {grn.receivedBy}
+                      </td>
+                      <td className="py-2.5 px-3.5 border border-slate-300 space-y-0.5">
+                        {(grn.items || []).map((gi, idx) => (
+                          <div key={idx} className="text-[11px] text-slate-700">
+                            <span className="font-semibold">{gi.itemName}</span> — {gi.receivedQty} units (Lot{' '}
+                            <span className="font-mono">{gi.batchNumber}</span>, Exp {formatDateDhaka(gi.expiryDate)})
+                          </div>
+                        ))}
+                      </td>
+                      <td className="py-2.5 px-3.5 text-right font-mono font-bold text-[#0DA54F] border border-slate-300">
+                        {formatBDT(grn.totalCostBDT)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
               </table>
             )}
           </div>
@@ -1607,23 +1823,53 @@ export const PurchaseOrdersView: React.FC = () => {
                 </div>
               </div>
 
-              <div className="pt-2 flex justify-between items-center">
-                {viewingPo.status !== 'received' ? (
-                  <button
-                    onClick={() => {
-                      setViewingPo(null);
-                      openGrnModal(viewingPo);
-                    }}
-                    className="px-3 py-1.5 rounded-lg bg-[#0DA54F] text-white font-semibold text-xs flex items-center gap-1 cursor-pointer"
-                  >
-                    <PackageCheck className="w-3.5 h-3.5" />
-                    <span>{isBn ? 'চালান গ্রহণ করুন (GRN)' : 'Receive GRN'}</span>
-                  </button>
-                ) : (
-                  <span className="text-[11px] font-bold text-emerald-700 bg-emerald-50 px-2 py-1 rounded-md border border-emerald-200">
-                    ✓ Goods Received (GRN Complete)
-                  </span>
-                )}
+              <div className="pt-2 flex flex-wrap justify-between items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
+                  {viewingPo.status !== 'received' ? (
+                    <button
+                      onClick={() => {
+                        setViewingPo(null);
+                        openGrnModal(viewingPo);
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-[#0DA54F] text-white font-semibold text-xs flex items-center gap-1 cursor-pointer"
+                    >
+                      <PackageCheck className="w-3.5 h-3.5" />
+                      <span>{isBn ? 'চালান গ্রহণ করুন (GRN)' : 'Receive GRN'}</span>
+                    </button>
+                  ) : (
+                    <span className="text-[11px] font-bold text-emerald-700 bg-emerald-50 px-2 py-1 rounded-md border border-emerald-200">
+                      ✓ Goods Received (GRN Complete)
+                    </span>
+                  )}
+
+                  {(viewingPo.dueBDT ?? Math.max(0, viewingPo.totalBDT - (viewingPo.paidBDT || 0))) > 0 && (
+                    <button
+                      onClick={() => {
+                        const target = viewingPo;
+                        setViewingPo(null);
+                        openPayPoModal(target);
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-blue-600 text-white font-semibold text-xs flex items-center gap-1 cursor-pointer"
+                    >
+                      <Banknote className="w-3.5 h-3.5" />
+                      <span>Settle Payment</span>
+                    </button>
+                  )}
+
+                  {(viewingPo.status === 'received' || viewingPo.status === 'partially_received') && (
+                    <button
+                      onClick={() => {
+                        const target = viewingPo;
+                        setViewingPo(null);
+                        openReturnModal(target);
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-amber-100 text-amber-800 font-semibold text-xs flex items-center gap-1 cursor-pointer"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Return to Supplier</span>
+                    </button>
+                  )}
+                </div>
 
                 <button
                   onClick={() => setViewingPo(null)}
@@ -1633,6 +1879,209 @@ export const PurchaseOrdersView: React.FC = () => {
                 </button>
               </div>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Pay PO Settlement Modal */}
+      {payingPo && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40 backdrop-blur-xs">
+          <div className="bg-white rounded-2xl max-w-md w-full border border-slate-200 shadow-xl overflow-hidden">
+            <div className="p-4 border-b border-slate-100 flex items-center justify-between bg-slate-50">
+              <div>
+                <h3 className="font-bold text-sm text-slate-900">
+                  Settle PO #{payingPo.invoiceNo || payingPo.poNumber}
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  {payingPo.supplierName} • Due:{' '}
+                  <strong className="font-mono text-rose-700">
+                    {formatBDT(payingPo.dueBDT ?? Math.max(0, payingPo.totalBDT - (payingPo.paidBDT || 0)))}
+                  </strong>
+                </p>
+              </div>
+              <button onClick={() => setPayingPo(null)} className="text-slate-400 hover:text-slate-600 cursor-pointer">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handlePayPoSubmit} className="p-5 space-y-3.5 text-xs">
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <label className="font-semibold text-slate-700">Amount (BDT) *</label>
+                  <input
+                    type="number"
+                    min="1"
+                    step="0.01"
+                    required
+                    value={poPayAmount}
+                    onChange={(e) => setPoPayAmount(e.target.value)}
+                    className="w-full p-2 border border-slate-200 rounded-lg font-mono font-bold"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="font-semibold text-slate-700">Method *</label>
+                  <select
+                    value={poPayMethod}
+                    onChange={(e) => setPoPayMethod(e.target.value as PaymentMethod)}
+                    className="w-full p-2 border border-slate-200 rounded-lg bg-white"
+                  >
+                    <option value="bank_transfer">Bank Transfer / EFT</option>
+                    <option value="cash">Cash</option>
+                    <option value="bkash">bKash</option>
+                    <option value="nagad">Nagad</option>
+                    <option value="card">Card</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <label className="font-semibold text-slate-700">Payment Date *</label>
+                  <input
+                    type="date"
+                    required
+                    value={poPayDate}
+                    onChange={(e) => setPoPayDate(e.target.value)}
+                    className="w-full p-2 border border-slate-200 rounded-lg font-mono"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="font-semibold text-slate-700">Trx Reference</label>
+                  <input
+                    type="text"
+                    placeholder="e.g. TXN-8821"
+                    value={poPayRef}
+                    onChange={(e) => setPoPayRef(e.target.value)}
+                    className="w-full p-2 border border-slate-200 rounded-lg font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-semibold text-slate-700">Notes</label>
+                <input
+                  type="text"
+                  placeholder="Optional payment note"
+                  value={poPayNotes}
+                  onChange={(e) => setPoPayNotes(e.target.value)}
+                  className="w-full p-2 border border-slate-200 rounded-lg"
+                />
+              </div>
+
+              <label className="flex items-center gap-2 p-2.5 rounded-lg bg-emerald-50/70 border border-emerald-200 text-emerald-900 font-medium cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={poRecordExpense}
+                  onChange={(e) => setPoRecordExpense(e.target.checked)}
+                  className="rounded border-emerald-400 text-[#0DA54F]"
+                />
+                <span>Post payment to Clinic Expenses ledger</span>
+              </label>
+
+              <div className="pt-2 border-t border-slate-100 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPayingPo(null)}
+                  className="px-4 py-2 rounded-xl text-slate-600 hover:bg-slate-100 font-semibold cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isPayingPo}
+                  className="px-5 py-2 rounded-xl bg-[#0DA54F] hover:bg-[#0a8740] text-white font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  {isPayingPo ? 'Settling...' : 'Confirm Payment'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Purchase Return Modal */}
+      {returningPo && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40 backdrop-blur-xs">
+          <div className="bg-white rounded-2xl max-w-lg w-full border border-slate-200 shadow-xl overflow-hidden">
+            <div className="p-4 border-b border-slate-100 flex items-center justify-between bg-amber-50/70">
+              <div>
+                <h3 className="font-bold text-sm text-slate-900">
+                  Purchase Return — {returningPo.invoiceNo || returningPo.poNumber}
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  {returningPo.supplierName} • Deducts stock & updates supplier credit
+                </p>
+              </div>
+              <button onClick={() => setReturningPo(null)} className="text-slate-400 hover:text-slate-600 cursor-pointer">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleReturnSubmit} className="p-5 space-y-4 text-xs">
+              <div className="border border-slate-200 rounded-xl overflow-hidden">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 text-slate-500 text-[10px] uppercase font-semibold">
+                    <tr>
+                      <th className="py-2 px-3">Item</th>
+                      <th className="py-2 px-3 text-center">Rcvd</th>
+                      <th className="py-2 px-3 text-center">Return Qty</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {returningPo.items.map((it) => (
+                      <tr key={it.itemId}>
+                        <td className="py-2 px-3 font-semibold text-slate-800">{it.itemName}</td>
+                        <td className="py-2 px-3 text-center font-mono">{it.receivedQty}</td>
+                        <td className="py-2 px-3 text-center">
+                          <input
+                            type="number"
+                            min={0}
+                            max={it.receivedQty}
+                            value={returnQtyMap[it.itemId] ?? 0}
+                            onChange={(e) =>
+                              setReturnQtyMap((prev) => ({
+                                ...prev,
+                                [it.itemId]: Math.max(0, Math.min(it.receivedQty, parseInt(e.target.value, 10) || 0)),
+                              }))
+                            }
+                            className="w-16 p-1 border border-slate-200 rounded text-center font-mono font-bold"
+                          />
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-semibold text-slate-700">Return Reason *</label>
+                <input
+                  type="text"
+                  required
+                  placeholder="e.g. Damaged packaging / short expiry delivered"
+                  value={returnReason}
+                  onChange={(e) => setReturnReason(e.target.value)}
+                  className="w-full p-2 border border-slate-200 rounded-lg"
+                />
+              </div>
+
+              <div className="pt-2 border-t border-slate-100 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setReturningPo(null)}
+                  className="px-4 py-2 rounded-xl text-slate-600 hover:bg-slate-100 font-semibold cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSubmittingReturn}
+                  className="px-5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  {isSubmittingReturn ? 'Processing...' : 'Confirm Return'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

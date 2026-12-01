@@ -1052,6 +1052,26 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
     }
   });
 
+  router.patch('/api/v1/packages/master/:id', packagesMasterCreateGuard, async (req, res) => {
+    try {
+      const updated = await pgBillingPackageRepo.updateMasterPackage(String(req.params.id), req.body || {});
+      if (!updated) return sendPgError(res, 404, 'NOT_FOUND', 'Master package not found');
+      return sendPgSuccess(res, updated);
+    } catch (err) {
+      return handlePgRouteError(res, err, 'Failed to update master package');
+    }
+  });
+
+  router.delete('/api/v1/packages/master/:id', packagesMasterCreateGuard, async (req, res) => {
+    try {
+      const removed = await pgBillingPackageRepo.deleteMasterPackage(String(req.params.id));
+      if (!removed) return sendPgError(res, 404, 'NOT_FOUND', 'Master package not found');
+      return sendPgSuccess(res, removed);
+    } catch (err) {
+      return handlePgRouteError(res, err, 'Failed to delete master package');
+    }
+  });
+
   router.get('/api/v1/packages/deductions', async (req, res) => {
     try {
       const list = await pgBillingPackageRepo.listPackageDeductions(req.query.packageId as string);
@@ -1165,6 +1185,8 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
               quantity: z.number().min(1),
               unitPriceBDT: z.number().min(0),
               discountBDT: z.number().min(0).default(0),
+              itemType: z.enum(['procedure', 'package', 'product']).optional(),
+              inventoryItemId: z.string().optional(),
             })
           )
           .min(1, 'Invoice must contain at least one item'),
@@ -1270,6 +1292,95 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
       return sendPgSuccess(res, created, {}, 201);
     } catch (err) {
       return handlePgRouteError(res, err, 'Failed to submit daily closing report');
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // 8. Clinic Operational Expenses Ledger
+  // ---------------------------------------------------------------------------
+  const expenseReadGuard = requireAnyPermission(
+    ['billing:read', 'billing:*', 'invoices:read', 'reports:read', 'daily_closing:*'],
+    deps.getCurrentUser
+  );
+  const expenseWriteGuard = requireAnyPermission(
+    ['billing:create', 'billing:*', 'daily_closing:*', 'reports:*'],
+    deps.getCurrentUser
+  );
+
+  router.get('/api/v1/expenses', expenseReadGuard, async (req, res) => {
+    try {
+      const actor = deps.getCurrentUser();
+      const scope = await resolveAuthorizedBranchScope(actor, req.query.branchId as string);
+      if (!scope.allowed) {
+        return sendPgError(res, 403, 'FORBIDDEN', 'Branch access denied');
+      }
+      const list = await pgBillingPackageRepo.listExpenses({
+        branchId: scope.branchId,
+        category: req.query.category as string | undefined,
+        fromDate: req.query.fromDate as string | undefined,
+        toDate: req.query.toDate as string | undefined,
+      });
+      return sendPgSuccess(res, list, { total: list.length });
+    } catch (err) {
+      return handlePgRouteError(res, err, 'Failed to load clinic expenses');
+    }
+  });
+
+  router.post('/api/v1/expenses', expenseWriteGuard, async (req, res) => {
+    try {
+      const actor = deps.getCurrentUser();
+      const schema = z.object({
+        branchId: z.string().optional(),
+        category: z.enum([
+          'Rent & Utilities',
+          'Staff Salary & Allowance',
+          'Clinical Supplies & Consumables',
+          'Equipment & Maintenance',
+          'Marketing & Ads',
+          'Petty Cash & Misc',
+        ]),
+        title: z.string().trim().min(2, 'Expense title is required').max(255),
+        amountBDT: z.number().positive('Expense amount must be greater than zero'),
+        paymentMethod: z.enum(['cash', 'card', 'bkash', 'nagad', 'bank_transfer']).default('cash'),
+        expenseDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Valid YYYY-MM-DD expense date required'),
+        referenceNo: z.string().max(120).optional(),
+        notes: z.string().max(1000).optional(),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        return sendPgError(res, 400, 'VALIDATION_ERROR', 'Invalid expense payload', parsed.error.format());
+      }
+      const targetBranchId = parsed.data.branchId || actor.branchId;
+      if (targetBranchId && !(await canUserAccessBranch(actor, targetBranchId))) {
+        return sendPgError(res, 403, 'FORBIDDEN', 'Cannot record expense in unauthorized branch');
+      }
+      const created = await pgBillingPackageRepo.createExpense(
+        { ...parsed.data, branchId: targetBranchId },
+        actor,
+        extractClientIp(req.headers)
+      );
+      return sendPgSuccess(res, created, {}, 201);
+    } catch (err) {
+      return handlePgRouteError(res, err, 'Failed to record expense');
+    }
+  });
+
+  router.delete('/api/v1/expenses/:id', expenseWriteGuard, async (req, res) => {
+    try {
+      const actor = deps.getCurrentUser();
+      const existing = await pgBillingPackageRepo.listExpenses({});
+      const found = existing.find((e) => e.id === String(req.params.id));
+      if (found && !(await canUserAccessBranch(actor, found.branchId))) {
+        return sendPgError(res, 403, 'FORBIDDEN', 'Cannot delete expense in unauthorized branch');
+      }
+      const result = await pgBillingPackageRepo.deleteExpense(
+        String(req.params.id),
+        actor,
+        extractClientIp(req.headers)
+      );
+      return sendPgSuccess(res, result);
+    } catch (err) {
+      return handlePgRouteError(res, err, 'Failed to delete expense');
     }
   });
 

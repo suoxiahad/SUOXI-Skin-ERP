@@ -47,7 +47,8 @@ export const MedicalDocumentsView: React.FC = () => {
   const [uploadCategory, setUploadCategory] = useState<
     'Before-After Photos' | 'Informed Consent' | 'Lab & Biopsy' | 'Patch Test'
   >('Before-After Photos');
-  const [uploadProcedure, setUploadProcedure] = useState('HydraFacial MD');
+  const [uploadProcedure, setUploadProcedure] = useState('');
+  const [liveTreatments, setLiveTreatments] = useState<Array<{ id: string; name: string }>>([]);
   const [uploadNotes, setUploadNotes] = useState('');
   const [uploadSigned, setUploadSigned] = useState(true);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -55,18 +56,26 @@ export const MedicalDocumentsView: React.FC = () => {
   // Before-After interactive comparison slider position (0-100%)
   const [comparisonSliderPos, setComparisonSliderPos] = useState<number>(50);
 
-  // Fetch documents & patients
+  // Fetch documents, patients & active treatments
   useEffect(() => {
     let isMounted = true;
     setIsLoading(true);
 
-    Promise.all([api.medicalDocuments.list(), api.patients.list()])
-      .then(([docData, ptData]) => {
+    Promise.all([
+      api.medicalDocuments.list(),
+      api.patients.list(),
+      api.catalog.listTreatments({ activeOnly: true }).catch(() => []),
+    ])
+      .then(([docData, ptData, trData]) => {
         if (isMounted) {
           setDocuments(docData || []);
           setPatients(ptData || []);
+          setLiveTreatments(trData || []);
           if (ptData && ptData.length > 0) {
             setUploadPatientId(ptData[0].id);
+          }
+          if (trData && trData.length > 0) {
+            setUploadProcedure(trData[0].name);
           }
         }
       })
@@ -636,6 +645,26 @@ export const MedicalDocumentsView: React.FC = () => {
                 <label className="block font-bold text-slate-700 mb-1">
                   {isBn ? 'সম্পর্কিত প্রসিডিউর' : 'Associated Aesthetic Procedure'}
                 </label>
+                {liveTreatments.length > 0 && (
+                  <select
+                    value={liveTreatments.some((t) => t.name === uploadProcedure) ? uploadProcedure : '__custom__'}
+                    onChange={(e) => {
+                      if (e.target.value !== '__custom__') {
+                        setUploadProcedure(e.target.value);
+                      }
+                    }}
+                    className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-lg text-slate-800 mb-1.5"
+                  >
+                    {liveTreatments.map((t) => (
+                      <option key={t.id} value={t.name}>
+                        {t.name}
+                      </option>
+                    ))}
+                    <option value="__custom__">
+                      {isBn ? 'অন্যান্য / কাস্টম প্রসিডিউর লিখুন...' : 'Other / Enter custom procedure...'}
+                    </option>
+                  </select>
+                )}
                 <input
                   type="text"
                   value={uploadProcedure}

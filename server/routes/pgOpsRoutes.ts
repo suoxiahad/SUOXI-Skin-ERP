@@ -214,9 +214,14 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.get('/api/v1/inventory/adjustments', async (_req, res) => {
+  router.get('/api/v1/inventory/adjustments', async (req, res) => {
     try {
-      const list = await pgInventoryRepo.listAdjustments();
+      const actor = deps.getCurrentUser();
+      const scope = await resolveAuthorizedBranchScope(actor, req.query.branchId as string | undefined);
+      if (!scope.allowed) {
+        return sendPgError(res, 403, 'FORBIDDEN', 'Branch access denied');
+      }
+      const list = await pgInventoryRepo.listAdjustments(200, scope.branchId);
       return sendPgSuccess(res, list, { total: list.length });
     } catch (err) {
       return handlePgRouteError(res, err, 'Failed to load stock adjustments');
@@ -289,6 +294,83 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
+  router.patch('/api/v1/inventory/suppliers/:id', suppliersManageGuard, async (req, res) => {
+    const schema = z.object({
+      name: z.string().min(2).optional(),
+      contactPerson: z.string().min(2).optional(),
+      phone: z.string().min(6).optional(),
+      email: z.string().email().optional(),
+      address: z.string().min(3).optional(),
+      brandsSupplied: z.array(z.string()).optional(),
+      paymentTerms: z.enum(['Net 15', 'Net 30', 'Cash on Delivery', 'Advance']).optional(),
+      isActive: z.boolean().optional(),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      return sendPgError(res, 400, 'VALIDATION_ERROR', 'Invalid supplier update payload', parsed.error.format());
+    }
+    try {
+      const updated = await pgInventoryRepo.updateSupplier(
+        param(req.params.id),
+        parsed.data,
+        deps.getCurrentUser(),
+        extractClientIp(req.headers, req.ip)
+      );
+      if (!updated) return sendPgError(res, 404, 'NOT_FOUND', 'Supplier not found');
+      return sendPgSuccess(res, updated);
+    } catch (err) {
+      return handlePgRouteError(res, err, 'Failed to update supplier');
+    }
+  });
+
+  router.get('/api/v1/inventory/supplier-payments', async (req, res) => {
+    try {
+      const supplierId = req.query.supplierId ? String(req.query.supplierId) : undefined;
+      const list = await pgInventoryRepo.listSupplierPayments(supplierId);
+      return sendPgSuccess(res, list, { total: list.length });
+    } catch (err) {
+      return handlePgRouteError(res, err, 'Failed to load supplier payments');
+    }
+  });
+
+  router.post(
+    '/api/v1/inventory/suppliers/:id/payments',
+    suppliersManageGuard,
+    deps.checkIdempotency,
+    async (req, res) => {
+      const schema = z.object({
+        amountBDT: z.number().positive(),
+        method: z.enum(['cash', 'card', 'bkash', 'nagad', 'bank_transfer']).default('bank_transfer'),
+        transactionRef: z.string().optional(),
+        paidDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+        notes: z.string().optional(),
+        branchId: z.string().optional(),
+        recordExpense: z.boolean().default(true),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        return sendPgError(res, 400, 'VALIDATION_ERROR', 'Invalid supplier payment payload', parsed.error.format());
+      }
+      try {
+        const actor = deps.getCurrentUser();
+        const targetBranchId = parsed.data.branchId || actor.branchId;
+        if (targetBranchId && !(await canUserAccessBranch(actor, targetBranchId))) {
+          return sendPgError(res, 403, 'FORBIDDEN', 'Unauthorized branch for supplier payment');
+        }
+        const result = await pgInventoryRepo.recordSupplierPayment(
+          param(req.params.id),
+          { ...parsed.data, branchId: targetBranchId },
+          actor,
+          extractClientIp(req.headers, req.ip)
+        );
+        deps.saveIdempotency(req.headers['idempotency-key'] as string | undefined, 201, { data: result });
+        return sendPgSuccess(res, result, {}, 201);
+      } catch (err) {
+        return handlePgRouteError(res, err, 'Failed to record supplier payment');
+      }
+    }
+  );
+
   router.get('/api/v1/inventory/purchases', async (_req, res) => {
     try {
       const list = await pgInventoryRepo.listPurchaseOrders();
@@ -302,6 +384,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     const schema = z.object({
       supplierId: z.string(),
       expectedDeliveryDate: z.string(),
+      invoiceNo: z.string().optional(),
       items: z
         .array(
           z.object({
@@ -330,6 +413,84 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
       return handlePgRouteError(res, err, 'Failed to create purchase order');
     }
   });
+
+  router.post(
+    '/api/v1/inventory/purchases/:id/payments',
+    purchaseOrdersManageGuard,
+    deps.checkIdempotency,
+    async (req, res) => {
+      const schema = z.object({
+        amountBDT: z.number().positive(),
+        method: z.enum(['cash', 'card', 'bkash', 'nagad', 'bank_transfer']).default('bank_transfer'),
+        transactionRef: z.string().optional(),
+        paidDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+        notes: z.string().optional(),
+        branchId: z.string().optional(),
+        recordExpense: z.boolean().default(true),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        return sendPgError(res, 400, 'VALIDATION_ERROR', 'Invalid PO payment payload', parsed.error.format());
+      }
+      try {
+        const actor = deps.getCurrentUser();
+        const targetBranchId = parsed.data.branchId || actor.branchId;
+        if (targetBranchId && !(await canUserAccessBranch(actor, targetBranchId))) {
+          return sendPgError(res, 403, 'FORBIDDEN', 'Unauthorized branch for PO payment');
+        }
+        const poList = await pgInventoryRepo.listPurchaseOrders();
+        const foundPo = poList.find((p) => p.id === param(req.params.id));
+        if (!foundPo) {
+          return sendPgError(res, 404, 'NOT_FOUND', 'Purchase order not found');
+        }
+        const result = await pgInventoryRepo.recordSupplierPayment(
+          foundPo.supplierId,
+          { ...parsed.data, branchId: targetBranchId, purchaseOrderId: foundPo.id },
+          actor,
+          extractClientIp(req.headers, req.ip)
+        );
+        deps.saveIdempotency(req.headers['idempotency-key'] as string | undefined, 201, { data: result });
+        return sendPgSuccess(res, result, {}, 201);
+      } catch (err) {
+        return handlePgRouteError(res, err, 'Failed to record PO payment');
+      }
+    }
+  );
+
+  router.post(
+    '/api/v1/inventory/purchases/:id/return',
+    purchaseOrdersManageGuard,
+    deps.checkIdempotency,
+    async (req, res) => {
+      const schema = z.object({
+        reason: z.string().min(3),
+        items: z
+          .array(
+            z.object({
+              itemId: z.string().min(1),
+              returnQty: z.number().int().positive(),
+            })
+          )
+          .min(1),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        return sendPgError(res, 400, 'VALIDATION_ERROR', 'Invalid purchase return payload', parsed.error.format());
+      }
+      try {
+        const result = await pgInventoryRepo.recordPurchaseReturn(
+          param(req.params.id),
+          parsed.data,
+          deps.getCurrentUser(),
+          extractClientIp(req.headers, req.ip)
+        );
+        deps.saveIdempotency(req.headers['idempotency-key'] as string | undefined, 201, { data: result });
+        return sendPgSuccess(res, result, {}, 201);
+      } catch (err) {
+        return handlePgRouteError(res, err, 'Failed to record purchase return');
+      }
+    }
+  );
 
   router.post('/api/v1/inventory/purchases/:id/receive', purchaseOrdersManageGuard, async (req, res) => {
     const schema = z.object({

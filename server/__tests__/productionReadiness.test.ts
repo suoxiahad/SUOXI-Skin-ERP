@@ -66,7 +66,6 @@ import {
 } from '../db/createAdmin.ts';
 import { pgOpsSettingsRepo } from '../repositories/pgOpsSettingsRepo.ts';
 import { pgOrgRepo } from '../repositories/pgOrgRepo.ts';
-import { pgPatientClinicalRepo } from '../repositories/pgPatientClinicalRepo.ts';
 import {
   pgCompletePortalSetup,
   pgProvisionPortalAccount,
@@ -276,9 +275,9 @@ async function main() {
   setPgPoolOverride(createPGlitePool(pgDb));
 
   // 1. Clean-database migrations + idempotency + checksum verification
-  await test('1. Clean PostgreSQL migrations (0001 -> 0006) & idempotency', async () => {
+  await test('1. Clean PostgreSQL migrations (0001 -> 0008) & idempotency', async () => {
     const first = await runPgMigrations({ silent: true, useAdvisoryLock: false });
-    assert.equal(first.applied.length, 6, `Expected 6 migrations applied, got ${first.applied.join(',')}`);
+    assert.equal(first.applied.length, 8, `Expected 8 migrations applied, got ${first.applied.join(',')}`);
     assert.deepEqual(first.applied, [
       '0001_initial_schema.sql',
       '0002_referrals_and_ops_columns.sql',
@@ -286,11 +285,13 @@ async function main() {
       '0004_staff_employee_id.sql',
       '0005_clinic_store_module.sql',
       '0006_followup_continuity_and_session_dates.sql',
+      '0007_clinic_expenses.sql',
+      '0008_reception_queue.sql',
     ]);
 
     const second = await runPgMigrations({ silent: true, useAdvisoryLock: false });
     assert.equal(second.applied.length, 0);
-    assert.equal(second.skipped.length, 6);
+    assert.equal(second.skipped.length, 8);
 
     const status = await getMigrationStatus();
     assert.equal(status.every((s) => s.status === 'applied'), true);
@@ -298,7 +299,7 @@ async function main() {
     const health = await checkPgHealth();
     assert.equal(health.ok, true);
     assert.equal(health.schemaReady, true);
-    assert.equal(health.migrationsApplied, 6);
+    assert.equal(health.migrationsApplied, 8);
   });
 
   await test('2. Migration checksum tampering detection rejects modified applied migrations', async () => {
@@ -1338,6 +1339,48 @@ async function main() {
       );
       assert.ok(booked?.appointmentId, 'Expected follow-up conversion to create confirmed appointment');
       assert.equal(booked?.task.callStatus, 'confirmed');
+    });
+
+    await test('16. Clinic Operational Expenses Ledger CRUD & Branch Filtering in PostgreSQL', async () => {
+      const adminActor = {
+        id: 'usr-admin-exp',
+        name: 'Kabir Ahmed',
+        email: 'admin@suoxiclinic.com',
+        phone: '+8801711000001',
+        role: 'super_admin' as const,
+        branchId: INITIAL_SHANTINAGAR_BRANCH.id,
+        branchName: INITIAL_SHANTINAGAR_BRANCH.name,
+        status: 'active' as const,
+        createdAt: new Date().toISOString(),
+      };
+      const created = await pgBillingPackageRepo.createExpense(
+        {
+          branchId: INITIAL_SHANTINAGAR_BRANCH.id,
+          category: 'Clinical Supplies & Consumables',
+          title: 'Ultrasound Laser Coupling Gel (10L)',
+          amountBDT: 4850,
+          paymentMethod: 'cash',
+          expenseDate: '2026-12-01',
+          referenceNo: 'VCH-1001',
+        },
+        adminActor,
+        '127.0.0.1'
+      );
+      assert.equal(created.amountBDT, 4850);
+      assert.equal(created.branchId, INITIAL_SHANTINAGAR_BRANCH.id);
+
+      const list = await pgBillingPackageRepo.listExpenses({
+        branchId: INITIAL_SHANTINAGAR_BRANCH.id,
+        fromDate: '2026-12-01',
+        toDate: '2026-12-31',
+      });
+      assert.equal(list.some((e) => e.id === created.id), true);
+
+      const deleted = await pgBillingPackageRepo.deleteExpense(created.id, adminActor, '127.0.0.1');
+      assert.equal(deleted.deleted, true);
+
+      const afterDelete = await pgBillingPackageRepo.listExpenses({ branchId: INITIAL_SHANTINAGAR_BRANCH.id });
+      assert.equal(afterDelete.some((e) => e.id === created.id), false);
     });
   } finally {
     await new Promise<void>((resolve) => httpServer.close(() => resolve()));

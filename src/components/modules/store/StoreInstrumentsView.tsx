@@ -14,7 +14,7 @@ import { api } from '../../../api/client.ts';
 import { useApp } from '../../../context/AppContext.tsx';
 import { formatBDT } from '../../../utils/format.ts';
 import { canManageClinicStore, canViewClinicStoreCosts } from '../../../utils/rbac.ts';
-import type { InstrumentCondition, StoreInstrument } from '../../../types/index.ts';
+import type { InstrumentCondition, StoreInstrument, User } from '../../../types/index.ts';
 
 export const StoreInstrumentsView: React.FC = () => {
   const { currentUser, activeBranchId, addToast } = useApp();
@@ -22,6 +22,8 @@ export const StoreInstrumentsView: React.FC = () => {
   const canSeeCosts = canViewClinicStoreCosts(currentUser);
 
   const [instruments, setInstruments] = useState<StoreInstrument[]>([]);
+  const [clinicRooms, setClinicRooms] = useState<Array<{ id: string; name: string }>>([]);
+  const [clinicStaff, setClinicStaff] = useState<User[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [search, setSearch] = useState('');
@@ -60,8 +62,21 @@ export const StoreInstrumentsView: React.FC = () => {
     setLoading(true);
     setError(null);
     try {
-      const data = await api.store.listInstruments({ branchId: activeBranchId || undefined });
+      const branchParam = activeBranchId && activeBranchId !== 'all' ? activeBranchId : undefined;
+      const [data, resources, usersList] = await Promise.all([
+        api.store.listInstruments({ branchId: branchParam }),
+        api.resources.list(branchParam).catch(() => []),
+        api.users.list({ branchId: branchParam }).catch(() => [] as User[]),
+      ]);
       setInstruments(data);
+      setClinicRooms(
+        resources
+          .filter((r) => r.is_active !== false && r.resource_type === 'room')
+          .map((r) => ({ id: r.id, name: r.name }))
+      );
+      setClinicStaff(
+        usersList.filter((u) => u.role !== 'patient' && u.status !== 'inactive' && u.status !== 'suspended')
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load instruments');
     } finally {
@@ -515,9 +530,10 @@ export const StoreInstrumentsView: React.FC = () => {
                   <label className="block font-semibold text-slate-700 mb-1">Initial Room (Optional)</label>
                   <input
                     type="text"
+                    list="store-inst-rooms-list"
                     value={regRoom}
                     onChange={(e) => setRegRoom(e.target.value)}
-                    placeholder="Leave blank for Store"
+                    placeholder="Select room or leave blank for Store"
                     className="w-full px-3 py-2 border border-slate-200 rounded-lg focus:outline-none focus:border-teal-500"
                   />
                 </div>
@@ -525,9 +541,10 @@ export const StoreInstrumentsView: React.FC = () => {
                   <label className="block font-semibold text-slate-700 mb-1">Custodian Staff (Optional)</label>
                   <input
                     type="text"
+                    list="store-inst-staff-list"
                     value={regHolder}
                     onChange={(e) => setRegHolder(e.target.value)}
-                    placeholder="e.g., Dr. Farhana Rahman"
+                    placeholder="Select clinic staff..."
                     className="w-full px-3 py-2 border border-slate-200 rounded-lg focus:outline-none focus:border-teal-500"
                   />
                 </div>
@@ -588,9 +605,10 @@ export const StoreInstrumentsView: React.FC = () => {
                 <input
                   type="text"
                   required
+                  list="store-inst-rooms-list"
                   value={assignRoom}
                   onChange={(e) => setAssignRoom(e.target.value)}
-                  placeholder="e.g., Laser Room 1"
+                  placeholder="Select clinic room or enter desk..."
                   className="w-full px-3 py-2 border border-slate-200 rounded-lg focus:outline-none focus:border-teal-500"
                 />
               </div>
@@ -599,12 +617,25 @@ export const StoreInstrumentsView: React.FC = () => {
                 <input
                   type="text"
                   required
+                  list="store-inst-staff-list"
                   value={assignHolder}
                   onChange={(e) => setAssignHolder(e.target.value)}
-                  placeholder="e.g., Dr. Farhana Rahman"
+                  placeholder="Select staff member..."
                   className="w-full px-3 py-2 border border-slate-200 rounded-lg focus:outline-none focus:border-teal-500"
                 />
               </div>
+              <datalist id="store-inst-rooms-list">
+                {clinicRooms.map((r) => (
+                  <option key={r.id} value={r.name} />
+                ))}
+                <option value="Sterilization & Nursing" />
+                <option value="Front Reception Desk" />
+              </datalist>
+              <datalist id="store-inst-staff-list">
+                {clinicStaff.map((u) => (
+                  <option key={u.id} value={u.name} />
+                ))}
+              </datalist>
               <div>
                 <label className="block font-semibold text-slate-700 mb-1">Handover Notes</label>
                 <input

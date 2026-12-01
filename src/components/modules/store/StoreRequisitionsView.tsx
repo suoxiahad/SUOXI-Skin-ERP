@@ -48,6 +48,7 @@ export const StoreRequisitionsView: React.FC = () => {
 
   const [requisitions, setRequisitions] = useState<StoreRequisition[]>([]);
   const [catalogItems, setCatalogItems] = useState<StoreItem[]>([]);
+  const [clinicRooms, setClinicRooms] = useState<Array<{ id: string; name: string }>>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<string>('all');
@@ -84,12 +85,19 @@ export const StoreRequisitionsView: React.FC = () => {
     setLoading(true);
     setError(null);
     try {
-      const [reqs, items] = await Promise.all([
-        api.store.listRequisitions({ branchId: activeBranchId || undefined }),
-        api.store.listItems({ branchId: activeBranchId || undefined }),
+      const branchParam = activeBranchId && activeBranchId !== 'all' ? activeBranchId : undefined;
+      const [reqs, items, resources] = await Promise.all([
+        api.store.listRequisitions({ branchId: branchParam }),
+        api.store.listItems({ branchId: branchParam }),
+        api.resources.list(branchParam).catch(() => []),
       ]);
       setRequisitions(reqs);
-      setCatalogItems(items);
+      setCatalogItems(items.filter((it) => it.isActive !== false));
+      setClinicRooms(
+        resources
+          .filter((r) => r.is_active !== false && r.resource_type === 'room')
+          .map((r) => ({ id: r.id, name: r.name }))
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load requisitions');
     } finally {
@@ -573,11 +581,20 @@ export const StoreRequisitionsView: React.FC = () => {
                   <label className="block font-semibold text-slate-700 mb-1">Room / Desk</label>
                   <input
                     type="text"
+                    list="store-req-rooms-list"
                     value={reqRoom}
                     onChange={(e) => setReqRoom(e.target.value)}
-                    placeholder="e.g., Room 2 / Desk 1"
+                    placeholder="Select room or type desk..."
                     className="w-full px-3 py-2 border border-slate-200 rounded-lg focus:outline-none focus:border-teal-500"
                   />
+                  <datalist id="store-req-rooms-list">
+                    {clinicRooms.map((r) => (
+                      <option key={r.id} value={r.name} />
+                    ))}
+                    <option value="Front Reception Desk" />
+                    <option value="Cashier & POS Counter" />
+                    <option value="Call Center Desk" />
+                  </datalist>
                 </div>
 
                 <div>

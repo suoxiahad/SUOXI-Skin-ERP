@@ -22,10 +22,14 @@ import { isPostgresConfigured } from '../db/pgPool.ts';
 import { pgBillingPackageRepo } from '../repositories/pgBillingPackageRepo.ts';
 import { pgCallCenterReferralsRepo } from '../repositories/pgCallCenterReferralsRepo.ts';
 import {
+  pgCheckInReceptionQueue,
   pgCreateCatalogCategory,
   pgCreateGuidanceTemplate,
   pgCreateTreatmentFollowUpRule,
   pgCreateTreatmentService,
+  pgDeleteCatalogCategory,
+  pgDeleteTreatmentFollowUpRule,
+  pgDeleteTreatmentService,
   pgGetCalendarEvents,
   pgGetSlotAvailability,
   pgListAppointmentSources,
@@ -33,9 +37,12 @@ import {
   pgListClinicResources,
   pgListGuidanceTemplates,
   pgListProviderSchedules,
+  pgListReceptionQueue,
   pgListTreatmentFollowUpRules,
   pgListTreatmentServices,
   pgTransitionGuidanceTemplateStatus,
+  pgUpdateCatalogCategory,
+  pgUpdateReceptionQueueStatus,
   pgUpdateTreatmentService,
   pgUpsertProviderSchedule,
 } from '../repositories/pgCatalogCalendarRepo.ts';
@@ -133,6 +140,49 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
     }
   );
 
+  router.patch(
+    '/api/v1/catalog/categories/:id',
+    requireRoles(['super_admin', 'admin_manager'], deps.getFallbackUser),
+    async (req, res) => {
+      try {
+        const body = req.body || {};
+        const updated = await pgUpdateCatalogCategory(
+          param(req.params.id),
+          {
+            name: body.name,
+            nameBn: body.nameBn ?? body.name_bn,
+            description: body.description,
+            isActive: body.isActive ?? body.is_active,
+          },
+          actorOf(req),
+          extractClientIp(req.headers, req.ip)
+        );
+        if (!updated) return sendPgError(res, 404, 'NOT_FOUND', 'Catalog category not found');
+        return sendPgSuccess(res, updated);
+      } catch (err) {
+        return handleErr(res, err);
+      }
+    }
+  );
+
+  router.delete(
+    '/api/v1/catalog/categories/:id',
+    requireRoles(['super_admin', 'admin_manager'], deps.getFallbackUser),
+    async (req, res) => {
+      try {
+        const removed = await pgDeleteCatalogCategory(
+          param(req.params.id),
+          actorOf(req),
+          extractClientIp(req.headers, req.ip)
+        );
+        if (!removed) return sendPgError(res, 404, 'NOT_FOUND', 'Catalog category not found');
+        return sendPgSuccess(res, removed);
+      } catch (err) {
+        return handleErr(res, err);
+      }
+    }
+  );
+
   router.get('/api/v1/catalog/treatments', async (req, res) => {
     try {
       const items = await pgListTreatmentServices({
@@ -150,6 +200,18 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
     '/api/v1/catalog/treatments',
     requireRoles(['super_admin', 'admin_manager'], deps.getFallbackUser),
     async (req, res) => {
+      const body = req.body || {};
+      const normalized = {
+        categoryId: body.categoryId ?? body.category_id,
+        code: body.code ?? body.service_code,
+        name: body.name,
+        nameBn: body.nameBn ?? body.name_bn,
+        description: body.description,
+        defaultDurationMinutes: body.defaultDurationMinutes ?? body.default_duration_minutes,
+        basePriceBDT: body.basePriceBDT ?? (body.base_price !== undefined ? Number(body.base_price) : undefined),
+        requiresDoctor: body.requiresDoctor ?? body.requires_clinical_approval,
+        requiresConsent: body.requiresConsent,
+      };
       const schema = z.object({
         categoryId: z.string().min(1),
         code: z.string().min(2),
@@ -161,7 +223,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
         requiresDoctor: z.boolean().optional(),
         requiresConsent: z.boolean().optional(),
       });
-      const parsed = schema.safeParse(req.body);
+      const parsed = schema.safeParse(normalized);
       if (!parsed.success) return sendPgError(res, 400, 'VALIDATION_ERROR', 'Invalid treatment payload', parsed.error.format());
       try {
         const created = await pgCreateTreatmentService(parsed.data, actorOf(req), extractClientIp(req.headers, req.ip));
@@ -177,7 +239,18 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
     requireRoles(['super_admin', 'admin_manager'], deps.getFallbackUser),
     async (req, res) => {
       try {
-        const updated = await pgUpdateTreatmentService(param(req.params.id), req.body || {}, actorOf(req), extractClientIp(req.headers, req.ip));
+        const body = req.body || {};
+        const patch = {
+          name: body.name,
+          nameBn: body.nameBn ?? body.name_bn,
+          description: body.description,
+          defaultDurationMinutes: body.defaultDurationMinutes ?? body.default_duration_minutes,
+          basePriceBDT: body.basePriceBDT ?? (body.base_price !== undefined ? Number(body.base_price) : undefined),
+          requiresDoctor: body.requiresDoctor ?? body.requires_clinical_approval,
+          requiresConsent: body.requiresConsent,
+          isActive: body.isActive ?? body.is_active,
+        };
+        const updated = await pgUpdateTreatmentService(param(req.params.id), patch, actorOf(req), extractClientIp(req.headers, req.ip));
         if (!updated) return sendPgError(res, 404, 'NOT_FOUND', 'Treatment service not found');
         return sendPgSuccess(res, updated);
       } catch (err) {
@@ -186,26 +259,70 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
     }
   );
 
-  router.get('/api/v1/catalog/treatments/:id/follow-up-rules', async (req, res) => {
-    try {
-      return sendPgSuccess(res, await pgListTreatmentFollowUpRules(param(req.params.id)));
-    } catch (err) {
-      return handleErr(res, err);
+  router.delete(
+    '/api/v1/catalog/treatments/:id',
+    requireRoles(['super_admin', 'admin_manager'], deps.getFallbackUser),
+    async (req, res) => {
+      try {
+        const removed = await pgDeleteTreatmentService(param(req.params.id), actorOf(req), extractClientIp(req.headers, req.ip));
+        if (!removed) return sendPgError(res, 404, 'NOT_FOUND', 'Treatment service not found');
+        return sendPgSuccess(res, removed);
+      } catch (err) {
+        return handleErr(res, err);
+      }
     }
-  });
+  );
+
+  router.get(
+    ['/api/v1/catalog/treatments/:id/follow-up-rules', '/api/v1/catalog/treatments/:id/followup-rules'],
+    async (req, res) => {
+      try {
+        return sendPgSuccess(res, await pgListTreatmentFollowUpRules(param(req.params.id)));
+      } catch (err) {
+        return handleErr(res, err);
+      }
+    }
+  );
 
   router.post(
-    '/api/v1/catalog/treatments/:id/follow-up-rules',
+    ['/api/v1/catalog/treatments/:id/follow-up-rules', '/api/v1/catalog/treatments/:id/followup-rules'],
     requireRoles(['super_admin', 'admin_manager', 'doctor'], deps.getFallbackUser),
     async (req, res) => {
       try {
+        const body = req.body || {};
         const created = await pgCreateTreatmentFollowUpRule(
           param(req.params.id),
-          req.body || {},
+          {
+            triggerEvent: body.triggerEvent,
+            delayDays: Number(body.delayDays ?? body.interval_days ?? 14),
+            channel: body.channel || 'call',
+            instructions: body.instructions || '',
+          },
           actorOf(req),
           extractClientIp(req.headers, req.ip)
         );
         return sendPgSuccess(res, created, {}, 201);
+      } catch (err) {
+        return handleErr(res, err);
+      }
+    }
+  );
+
+  router.delete(
+    [
+      '/api/v1/catalog/treatments/:id/follow-up-rules/:ruleId',
+      '/api/v1/catalog/treatments/:id/followup-rules/:ruleId',
+    ],
+    requireRoles(['super_admin', 'admin_manager', 'doctor'], deps.getFallbackUser),
+    async (req, res) => {
+      try {
+        const removed = await pgDeleteTreatmentFollowUpRule(
+          param(req.params.ruleId),
+          actorOf(req),
+          extractClientIp(req.headers, req.ip)
+        );
+        if (!removed) return sendPgError(res, 404, 'NOT_FOUND', 'Follow-up rule not found');
+        return sendPgSuccess(res, removed);
       } catch (err) {
         return handleErr(res, err);
       }
@@ -847,6 +964,100 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
         res.setHeader('Content-Disposition', `attachment; filename="${exported.filename}"`);
         res.setHeader('X-Content-Type-Options', 'nosniff');
         return res.status(200).send(exported.csv);
+      } catch (err) {
+        return handleErr(res, err);
+      }
+    }
+  );
+
+  // ===========================================================================
+  // 8. LIVE RECEPTION CHECK-IN QUEUE
+  // ===========================================================================
+
+  router.get('/api/v1/reception/queue', async (req, res) => {
+    try {
+      const scope = await resolveAuthorizedBranchScope(
+        actorOf(req),
+        req.query.branchId ? String(req.query.branchId) : undefined
+      );
+      if (!scope.allowed) return sendPgError(res, 403, 'FORBIDDEN', 'Cross-branch reception queue access denied');
+      const items = await pgListReceptionQueue({
+        branchId: scope.branchId,
+        date: req.query.date ? String(req.query.date) : undefined,
+      });
+      return sendPgSuccess(res, items, { total: items.length });
+    } catch (err) {
+      return handleErr(res, err);
+    }
+  });
+
+  router.post(
+    '/api/v1/reception/queue',
+    requireRoles(['super_admin', 'admin_manager', 'receptionist', 'doctor', 'call_center_agent'], deps.getFallbackUser),
+    async (req, res) => {
+      const schema = z.object({
+        branchId: z.string().min(1).optional(),
+        patientId: z.string().min(1),
+        patientName: z.string().min(1),
+        patientPhone: z.string().optional(),
+        appointmentId: z.string().optional(),
+        doctorId: z.string().optional(),
+        doctorName: z.string().min(1),
+        roomName: z.string().min(1),
+        serviceCategory: z.string().optional(),
+        fitzpatrickScale: z.string().optional(),
+        allergies: z.array(z.string()).optional(),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        return sendPgError(res, 400, 'VALIDATION_ERROR', 'Invalid check-in payload', parsed.error.format());
+      }
+      try {
+        const actor = actorOf(req);
+        const requestedBranch = parsed.data.branchId || actor.branchId;
+        const resolved = await pgResolveBranch(requestedBranch);
+        const branchId = resolved?.id || requestedBranch;
+        if (branchId && !(await canUserAccessBranch(actor, branchId))) {
+          return sendPgError(res, 403, 'FORBIDDEN', 'Cross-branch check-in denied');
+        }
+        const created = await pgCheckInReceptionQueue(
+          { ...parsed.data, branchId },
+          actor,
+          extractClientIp(req.headers, req.ip)
+        );
+        return sendPgSuccess(res, created, {}, 201);
+      } catch (err) {
+        return handleErr(res, err);
+      }
+    }
+  );
+
+  router.patch(
+    '/api/v1/reception/queue/:id/status',
+    requireRoles(['super_admin', 'admin_manager', 'receptionist', 'doctor', 'cashier'], deps.getFallbackUser),
+    async (req, res) => {
+      const schema = z.object({
+        status: z.enum([
+          'Waiting in Lounge',
+          'In Consultation',
+          'At Billing Desk',
+          'Completed',
+          'Cancelled',
+        ]),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        return sendPgError(res, 400, 'VALIDATION_ERROR', 'Invalid queue status', parsed.error.format());
+      }
+      try {
+        const updated = await pgUpdateReceptionQueueStatus(
+          param(req.params.id),
+          parsed.data.status,
+          actorOf(req),
+          extractClientIp(req.headers, req.ip)
+        );
+        if (!updated) return sendPgError(res, 404, 'NOT_FOUND', 'Reception queue token not found');
+        return sendPgSuccess(res, updated);
       } catch (err) {
         return handleErr(res, err);
       }

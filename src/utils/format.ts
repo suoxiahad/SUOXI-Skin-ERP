@@ -36,6 +36,31 @@ export function formatDateDhaka(dateStr: string | undefined | null): string {
   }
 }
 
+export function getDhakaDateOffsetISO(offsetDays = 0): string {
+  const now = new Date();
+  const dhakaNowStr = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Dhaka',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(now);
+  if (!offsetDays) return dhakaNowStr;
+  const [y, m, d] = dhakaNowStr.split('-').map(Number);
+  const shifted = new Date(Date.UTC(y, m - 1, d + offsetDays, 12, 0, 0));
+  return shifted.toISOString().slice(0, 10);
+}
+
+export function formatShortDayMonth(dateStr: string): string {
+  if (!dateStr) return '';
+  const [, month, day] = dateStr.split('-');
+  const months = [
+    'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+    'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+  ];
+  const mIdx = parseInt(month, 10) - 1;
+  return `${parseInt(day, 10)} ${months[mIdx] || month}`;
+}
+
 export function formatDateTimeDhaka(dateInput?: string | Date | null): string {
   if (!dateInput) return '—';
   try {
@@ -109,6 +134,12 @@ export function getStatusBadgeClass(status: string): { bg: string; text: string;
         bg: 'bg-rose-50',
         text: 'text-rose-700',
         border: 'border-rose-200',
+      };
+    case 'refunded':
+      return {
+        bg: 'bg-purple-50',
+        text: 'text-purple-700',
+        border: 'border-purple-200',
       };
     case 'void':
       return {

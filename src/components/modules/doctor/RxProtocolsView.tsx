@@ -73,6 +73,7 @@ export const RxProtocolsView: React.FC = () => {
     !currentUser || currentUser.role === 'doctor' || currentUser.role === 'super_admin';
 
   const [protocols, setProtocols] = useState<RxProtocol[]>([]);
+  const [liveProcedures, setLiveProcedures] = useState<Array<{ name: string; priceBDT: number }>>(PROCEDURE_OPTIONS);
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
 
@@ -95,8 +96,14 @@ export const RxProtocolsView: React.FC = () => {
   const loadProtocols = async (selectIdAfter?: string) => {
     setIsLoading(true);
     try {
-      const list = await api.rxProtocols.list(false);
+      const [list, treatments] = await Promise.all([
+        api.rxProtocols.list(false),
+        api.catalog.listTreatments({ activeOnly: true }).catch(() => []),
+      ]);
       setProtocols(list);
+      if (treatments && treatments.length > 0) {
+        setLiveProcedures(treatments.map((t) => ({ name: t.name, priceBDT: Number(t.basePriceBDT || 0) })));
+      }
       const target =
         (selectIdAfter ? list.find((p) => p.id === selectIdAfter) : null) ||
         list[0] ||
@@ -811,7 +818,7 @@ export const RxProtocolsView: React.FC = () => {
               Recommended In-Clinic Procedures
             </h3>
             <div className="flex flex-wrap gap-1.5">
-              {PROCEDURE_OPTIONS.map((proc) => {
+              {liveProcedures.map((proc) => {
                 const selected = draft.procedures.includes(proc.name);
                 return (
                   <button

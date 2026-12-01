@@ -49,6 +49,13 @@ export const QuickBookModal: React.FC<QuickBookModalProps> = ({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState('');
 
+  const [doctorsList, setDoctorsList] = useState<Array<{ id: string; name: string; title: string }>>([
+    { id: 'usr-duty', name: 'Duty Doctor', title: 'On-Duty Medical Officer' },
+  ]);
+  const [catalogTreatments, setCatalogTreatments] = useState<Array<{ id: string; name: string; categoryName: string; basePriceBDT: number }>>([]);
+  const [slotInfo, setSlotInfo] = useState<Array<{ time: string; available: boolean; reason?: string }>>([]);
+  const [isLoadingSlots, setIsLoadingSlots] = useState(false);
+
   // 60-second stopwatch for speed measurement
   const [timerSeconds, setTimerSeconds] = useState(0);
 
@@ -60,7 +67,7 @@ export const QuickBookModal: React.FC<QuickBookModalProps> = ({
       if (!initialPatientId) {
         setSelectedPatientId('');
       }
-      setBranchId('');
+      setBranchId(activeBranchId || '');
       setDoctorId('usr-duty');
       setDoctorName('Duty Doctor');
       setDiseaseName('');
@@ -68,24 +75,70 @@ export const QuickBookModal: React.FC<QuickBookModalProps> = ({
       setAppointmentTime('');
       setBookingMethod('');
       setNotes('');
+      setSlotInfo([]);
       return;
+    }
+
+    if (activeBranchId && !branchId) {
+      setBranchId(activeBranchId);
     }
 
     const interval = setInterval(() => {
       setTimerSeconds((prev) => prev + 1);
     }, 1000);
 
-    // Fetch patients list
+    // Fetch patients list, active doctors/therapists, and active catalog treatments
     api.patients.list().then((list) => {
       setPatientsList(list);
       if (initialPatientId) {
         setSelectedPatientId(initialPatientId);
       }
-      // Never auto-select default patient: keep blank per user requirement
-    });
+    }).catch(() => {});
+
+    api.users.list({ status: 'active' }).then((users) => {
+      const clinicians = (users || [])
+        .filter((u) => ['doctor', 'therapist', 'super_admin'].includes(String(u.role || '').toLowerCase()))
+        .map((u) => ({
+          id: u.id,
+          name: u.name,
+          title: u.specialization || u.designation || (u.role === 'therapist' ? 'Aesthetic Therapist' : 'Dermatologist'),
+        }));
+      setDoctorsList([
+        { id: 'usr-duty', name: 'Duty Doctor', title: 'On-Duty Medical Officer' },
+        ...clinicians,
+      ]);
+    }).catch(() => {});
+
+    api.catalog.listTreatments({ activeOnly: true }).then((treatments) => {
+      setCatalogTreatments(treatments || []);
+    }).catch(() => {});
 
     return () => clearInterval(interval);
-  }, [isOpen, initialPatientId]);
+  }, [isOpen, initialPatientId, activeBranchId]);
+
+  // Check slot availability whenever doctor (non-duty) and date are selected
+  useEffect(() => {
+    if (!isOpen || !doctorId || doctorId === 'usr-duty' || !appointmentDate) {
+      setSlotInfo([]);
+      return;
+    }
+    let active = true;
+    setIsLoadingSlots(true);
+    api.appointments
+      .getAvailability(doctorId, appointmentDate, 30)
+      .then((res) => {
+        if (active) setSlotInfo(res?.slots || []);
+      })
+      .catch(() => {
+        if (active) setSlotInfo([]);
+      })
+      .finally(() => {
+        if (active) setIsLoadingSlots(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [isOpen, doctorId, appointmentDate]);
 
   const filteredPatients = useMemo(() => {
     if (!patientSearch.trim()) return patientsList;
@@ -145,12 +198,11 @@ export const QuickBookModal: React.FC<QuickBookModalProps> = ({
 
   if (!isOpen) return null;
 
-  const doctorsList = [
-    { id: 'usr-duty', name: 'Duty Doctor', title: 'On-Duty Medical Officer' },
-    { id: 'usr-101', name: 'Dr. Nusrat Jahan', title: 'Consultant Aesthetic Dermatologist' },
-    { id: 'usr-102', name: 'Dr. Tanvir Ahmed', title: 'Consultant Cosmetologist & Laser Specialist' },
-    { id: 'usr-103', name: 'Dr. Farhana Khan', title: 'Aesthetic Physician' },
-  ];
+  const selectedSlotUnavailable = useMemo(() => {
+    if (!appointmentTime || slotInfo.length === 0) return null;
+    const exact = slotInfo.find((s) => s.time === appointmentTime);
+    return exact && !exact.available ? exact.reason || 'Doctor already booked or unavailable at this time' : null;
+  }, [appointmentTime, slotInfo]);
 
   const bookingMethods = [
     'IP Call',
@@ -485,11 +537,11 @@ export const QuickBookModal: React.FC<QuickBookModalProps> = ({
             </div>
           </div>
 
-          {/* 3. Disease Name (Clean text input without drop-down or suggestions) */}
-          <div>
+          {/* 3. Disease Name / Clinical Treatment */}
+          <div className="space-y-1.5">
             <label className="block font-semibold text-slate-700 mb-1 flex items-center gap-1.5">
               <Activity className="w-3.5 h-3.5 text-rose-500" />
-              <span>Disease Name</span>
+              <span>Disease Name / Service</span>
               <span className="text-rose-500">*</span>
             </label>
             <input
@@ -497,9 +549,27 @@ export const QuickBookModal: React.FC<QuickBookModalProps> = ({
               required
               value={diseaseName}
               onChange={(e) => setDiseaseName(e.target.value)}
-              placeholder="e.g. Acne Vulgaris, Melasma, Alopecia"
+              placeholder="e.g. Acne Vulgaris, Melasma, HydraFacial"
               className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs focus:outline-none focus:ring-2 focus:ring-[#0DA54F]/20 focus:border-[#0DA54F]"
             />
+            {catalogTreatments.length > 0 && (
+              <div className="flex flex-wrap gap-1 pt-0.5">
+                {catalogTreatments.slice(0, 6).map((tr) => (
+                  <button
+                    key={tr.id}
+                    type="button"
+                    onClick={() => setDiseaseName(tr.name)}
+                    className={`px-2 py-0.5 rounded-md text-[10px] font-medium border transition-colors cursor-pointer ${
+                      diseaseName === tr.name
+                        ? 'bg-emerald-50 text-[#0DA54F] border-emerald-300 font-semibold'
+                        : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    {tr.name}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
 
           {/* 4. Date, Time & Booking Method */}
@@ -555,6 +625,42 @@ export const QuickBookModal: React.FC<QuickBookModalProps> = ({
               </select>
             </div>
           </div>
+
+          {/* Live Doctor Availability Strip */}
+          {doctorId !== 'usr-duty' && appointmentDate && (
+            <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="font-semibold text-slate-700">
+                  Live Slot Availability ({doctorName})
+                </span>
+                {isLoadingSlots && <span className="text-slate-400">Checking...</span>}
+              </div>
+              {selectedSlotUnavailable && (
+                <p className="text-[11px] font-semibold text-rose-700 flex items-center gap-1">
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                  <span>{selectedSlotUnavailable}</span>
+                </p>
+              )}
+              {slotInfo.length > 0 && (
+                <div className="flex flex-wrap gap-1 max-h-20 overflow-y-auto">
+                  {slotInfo.filter((s) => s.available).slice(0, 10).map((slot) => (
+                    <button
+                      key={slot.time}
+                      type="button"
+                      onClick={() => setAppointmentTime(slot.time)}
+                      className={`px-2 py-0.5 rounded text-[10px] font-mono border cursor-pointer ${
+                        appointmentTime === slot.time
+                          ? 'bg-[#0DA54F] text-white border-[#0DA54F]'
+                          : 'bg-white text-slate-700 border-slate-200 hover:border-[#0DA54F]'
+                      }`}
+                    >
+                      {slot.time}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* 5. Appointment Notes */}
           <div>

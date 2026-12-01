@@ -59,11 +59,17 @@ import type {
   MasterPackage,
   PackageDeduction,
   Invoice,
+  InvoiceRefund,
+  DailyClosingReport,
   PaymentRecord,
+  ClinicExpense,
+  ClinicExpenseCategory,
   InventoryItem,
   StockAdjustment,
   Supplier,
+  SupplierPayment,
   PurchaseOrder,
+  PurchaseReturn,
   GoodsReceivedNote,
   ReferralCommission,
   AuditEvent,
@@ -93,6 +99,8 @@ import type {
   InstrumentCondition,
   InstrumentCustodyStatus,
   UserPermissionOverrides,
+  ReceptionQueueItem,
+  ReceptionQueueStatus,
 } from './src/types/index.ts';
 import { appointmentService } from './apps/api/src/services/appointmentService.js';
 import { patientService } from './apps/api/src/services/patientService.js';
@@ -1563,6 +1571,9 @@ const masterPackages: MasterPackage[] = [
   },
 ];
 
+// Live Reception Check-In Queue (starts empty; populated by live Check-In & Today Appointments)
+const receptionQueue: ReceptionQueueItem[] = [];
+
 const packages: TreatmentPackage[] = [
   {
     id: 'pkg-1',
@@ -1656,6 +1667,12 @@ const paymentRecords: PaymentRecord[] = [
     status: 'valid',
   },
 ];
+
+const clinicExpenses: ClinicExpense[] = [];
+const dailyClosingReports: DailyClosingReport[] = [];
+const paymentRefunds: InvoiceRefund[] = [];
+const supplierPayments: SupplierPayment[] = [];
+const purchaseReturns: PurchaseReturn[] = [];
 
 const invoices: Invoice[] = [
   {
@@ -4763,9 +4780,194 @@ app.get('/api/v1/appointment-sources', (_req, res) => {
 });
 
 app.get('/api/v1/resources', (req, res) => {
-  const branchId = req.query.branchId as string;
-  const resources = appointmentService.getResources(branchId);
-  return sendSuccess(res, resources, { total: resources.length });
+  const branchId = req.query.branchId as string | undefined;
+  const baseResources = appointmentService.getResources(branchId && branchId !== 'all' ? branchId : undefined);
+  const branchFilteredInstruments = storeInstruments.filter(
+    (inst) => !branchId || branchId === 'all' || inst.branchId === branchId
+  );
+
+  const seenNames = new Set(baseResources.map((r) => `${r.resource_type}:${r.name.toLowerCase()}`));
+  const extraResources: Array<Record<string, unknown>> = [];
+
+  for (const inst of branchFilteredInstruments) {
+    if (inst.assignedRoom && inst.assignedRoom.trim()) {
+      const roomKey = `room:${inst.assignedRoom.trim().toLowerCase()}`;
+      if (!seenNames.has(roomKey)) {
+        seenNames.add(roomKey);
+        extraResources.push({
+          id: `res-room-${inst.assignedRoom.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+          branch_id: inst.branchId,
+          name: inst.assignedRoom.trim(),
+          resource_type: 'room',
+          is_active: true,
+        });
+      }
+    }
+    const devKey = `device:${inst.name.trim().toLowerCase()}`;
+    if (inst.condition !== 'retired' && inst.condition !== 'damaged' && !seenNames.has(devKey)) {
+      seenNames.add(devKey);
+      extraResources.push({
+        id: `res-dev-${inst.id}`,
+        branch_id: inst.branchId,
+        name: inst.name,
+        resource_type: 'device',
+        is_active: true,
+      });
+    }
+  }
+
+  const combined = [...baseResources, ...extraResources];
+  return sendSuccess(res, combined, { total: combined.length });
+});
+
+// -------------------------------------------------------------
+// Live Reception Check-In Queue Endpoints
+// -------------------------------------------------------------
+function getDhakaTodayIso(): string {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dhaka' }).format(new Date());
+}
+
+app.get('/api/v1/reception/queue', (req, res) => {
+  const branchId = req.query.branchId as string | undefined;
+  const targetDate = (req.query.date as string | undefined) || getDhakaTodayIso();
+  const list = receptionQueue.filter((item) => {
+    if (item.queueDate !== targetDate) return false;
+    if (branchId && branchId !== 'all' && item.branchId !== branchId) return false;
+    return true;
+  });
+  return sendSuccess(res, list, { total: list.length });
+});
+
+app.post('/api/v1/reception/queue', async (req, res) => {
+  const schema = z.object({
+    branchId: z.string().optional(),
+    patientId: z.string().min(1),
+    patientName: z.string().min(1),
+    patientPhone: z.string().optional(),
+    appointmentId: z.string().optional(),
+    doctorId: z.string().optional(),
+    doctorName: z.string().min(1),
+    roomName: z.string().min(1),
+    serviceCategory: z.string().optional(),
+    fitzpatrickScale: z.string().optional(),
+    allergies: z.array(z.string()).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return sendError(res, 400, 'VALIDATION_ERROR', 'Invalid check-in payload', parsed.error.format());
+  }
+
+  const actor = getRequestAuthUser() || currentUser;
+  const branch = resolvePrototypeBranch(parsed.data.branchId || actor.branchId);
+  const queueDate = getDhakaTodayIso();
+  const branchCount = receptionQueue.filter(
+    (q) => q.branchId === branch.id && q.queueDate === queueDate
+  ).length;
+  const tokenNumber = `T-${100 + branchCount + 1}`;
+  const checkInTime = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Dhaka',
+    hour: '2-digit',
+    minute: '2-digit',
+  }).format(new Date());
+
+  const pt = resolvePatientRecord(parsed.data.patientId);
+  const created: ReceptionQueueItem = {
+    id: `rq-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+    tokenNumber,
+    queueDate,
+    branchId: branch.id,
+    patientId: parsed.data.patientId,
+    patientName: parsed.data.patientName,
+    patientPhone: parsed.data.patientPhone || pt?.phone || '',
+    appointmentId: parsed.data.appointmentId,
+    doctorId: parsed.data.doctorId,
+    doctorName: parsed.data.doctorName,
+    roomName: parsed.data.roomName,
+    serviceCategory: parsed.data.serviceCategory || 'Aesthetic Consultation',
+    status: 'Waiting in Lounge',
+    checkInTime,
+    fitzpatrickScale: parsed.data.fitzpatrickScale,
+    allergies: parsed.data.allergies || pt?.allergies || [],
+    createdAt: new Date().toISOString(),
+  };
+
+  receptionQueue.unshift(created);
+
+  if (parsed.data.appointmentId) {
+    const localApt = appointments.find((a) => a.id === parsed.data.appointmentId);
+    if (localApt && localApt.status === 'booked') {
+      localApt.status = 'confirmed';
+      localApt.updatedAt = new Date().toISOString();
+    }
+    try {
+      await appointmentService.changeStatus(
+        parsed.data.appointmentId,
+        'confirmed',
+        `Checked in at Reception (${tokenNumber})`,
+        { id: actor.id, name: actor.name, role: actor.role }
+      );
+    } catch {
+      // Ignore if appointment status already advanced or not in appointmentService map
+    }
+  }
+
+  logAuditEvent(
+    'RECEPTION_CHECKIN',
+    'reception_queue',
+    created.id,
+    `Checked in ${created.patientName} (${tokenNumber}) to ${created.roomName} for ${created.doctorName}`
+  );
+
+  return sendSuccess(res, created, {}, 201);
+});
+
+app.patch('/api/v1/reception/queue/:id/status', async (req, res) => {
+  const schema = z.object({
+    status: z.enum([
+      'Waiting in Lounge',
+      'In Consultation',
+      'At Billing Desk',
+      'Completed',
+      'Cancelled',
+    ]),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return sendError(res, 400, 'VALIDATION_ERROR', 'Invalid queue status', parsed.error.format());
+  }
+  const item = receptionQueue.find((q) => q.id === req.params.id);
+  if (!item) {
+    return sendError(res, 404, 'NOT_FOUND', 'Reception queue token not found');
+  }
+  item.status = parsed.data.status as ReceptionQueueStatus;
+
+  if (item.appointmentId && (item.status === 'In Consultation' || item.status === 'Completed')) {
+    const localApt = appointments.find((a) => a.id === item.appointmentId);
+    if (localApt) {
+      localApt.status = 'visited';
+      localApt.updatedAt = new Date().toISOString();
+    }
+    try {
+      const actor = getRequestAuthUser() || currentUser;
+      await appointmentService.changeStatus(
+        item.appointmentId,
+        'visited',
+        `Patient moved to ${item.status} (${item.tokenNumber})`,
+        { id: actor.id, name: actor.name, role: actor.role }
+      );
+    } catch {
+      // Ignore if transition already applied
+    }
+  }
+
+  logAuditEvent(
+    'RECEPTION_QUEUE_UPDATED',
+    'reception_queue',
+    item.id,
+    `Queue ${item.tokenNumber} (${item.patientName}) -> ${item.status}`
+  );
+
+  return sendSuccess(res, item);
 });
 
 // -------------------------------------------------------------
@@ -4778,12 +4980,38 @@ app.get(['/api/v1/catalog/categories', '/catalog/categories'], (_req, res) => {
 });
 
 app.post(['/api/v1/catalog/categories', '/catalog/categories'], (req, res) => {
-  const { name, name_bn, code, description } = req.body || {};
+  const { name, name_bn, nameBn, code, description } = req.body || {};
   if (!name || typeof name !== 'string') {
     return sendError(res, 400, 'BAD_REQUEST', 'Category name is required');
   }
-  const category = catalogService.createCategory({ name, name_bn, code, description });
+  const category = catalogService.createCategory({ name, name_bn: name_bn ?? nameBn, code, description });
   return sendSuccess(res, category, {}, 201);
+});
+
+app.patch(['/api/v1/catalog/categories/:id', '/catalog/categories/:id'], (req, res) => {
+  try {
+    const body = req.body || {};
+    const updated = catalogService.updateCategory(String(req.params.id), {
+      name: body.name,
+      name_bn: body.name_bn ?? body.nameBn,
+      description: body.description,
+      is_active: body.is_active ?? body.isActive,
+    });
+    return sendSuccess(res, updated);
+  } catch (err: any) {
+    const status = err.statusCode || 400;
+    return sendError(res, status, err.code || 'BAD_REQUEST', err.message);
+  }
+});
+
+app.delete(['/api/v1/catalog/categories/:id', '/catalog/categories/:id'], (req, res) => {
+  try {
+    const removed = catalogService.deleteCategory(String(req.params.id));
+    return sendSuccess(res, removed);
+  } catch (err: any) {
+    const status = err.statusCode || 400;
+    return sendError(res, status, err.code || (status === 409 ? 'CONFLICT' : 'BAD_REQUEST'), err.message);
+  }
 });
 
 app.get(['/api/v1/catalog/treatments', '/catalog/treatments'], (req, res) => {
@@ -4823,28 +5051,76 @@ app.patch(['/api/v1/catalog/treatments/:id', '/catalog/treatments/:id'], async (
   }
 });
 
-app.get(['/api/v1/catalog/treatments/:id/followup-rules', '/catalog/treatments/:id/followup-rules'], (req, res) => {
+app.delete(['/api/v1/catalog/treatments/:id', '/catalog/treatments/:id'], async (req, res) => {
   try {
-    const rules = catalogService.getFollowupRules(String(req.params.id));
-    return sendSuccess(res, rules);
+    const removed = await catalogService.deleteService(String(req.params.id), { id: currentUser.id, role: currentUser.role });
+    return sendSuccess(res, removed);
   } catch (err: any) {
-    return sendError(res, 404, 'NOT_FOUND', err.message);
+    const status = err.statusCode || 404;
+    return sendError(res, status, err.code || 'NOT_FOUND', err.message);
   }
 });
 
-app.post(['/api/v1/catalog/treatments/:id/followup-rules', '/catalog/treatments/:id/followup-rules'], async (req, res) => {
-  try {
-    const rule = await catalogService.createFollowupRule(String(req.params.id), req.body, {
-      id: currentUser.id,
-      role: currentUser.role,
-      fullName: currentUser.name,
-    });
-    return sendSuccess(res, rule, {}, 201);
-  } catch (err: any) {
-    const status = err.statusCode || 400;
-    return sendError(res, status, err.code || 'BAD_REQUEST', err.message);
+app.get(
+  [
+    '/api/v1/catalog/treatments/:id/followup-rules',
+    '/catalog/treatments/:id/followup-rules',
+    '/api/v1/catalog/treatments/:id/follow-up-rules',
+    '/catalog/treatments/:id/follow-up-rules',
+  ],
+  (req, res) => {
+    try {
+      const rules = catalogService.getFollowupRules(String(req.params.id));
+      return sendSuccess(res, rules);
+    } catch (err: any) {
+      return sendError(res, 404, 'NOT_FOUND', err.message);
+    }
   }
-});
+);
+
+app.post(
+  [
+    '/api/v1/catalog/treatments/:id/followup-rules',
+    '/catalog/treatments/:id/followup-rules',
+    '/api/v1/catalog/treatments/:id/follow-up-rules',
+    '/catalog/treatments/:id/follow-up-rules',
+  ],
+  async (req, res) => {
+    try {
+      const rule = await catalogService.createFollowupRule(String(req.params.id), req.body, {
+        id: currentUser.id,
+        role: currentUser.role,
+        fullName: currentUser.name,
+      });
+      return sendSuccess(res, rule, {}, 201);
+    } catch (err: any) {
+      const status = err.statusCode || 400;
+      return sendError(res, status, err.code || 'BAD_REQUEST', err.message);
+    }
+  }
+);
+
+app.delete(
+  [
+    '/api/v1/catalog/treatments/:id/followup-rules/:ruleId',
+    '/catalog/treatments/:id/followup-rules/:ruleId',
+    '/api/v1/catalog/treatments/:id/follow-up-rules/:ruleId',
+    '/catalog/treatments/:id/follow-up-rules/:ruleId',
+  ],
+  async (req, res) => {
+    try {
+      const removed = await catalogService.deleteFollowupRule(
+        String(req.params.id),
+        String(req.params.ruleId),
+        { id: currentUser.id, role: currentUser.role }
+      );
+      return sendSuccess(res, removed);
+    } catch (err: any) {
+      const status = err.statusCode || 404;
+      return sendError(res, status, err.code || 'NOT_FOUND', err.message);
+    }
+  }
+);
 
 app.get(['/api/v1/catalog/guidance', '/catalog/guidance'], (req, res) => {
   const serviceId = req.query.serviceId as string | undefined;
@@ -6058,6 +6334,42 @@ app.post('/api/v1/packages/master', (req, res) => {
   return sendSuccess(res, newMaster, {}, 201);
 });
 
+app.patch('/api/v1/packages/master/:id', (req, res) => {
+  const pkg = masterPackages.find((p) => p.id === req.params.id);
+  if (!pkg) {
+    return sendError(res, 404, 'NOT_FOUND', 'Master package not found');
+  }
+  const body = req.body || {};
+  if (typeof body.name === 'string' && body.name.trim()) pkg.name = body.name.trim();
+  if (body.nameBn !== undefined) pkg.nameBn = body.nameBn || undefined;
+  if (typeof body.serviceCategory === 'string' && body.serviceCategory.trim()) {
+    pkg.serviceCategory = body.serviceCategory.trim();
+  }
+  if (body.totalSessions !== undefined) pkg.totalSessions = Math.max(1, Number(body.totalSessions) || pkg.totalSessions);
+  if (body.regularPriceBDT !== undefined) pkg.regularPriceBDT = Math.max(0, Number(body.regularPriceBDT) || 0);
+  if (body.packagePriceBDT !== undefined) pkg.packagePriceBDT = Math.max(0, Number(body.packagePriceBDT) || 0);
+  pkg.savingsBDT = Math.max(0, pkg.regularPriceBDT - pkg.packagePriceBDT);
+  if (body.validityMonths !== undefined) pkg.validityMonths = Math.max(1, Number(body.validityMonths) || pkg.validityMonths);
+  if (body.minIntervalDays !== undefined) pkg.minIntervalDays = Math.max(0, Number(body.minIntervalDays) || 0);
+  if (body.description !== undefined) pkg.description = String(body.description || '');
+  if (body.descriptionBn !== undefined) pkg.descriptionBn = body.descriptionBn || undefined;
+  if (Array.isArray(body.includedServices)) pkg.includedServices = body.includedServices;
+  if (body.isActive !== undefined) pkg.isActive = Boolean(body.isActive);
+
+  logAuditEvent('MASTER_PACKAGE_UPDATED', 'master_package', pkg.id, `Updated master package ${pkg.name}`);
+  return sendSuccess(res, pkg);
+});
+
+app.delete('/api/v1/packages/master/:id', (req, res) => {
+  const idx = masterPackages.findIndex((p) => p.id === req.params.id);
+  if (idx === -1) {
+    return sendError(res, 404, 'NOT_FOUND', 'Master package not found');
+  }
+  const [removed] = masterPackages.splice(idx, 1);
+  logAuditEvent('MASTER_PACKAGE_DELETED', 'master_package', removed.id, `Deleted master package ${removed.name}`);
+  return sendSuccess(res, { deleted: true, id: removed.id });
+});
+
 app.get('/api/v1/packages/deductions', (req, res) => {
   const { packageId } = req.query;
   let list = [...packageDeductions];
@@ -6441,6 +6753,8 @@ app.post('/api/v1/invoices', checkIdempotency, (req, res) => {
           quantity: z.number().min(1),
           unitPriceBDT: z.number().min(0),
           discountBDT: z.number().min(0).default(0),
+          itemType: z.enum(['procedure', 'package', 'product']).optional(),
+          inventoryItemId: z.string().optional(),
         })
       )
       .min(1, 'Invoice must contain at least one item'),
@@ -6459,6 +6773,41 @@ app.post('/api/v1/invoices', checkIdempotency, (req, res) => {
     return sendError(res, 404, 'NOT_FOUND', 'Patient not found');
   }
 
+  // Validate stock availability before mutating inventory
+  const requestedByItem = new Map<string, number>();
+  for (const it of data.items) {
+    if (it.itemType === 'product' && it.inventoryItemId) {
+      requestedByItem.set(
+        it.inventoryItemId,
+        (requestedByItem.get(it.inventoryItemId) || 0) + Number(it.quantity)
+      );
+    }
+  }
+  const todayDhaka = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dhaka' }).format(new Date());
+  for (const [invId, qty] of requestedByItem.entries()) {
+    const invItem = inventoryItems.find((i) => i.id === invId);
+    if (!invItem) {
+      return sendError(res, 404, 'NOT_FOUND', `Inventory product '${invId}' not found`);
+    }
+    const isExpired = invItem.status === 'expired' || (Boolean(invItem.expiryDate) && invItem.expiryDate < todayDhaka);
+    if (isExpired) {
+      return sendError(
+        res,
+        422,
+        'EXPIRED_ITEM',
+        `Cannot sell expired product "${invItem.name}" (Expiry: ${invItem.expiryDate}).`
+      );
+    }
+    if (invItem.currentStock < qty) {
+      return sendError(
+        res,
+        422,
+        'INSUFFICIENT_STOCK',
+        `Insufficient stock for ${invItem.name}. Available: ${invItem.currentStock}, requested: ${qty}.`
+      );
+    }
+  }
+
   const branch = branches.find((b) => b.id === data.branchId) || branches[0];
 
   let subtotal = 0;
@@ -6472,11 +6821,15 @@ app.post('/api/v1/invoices', checkIdempotency, (req, res) => {
       unitPriceBDT: it.unitPriceBDT,
       discountBDT: it.discountBDT,
       totalBDT: itemTotal,
+      itemType: it.itemType,
+      inventoryItemId: it.inventoryItemId,
     };
   });
 
   const vatAmount = (subtotal * data.vatPercent) / 100;
   const totalAmount = subtotal + vatAmount - data.discountBDT;
+
+  const actor = getRequestAuthUser() || currentUser;
 
   // Hard Rule 4: Paid and due are derived from payment records, starts at 0 paid
   const newInvoice: Invoice = {
@@ -6501,10 +6854,42 @@ app.post('/api/v1/invoices', checkIdempotency, (req, res) => {
     status: 'unpaid',
     payments: [],
     createdAt: new Date().toISOString(),
-    createdBy: currentUser.name,
+    createdBy: actor.name,
   };
 
   invoices.unshift(newInvoice);
+
+  // Atomically deduct retail stock (FEFO batches) and write audit trail
+  for (const [invId, qty] of requestedByItem.entries()) {
+    const invItem = inventoryItems.find((i) => i.id === invId);
+    if (!invItem) continue;
+    invItem.currentStock = Math.max(0, invItem.currentStock - qty);
+    invItem.status = invItem.currentStock <= invItem.reorderLevel ? 'low_stock' : 'in_stock';
+    if (Array.isArray(invItem.batches) && invItem.batches.length > 0) {
+      let remainingToDeduct = qty;
+      const sortedBatches = [...invItem.batches].sort((a, b) => (a.expiryDate || '').localeCompare(b.expiryDate || ''));
+      invItem.batches = sortedBatches.map((b) => {
+        if (remainingToDeduct <= 0 || b.quantity <= 0) return b;
+        const take = Math.min(b.quantity, remainingToDeduct);
+        remainingToDeduct -= take;
+        return { ...b, quantity: b.quantity - take };
+      });
+    }
+    stockAdjustments.unshift({
+      id: `stk-sale-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+      itemId: invItem.id,
+      itemName: invItem.name,
+      branchId: invItem.branchId,
+      batchNumber: invItem.batchNumber,
+      adjustmentType: 'sale',
+      quantityDelta: -qty,
+      balanceAfter: invItem.currentStock,
+      unitCostBDT: invItem.unitCostBDT,
+      reason: `POS Sale (${newInvoice.invoiceNumber}) — ${patient.name}`,
+      adjustedBy: actor.name,
+      adjustedAt: new Date().toISOString(),
+    });
+  }
 
   logAuditEvent(
     'INVOICE_CREATED',
@@ -6594,6 +6979,17 @@ app.post('/api/v1/invoices/:id/payments', checkIdempotency, (req, res) => {
 
 // Void Invoice (Hard Rule 3 & 6: Never hard delete, use void row with mandatory reason)
 app.post('/api/v1/invoices/:id/void', (req, res) => {
+  const actor = getRequestAuthUser() || currentUser;
+  const actorPerms = getActorPermissions(actor);
+  if (
+    !hasPermissionCode(actorPerms, 'billing:void') &&
+    !hasPermissionCode(actorPerms, 'invoices:void') &&
+    !hasPermissionCode(actorPerms, 'billing:*') &&
+    !hasPermissionCode(actorPerms, 'invoices:*')
+  ) {
+    return sendError(res, 403, 'FORBIDDEN', 'Missing permission to void invoices');
+  }
+
   const schema = z.object({
     reason: z.string().min(5, 'Reason for voiding must be at least 5 characters'),
   });
@@ -6613,9 +7009,10 @@ app.post('/api/v1/invoices/:id/void', (req, res) => {
   }
 
   invoice.status = 'void';
+  invoice.dueAmountBDT = 0;
   invoice.voidReason = parsed.data.reason;
   invoice.voidedAt = new Date().toISOString();
-  invoice.voidedBy = currentUser.name;
+  invoice.voidedBy = actor.name;
 
   // Mark all associated payments as reversed
   for (const pay of paymentRecords.filter((p) => p.invoiceId === invoice.id)) {
@@ -6623,14 +7020,380 @@ app.post('/api/v1/invoices/:id/void', (req, res) => {
     pay.reversalReason = `Invoice ${invoice.invoiceNumber} voided: ${parsed.data.reason}`;
   }
 
+  // Restore retail stock deducted by this invoice
+  for (const it of invoice.items) {
+    if (it.itemType === 'product' && it.inventoryItemId && it.quantity > 0) {
+      const invItem = inventoryItems.find((i) => i.id === it.inventoryItemId);
+      if (!invItem) continue;
+      invItem.currentStock += it.quantity;
+      invItem.status = invItem.currentStock <= invItem.reorderLevel ? 'low_stock' : 'in_stock';
+      if (Array.isArray(invItem.batches) && invItem.batches.length > 0) {
+        invItem.batches[0] = { ...invItem.batches[0], quantity: invItem.batches[0].quantity + it.quantity };
+      }
+      stockAdjustments.unshift({
+        id: `stk-void-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+        itemId: invItem.id,
+        itemName: invItem.name,
+        branchId: invItem.branchId,
+        batchNumber: invItem.batchNumber,
+        adjustmentType: 'restock',
+        quantityDelta: it.quantity,
+        balanceAfter: invItem.currentStock,
+        unitCostBDT: invItem.unitCostBDT,
+        reason: `Void reversal for ${invoice.invoiceNumber}: ${parsed.data.reason}`,
+        adjustedBy: actor.name,
+        adjustedAt: new Date().toISOString(),
+      });
+    }
+  }
+
+  // Cancel linked treatment packages
+  for (const pkg of packages) {
+    if (pkg.invoiceId === invoice.id && pkg.status === 'active') {
+      pkg.status = 'expired';
+    }
+  }
+
+  // Reverse pending/approved referral commissions tied to this invoice
+  for (const comm of referralCommissions) {
+    if (comm.invoiceId === invoice.id && (comm.status === 'pending' || comm.status === 'approved')) {
+      (comm as any).status = 'reversed';
+    }
+  }
+
   logAuditEvent(
     'INVOICE_VOIDED',
     'invoice',
     invoice.id,
-    `Voided invoice ${invoice.invoiceNumber}. Reason: ${parsed.data.reason}. Any related payments marked reversed.`
+    `Voided invoice ${invoice.invoiceNumber}. Reason: ${parsed.data.reason}. Payments reversed, stock restored, and linked packages/commissions updated.`
   );
 
   return sendSuccess(res, invoice);
+});
+
+// Daily Shift Closing Reports
+app.get('/api/v1/daily-closings', (req, res) => {
+  const actor = getRequestAuthUser() || currentUser;
+  const actorPerms = getActorPermissions(actor);
+  if (
+    !hasPermissionCode(actorPerms, 'billing:read') &&
+    !hasPermissionCode(actorPerms, 'daily_closing:read') &&
+    !hasPermissionCode(actorPerms, 'reports:read') &&
+    !hasPermissionCode(actorPerms, 'billing:*')
+  ) {
+    return sendError(res, 403, 'FORBIDDEN', 'Missing permission to view daily closing reports');
+  }
+  const branchId = req.query.branchId as string | undefined;
+  let list = [...dailyClosingReports];
+  if (branchId && branchId !== 'all') {
+    list = list.filter((c) => c.branchId === branchId);
+  }
+  list.sort((a, b) => b.closingDate.localeCompare(a.closingDate) || b.createdAt.localeCompare(a.createdAt));
+  return sendSuccess(res, list, { total: list.length });
+});
+
+app.post('/api/v1/daily-closings', (req, res) => {
+  const actor = getRequestAuthUser() || currentUser;
+  const actorPerms = getActorPermissions(actor);
+  if (
+    !hasPermissionCode(actorPerms, 'billing:create') &&
+    !hasPermissionCode(actorPerms, 'daily_closing:create') &&
+    !hasPermissionCode(actorPerms, 'billing:*')
+  ) {
+    return sendError(res, 403, 'FORBIDDEN', 'Missing permission to submit daily closing report');
+  }
+
+  const schema = z.object({
+    closingDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    branchId: z.string().optional(),
+    branchName: z.string().optional(),
+    openingCashBDT: z.number().min(0).default(0),
+    expectedCashBDT: z.number().min(0).default(0),
+    actualCashCountedBDT: z.number().min(0).default(0),
+    cashDifferenceBDT: z.number().default(0),
+    cardSettlementBDT: z.number().min(0).default(0),
+    mfsBkashSettlementBDT: z.number().min(0).default(0),
+    mfsNagadSettlementBDT: z.number().min(0).default(0),
+    bankTransferBDT: z.number().min(0).default(0),
+    totalCollectedBDT: z.number().min(0).default(0),
+    totalInvoicesCount: z.number().int().min(0).default(0),
+    notes: z.string().optional(),
+    status: z.enum(['draft', 'submitted', 'approved']).default('submitted'),
+  });
+
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return sendError(res, 400, 'VALIDATION_ERROR', 'Invalid daily closing payload', parsed.error.format());
+  }
+
+  const d = parsed.data;
+  const branch = resolvePrototypeBranch(d.branchId || actor.branchId);
+  const report: DailyClosingReport = {
+    id: `cls-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+    closingDate: d.closingDate,
+    cashierId: actor.id,
+    cashierName: actor.name,
+    branchId: branch.id,
+    branchName: d.branchName || branch.name,
+    openingCashBDT: d.openingCashBDT,
+    expectedCashBDT: d.expectedCashBDT,
+    actualCashCountedBDT: d.actualCashCountedBDT,
+    cashDifferenceBDT: d.cashDifferenceBDT,
+    cardSettlementBDT: d.cardSettlementBDT,
+    mfsBkashSettlementBDT: d.mfsBkashSettlementBDT,
+    mfsNagadSettlementBDT: d.mfsNagadSettlementBDT,
+    bankTransferBDT: d.bankTransferBDT,
+    totalCollectedBDT: d.totalCollectedBDT,
+    totalInvoicesCount: d.totalInvoicesCount,
+    notes: d.notes,
+    status: d.status,
+    createdAt: new Date().toISOString(),
+  };
+
+  dailyClosingReports.unshift(report);
+  logAuditEvent(
+    'DAILY_CLOSING_SUBMITTED',
+    'daily_closing',
+    report.id,
+    `Submitted daily cash closing for ${report.closingDate} (${report.branchName}) — Total collected: ৳ ${report.totalCollectedBDT}`
+  );
+  return sendSuccess(res, report, {}, 201);
+});
+
+// Refunds (Immutable Ledger)
+app.get('/api/v1/refunds', (req, res) => {
+  const actor = getRequestAuthUser() || currentUser;
+  const actorPerms = getActorPermissions(actor);
+  if (
+    !hasPermissionCode(actorPerms, 'billing:read') &&
+    !hasPermissionCode(actorPerms, 'invoices:read') &&
+    !hasPermissionCode(actorPerms, 'billing:*')
+  ) {
+    return sendError(res, 403, 'FORBIDDEN', 'Missing permission to view refunds');
+  }
+  const invoiceId = req.query.invoiceId ? String(req.query.invoiceId) : undefined;
+  const list = invoiceId ? paymentRefunds.filter((r) => r.invoiceId === invoiceId) : [...paymentRefunds];
+  return sendSuccess(res, list, { total: list.length });
+});
+
+app.post('/api/v1/refunds', checkIdempotency, (req, res) => {
+  const actor = getRequestAuthUser() || currentUser;
+  const actorPerms = getActorPermissions(actor);
+  if (
+    !hasPermissionCode(actorPerms, 'billing:refund') &&
+    !hasPermissionCode(actorPerms, 'invoices:void') &&
+    !hasPermissionCode(actorPerms, 'billing:*') &&
+    actor.role !== 'super_admin' &&
+    actor.role !== 'admin_manager'
+  ) {
+    return sendError(res, 403, 'FORBIDDEN', 'Only Super Admin or Clinic Manager can authorize refunds');
+  }
+
+  const schema = z.object({
+    invoiceId: z.string().min(1),
+    paymentId: z.string().min(1),
+    amountBDT: z.number().positive(),
+    method: z.string().optional(),
+    transactionRef: z.string().optional(),
+    reason: z.string().min(3),
+  });
+
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return sendError(res, 400, 'VALIDATION_ERROR', 'Invalid refund payload', parsed.error.format());
+  }
+
+  const d = parsed.data;
+  const invoice = invoices.find((inv) => inv.id === d.invoiceId);
+  if (!invoice) {
+    return sendError(res, 404, 'NOT_FOUND', 'Invoice not found');
+  }
+  if (invoice.status === 'void') {
+    return sendError(res, 409, 'INVOICE_VOIDED', 'Cannot refund a voided invoice');
+  }
+
+  const payment = paymentRecords.find((p) => p.id === d.paymentId && p.invoiceId === d.invoiceId && p.status === 'valid');
+  if (!payment) {
+    return sendError(res, 404, 'PAYMENT_NOT_FOUND', 'Valid payment record not found for this invoice');
+  }
+
+  const alreadyRefunded = paymentRefunds
+    .filter((r) => r.paymentId === payment.id && (r.status === 'approved' || r.status === 'completed'))
+    .reduce((sum, r) => sum + r.amountBDT, 0);
+
+  if (alreadyRefunded + d.amountBDT > payment.amountBDT + 0.01) {
+    return sendError(
+      res,
+      422,
+      'REFUND_EXCEEDS_PAID',
+      `Refund ৳ ${d.amountBDT} exceeds refundable balance ৳ ${(payment.amountBDT - alreadyRefunded).toFixed(2)}`
+    );
+  }
+
+  const now = new Date().toISOString();
+  const refund: InvoiceRefund = {
+    id: `refd-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+    refundNumber: `REF-${new Date().getFullYear()}-${String(paymentRefunds.length + 101).padStart(4, '0')}`,
+    invoiceId: invoice.id,
+    paymentId: payment.id,
+    amountBDT: Number(d.amountBDT.toFixed(2)),
+    currency: 'BDT',
+    method: d.method || payment.method || 'cash',
+    transactionRef: d.transactionRef?.trim() || undefined,
+    reason: d.reason.trim(),
+    status: 'completed',
+    requestedBy: actor.id,
+    approvedBy: actor.id,
+    paidAt: now,
+    createdAt: now,
+  };
+  paymentRefunds.unshift(refund);
+
+  const totalPaid = paymentRecords
+    .filter((p) => p.invoiceId === invoice.id && p.status === 'valid')
+    .reduce((sum, p) => sum + p.amountBDT, 0);
+  const totalInvRefunded = paymentRefunds
+    .filter((r) => r.invoiceId === invoice.id && (r.status === 'approved' || r.status === 'completed'))
+    .reduce((sum, r) => sum + r.amountBDT, 0);
+  const netPaid = Math.max(0, Number((totalPaid - totalInvRefunded).toFixed(2)));
+  invoice.paidAmountBDT = netPaid;
+  invoice.dueAmountBDT = Math.max(0, Number((invoice.totalAmountBDT - netPaid).toFixed(2)));
+  invoice.status =
+    netPaid <= 0.01 && totalInvRefunded > 0
+      ? 'refunded'
+      : invoice.dueAmountBDT <= 0.01
+      ? 'paid'
+      : 'partially_paid';
+
+  logAuditEvent(
+    'PAYMENT_REFUNDED',
+    'invoice',
+    invoice.id,
+    `Refunded ৳ ${refund.amountBDT.toLocaleString()} on ${invoice.invoiceNumber} (${refund.refundNumber}). Reason: ${refund.reason}`
+  );
+
+  saveIdempotency(req.headers['idempotency-key'] as string, 201, { data: refund });
+  return sendSuccess(res, refund, {}, 201);
+});
+
+// -------------------------------------------------------------
+// Endpoints: Clinic Operational Expenses Ledger
+// -------------------------------------------------------------
+
+app.get('/api/v1/expenses', (req, res) => {
+  const actor = getRequestAuthUser() || currentUser;
+  const actorPerms = getActorPermissions(actor);
+  if (
+    !hasPermissionCode(actorPerms, 'billing:read') &&
+    !hasPermissionCode(actorPerms, 'invoices:read') &&
+    !hasPermissionCode(actorPerms, 'reports:read') &&
+    !hasPermissionCode(actorPerms, 'daily_closing:read')
+  ) {
+    return sendError(res, 403, 'FORBIDDEN', 'Missing permission to view clinic expenses');
+  }
+
+  const { branchId, category, fromDate, toDate } = req.query as Record<string, string | undefined>;
+  let list = [...clinicExpenses];
+  if (branchId && branchId !== 'all') {
+    list = list.filter((e) => e.branchId === branchId);
+  }
+  if (category && category !== 'all') {
+    list = list.filter((e) => e.category === category);
+  }
+  if (fromDate) {
+    list = list.filter((e) => e.expenseDate >= fromDate);
+  }
+  if (toDate) {
+    list = list.filter((e) => e.expenseDate <= toDate);
+  }
+  list.sort((a, b) => (b.expenseDate + b.createdAt).localeCompare(a.expenseDate + a.createdAt));
+  return sendSuccess(res, list, { total: list.length });
+});
+
+app.post('/api/v1/expenses', (req, res) => {
+  const actor = getRequestAuthUser() || currentUser;
+  const actorPerms = getActorPermissions(actor);
+  if (
+    !hasPermissionCode(actorPerms, 'billing:create') &&
+    !hasPermissionCode(actorPerms, 'daily_closing:create') &&
+    !hasPermissionCode(actorPerms, 'reports:create')
+  ) {
+    return sendError(res, 403, 'FORBIDDEN', 'Missing permission to record clinic expenses');
+  }
+
+  const schema = z.object({
+    branchId: z.string().optional(),
+    category: z.enum([
+      'Rent & Utilities',
+      'Staff Salary & Allowance',
+      'Clinical Supplies & Consumables',
+      'Equipment & Maintenance',
+      'Marketing & Ads',
+      'Petty Cash & Misc',
+    ]),
+    title: z.string().trim().min(2, 'Expense title is required').max(255),
+    amountBDT: z.number().positive('Expense amount must be greater than zero'),
+    paymentMethod: z.enum(['cash', 'card', 'bkash', 'nagad', 'bank_transfer']).default('cash'),
+    expenseDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Valid YYYY-MM-DD expense date required'),
+    referenceNo: z.string().max(120).optional(),
+    notes: z.string().max(1000).optional(),
+  });
+
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return sendError(res, 400, 'VALIDATION_ERROR', 'Invalid expense payload', parsed.error.format());
+  }
+
+  const branch = resolvePrototypeBranch(parsed.data.branchId || actor.branchId);
+  const newExpense: ClinicExpense = {
+    id: `exp-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+    branchId: branch.id,
+    branchName: branch.name,
+    category: parsed.data.category as ClinicExpenseCategory,
+    title: parsed.data.title.trim(),
+    amountBDT: Number(parsed.data.amountBDT.toFixed(2)),
+    paymentMethod: parsed.data.paymentMethod,
+    expenseDate: parsed.data.expenseDate,
+    referenceNo: parsed.data.referenceNo?.trim() || undefined,
+    notes: parsed.data.notes?.trim() || undefined,
+    recordedById: actor.id,
+    recordedByName: actor.name,
+    createdAt: new Date().toISOString(),
+  };
+
+  clinicExpenses.unshift(newExpense);
+  logAuditEvent(
+    'EXPENSE_RECORDED',
+    'clinic_expense',
+    newExpense.id,
+    `Recorded ৳${newExpense.amountBDT} (${newExpense.category}: ${newExpense.title}) at ${branch.name}`
+  );
+  return sendSuccess(res, newExpense, {}, 201);
+});
+
+app.delete('/api/v1/expenses/:id', (req, res) => {
+  const actor = getRequestAuthUser() || currentUser;
+  const actorPerms = getActorPermissions(actor);
+  if (
+    !hasPermissionCode(actorPerms, 'billing:create') &&
+    !hasPermissionCode(actorPerms, 'daily_closing:create') &&
+    !hasPermissionCode(actorPerms, 'reports:create')
+  ) {
+    return sendError(res, 403, 'FORBIDDEN', 'Missing permission to delete clinic expenses');
+  }
+
+  const idx = clinicExpenses.findIndex((e) => e.id === req.params.id);
+  if (idx === -1) {
+    return sendError(res, 404, 'NOT_FOUND', 'Expense record not found');
+  }
+  const [removed] = clinicExpenses.splice(idx, 1);
+  logAuditEvent(
+    'EXPENSE_DELETED',
+    'clinic_expense',
+    removed.id,
+    `Deleted expense ${removed.title} (৳${removed.amountBDT})`
+  );
+  return sendSuccess(res, { deleted: true, id: removed.id });
 });
 
 // -------------------------------------------------------------
@@ -6768,7 +7531,16 @@ app.patch('/api/v1/inventory/:id', (req, res) => {
 
 // Stock Adjustments
 app.get('/api/v1/inventory/adjustments', (req, res) => {
-  return sendSuccess(res, stockAdjustments, { total: stockAdjustments.length });
+  const branchId = req.query.branchId as string | undefined;
+  let list = [...stockAdjustments];
+  if (branchId && branchId !== 'all') {
+    list = list.filter((adj) => {
+      if (adj.branchId) return adj.branchId === branchId;
+      const item = inventoryItems.find((i) => i.id === adj.itemId);
+      return !item || item.branchId === branchId;
+    });
+  }
+  return sendSuccess(res, list, { total: list.length });
 });
 
 app.post('/api/v1/inventory/adjust', checkIdempotency, (req, res) => {
@@ -6800,21 +7572,28 @@ app.post('/api/v1/inventory/adjust', checkIdempotency, (req, res) => {
     );
   }
 
+  const actor = getRequestAuthUser() || currentUser;
   item.currentStock = newStock;
-  item.status = newStock <= item.reorderLevel ? 'low_stock' : 'in_stock';
+  item.status =
+    parsed.data.adjustmentType === 'expired' && newStock === 0
+      ? 'expired'
+      : newStock <= item.reorderLevel
+      ? 'low_stock'
+      : 'in_stock';
 
   // Hard Rule 3 & 6: Non-destructive stock adjustments table
   const adjustment: StockAdjustment = {
     id: `stk-adj-${Date.now()}`,
     itemId: item.id,
     itemName: item.name,
+    branchId: item.branchId,
     batchNumber: parsed.data.batchNumber || item.batchNumber,
     adjustmentType: parsed.data.adjustmentType,
     quantityDelta: parsed.data.quantityDelta,
     balanceAfter: newStock,
     unitCostBDT: item.unitCostBDT,
     reason: parsed.data.reason,
-    adjustedBy: currentUser.name,
+    adjustedBy: actor.name,
     adjustedAt: new Date().toISOString(),
   };
 
@@ -6834,7 +7613,7 @@ app.post('/api/v1/inventory/adjust', checkIdempotency, (req, res) => {
 });
 
 // Suppliers
-app.get('/api/v1/inventory/suppliers', (req, res) => {
+app.get('/api/v1/inventory/suppliers', (_req, res) => {
   return sendSuccess(res, suppliers, { total: suppliers.length });
 });
 
@@ -6883,15 +7662,108 @@ app.post('/api/v1/inventory/suppliers', (req, res) => {
   return sendSuccess(res, newSupplier, {}, 201);
 });
 
+app.patch('/api/v1/inventory/suppliers/:id', (req, res) => {
+  const supplier = suppliers.find((s) => s.id === req.params.id);
+  if (!supplier) {
+    return sendError(res, 404, 'NOT_FOUND', 'Supplier not found');
+  }
+  const raw = req.body || {};
+  if (raw.name !== undefined) supplier.name = String(raw.name);
+  if (raw.contactPerson !== undefined) supplier.contactPerson = String(raw.contactPerson);
+  if (raw.phone !== undefined) supplier.phone = String(raw.phone);
+  if (raw.email !== undefined) supplier.email = String(raw.email);
+  if (raw.address !== undefined) supplier.address = String(raw.address);
+  if (Array.isArray(raw.brandsSupplied)) supplier.brandsSupplied = raw.brandsSupplied;
+  if (raw.paymentTerms !== undefined) supplier.paymentTerms = raw.paymentTerms;
+  if (raw.isActive !== undefined) supplier.isActive = Boolean(raw.isActive);
+  logAuditEvent('SUPPLIER_UPDATED', 'inventory', supplier.id, `Updated supplier ${supplier.name} (${supplier.code})`);
+  return sendSuccess(res, supplier);
+});
+
+app.get('/api/v1/inventory/supplier-payments', (req, res) => {
+  const supplierId = req.query.supplierId ? String(req.query.supplierId) : undefined;
+  const list = supplierId ? supplierPayments.filter((p) => p.supplierId === supplierId) : [...supplierPayments];
+  return sendSuccess(res, list, { total: list.length });
+});
+
+app.post('/api/v1/inventory/suppliers/:id/payments', checkIdempotency, (req, res) => {
+  const schema = z.object({
+    amountBDT: z.number().positive(),
+    method: z.enum(['cash', 'card', 'bkash', 'nagad', 'bank_transfer']).default('bank_transfer'),
+    transactionRef: z.string().optional(),
+    paidDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    notes: z.string().optional(),
+    branchId: z.string().optional(),
+    recordExpense: z.boolean().default(true),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return sendError(res, 400, 'VALIDATION_ERROR', 'Invalid supplier payment payload', parsed.error.format());
+  }
+  const supplier = suppliers.find((s) => s.id === req.params.id);
+  if (!supplier) {
+    return sendError(res, 404, 'NOT_FOUND', 'Supplier not found');
+  }
+  const actor = getRequestAuthUser() || currentUser;
+  const d = parsed.data;
+  const amount = Number(d.amountBDT.toFixed(2));
+  supplier.balanceDueBDT = Math.max(0, Number((supplier.balanceDueBDT - amount).toFixed(2)));
+  const branch = resolvePrototypeBranch(d.branchId || actor.branchId);
+  const paidDate = d.paidDate || new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dhaka' }).format(new Date());
+  const payNum = `SPAY-${new Date().getFullYear()}-${String(supplierPayments.length + 101).padStart(4, '0')}`;
+  const payment: SupplierPayment = {
+    id: `spay-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+    paymentNumber: payNum,
+    supplierId: supplier.id,
+    branchId: branch.id,
+    amountBDT: amount,
+    method: d.method,
+    transactionRef: d.transactionRef?.trim() || undefined,
+    paidDate,
+    notes: d.notes?.trim() || undefined,
+    paidById: actor.id,
+    paidByName: actor.name,
+    createdAt: new Date().toISOString(),
+  };
+  supplierPayments.unshift(payment);
+
+  if (d.recordExpense !== false) {
+    clinicExpenses.unshift({
+      id: `exp-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+      branchId: branch.id,
+      branchName: branch.name,
+      category: 'Clinical Supplies & Consumables',
+      title: `Supplier Payment: ${supplier.name}`,
+      amountBDT: amount,
+      paymentMethod: d.method,
+      expenseDate: paidDate,
+      referenceNo: d.transactionRef?.trim() || payNum,
+      notes: d.notes?.trim() || `Supplier settlement (${payNum})`,
+      recordedById: actor.id,
+      recordedByName: actor.name,
+      createdAt: new Date().toISOString(),
+    });
+  }
+
+  logAuditEvent('SUPPLIER_PAYMENT_RECORDED', 'inventory', supplier.id, `Paid ৳ ${amount.toLocaleString()} to ${supplier.name} (${payNum})`);
+  saveIdempotency(req.headers['idempotency-key'] as string, 201, { data: { supplier, payment } });
+  return sendSuccess(res, { supplier, payment }, {}, 201);
+});
+
 // Purchase Orders & GRN
-app.get('/api/v1/inventory/purchases', (req, res) => {
+app.get('/api/v1/inventory/purchases', (_req, res) => {
   return sendSuccess(res, purchaseOrders, { total: purchaseOrders.length });
+});
+
+app.get('/api/v1/inventory/grns', (_req, res) => {
+  return sendSuccess(res, goodsReceivedNotes, { total: goodsReceivedNotes.length });
 });
 
 app.post('/api/v1/inventory/purchases', (req, res) => {
   const schema = z.object({
     supplierId: z.string(),
     expectedDeliveryDate: z.string(),
+    invoiceNo: z.string().optional(),
     items: z.array(
       z.object({
         itemId: z.string(),
@@ -6930,23 +7802,27 @@ app.post('/api/v1/inventory/purchases', (req, res) => {
     };
   });
 
+  const actor = getRequestAuthUser() || currentUser;
   const poNumber = `PO-2026-${(80 + purchaseOrders.length + 1).toString().padStart(3, '0')}`;
   const newPO: PurchaseOrder = {
     id: `po-${Date.now()}`,
     poNumber,
+    invoiceNo: parsed.data.invoiceNo?.trim() || undefined,
     supplierId: supplier.id,
     supplierName: supplier.name,
-    orderDate: new Date().toISOString().split('T')[0],
+    orderDate: new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dhaka' }).format(new Date()),
     expectedDeliveryDate: parsed.data.expectedDeliveryDate,
     items,
     subtotalBDT: subtotal,
     taxBDT: 0,
     totalBDT: subtotal,
+    paidBDT: 0,
+    dueBDT: subtotal,
     status: 'ordered',
     paymentStatus: 'unpaid',
     notes: parsed.data.notes,
     createdAt: new Date().toISOString(),
-    createdBy: currentUser.name,
+    createdBy: actor.name,
   };
 
   purchaseOrders.unshift(newPO);
@@ -6959,6 +7835,185 @@ app.post('/api/v1/inventory/purchases', (req, res) => {
   );
 
   return sendSuccess(res, newPO, {}, 201);
+});
+
+app.post('/api/v1/inventory/purchases/:id/payments', checkIdempotency, (req, res) => {
+  const schema = z.object({
+    amountBDT: z.number().positive(),
+    method: z.enum(['cash', 'card', 'bkash', 'nagad', 'bank_transfer']).default('bank_transfer'),
+    transactionRef: z.string().optional(),
+    paidDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    notes: z.string().optional(),
+    branchId: z.string().optional(),
+    recordExpense: z.boolean().default(true),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return sendError(res, 400, 'VALIDATION_ERROR', 'Invalid PO payment payload', parsed.error.format());
+  }
+  const po = purchaseOrders.find((p) => p.id === req.params.id);
+  if (!po) {
+    return sendError(res, 404, 'NOT_FOUND', 'Purchase order not found');
+  }
+  const supplier = suppliers.find((s) => s.id === po.supplierId);
+  if (!supplier) {
+    return sendError(res, 404, 'NOT_FOUND', 'Supplier not found');
+  }
+
+  const d = parsed.data;
+  const amount = Number(d.amountBDT.toFixed(2));
+  const prevPaid = po.paidBDT ?? (po.paymentStatus === 'paid' ? po.totalBDT : 0);
+  const poRemaining = Math.max(0, po.totalBDT - prevPaid);
+  if (amount > poRemaining + 0.01) {
+    return sendError(res, 422, 'EXCEEDS_PO_DUE', `Payment ৳ ${amount} exceeds PO remaining due ৳ ${poRemaining.toFixed(2)}`);
+  }
+
+  po.paidBDT = Number((prevPaid + amount).toFixed(2));
+  po.dueBDT = Math.max(0, Number((po.totalBDT - po.paidBDT).toFixed(2)));
+  po.paymentStatus = po.dueBDT <= 0.01 ? 'paid' : po.paidBDT > 0 ? 'partial' : 'unpaid';
+  supplier.balanceDueBDT = Math.max(0, Number((supplier.balanceDueBDT - amount).toFixed(2)));
+
+  const actor = getRequestAuthUser() || currentUser;
+  const branch = resolvePrototypeBranch(d.branchId || actor.branchId);
+  const paidDate = d.paidDate || new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dhaka' }).format(new Date());
+  const payNum = `SPAY-${new Date().getFullYear()}-${String(supplierPayments.length + 101).padStart(4, '0')}`;
+  const payment: SupplierPayment = {
+    id: `spay-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+    paymentNumber: payNum,
+    supplierId: supplier.id,
+    purchaseOrderId: po.id,
+    branchId: branch.id,
+    amountBDT: amount,
+    method: d.method,
+    transactionRef: d.transactionRef?.trim() || undefined,
+    paidDate,
+    notes: d.notes?.trim() || undefined,
+    paidById: actor.id,
+    paidByName: actor.name,
+    createdAt: new Date().toISOString(),
+  };
+  supplierPayments.unshift(payment);
+
+  if (d.recordExpense !== false) {
+    clinicExpenses.unshift({
+      id: `exp-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+      branchId: branch.id,
+      branchName: branch.name,
+      category: 'Clinical Supplies & Consumables',
+      title: `Supplier Payment: ${supplier.name} (${po.poNumber})`,
+      amountBDT: amount,
+      paymentMethod: d.method,
+      expenseDate: paidDate,
+      referenceNo: d.transactionRef?.trim() || payNum,
+      notes: d.notes?.trim() || `PO payment settlement (${payNum})`,
+      recordedById: actor.id,
+      recordedByName: actor.name,
+      createdAt: new Date().toISOString(),
+    });
+  }
+
+  logAuditEvent('SUPPLIER_PAYMENT_RECORDED', 'inventory', po.id, `Paid ৳ ${amount.toLocaleString()} for PO ${po.poNumber} (${payNum})`);
+  saveIdempotency(req.headers['idempotency-key'] as string, 201, { data: { po, supplier, payment } });
+  return sendSuccess(res, { po, supplier, payment }, {}, 201);
+});
+
+app.post('/api/v1/inventory/purchases/:id/return', checkIdempotency, (req, res) => {
+  const schema = z.object({
+    reason: z.string().min(3),
+    items: z
+      .array(
+        z.object({
+          itemId: z.string().min(1),
+          returnQty: z.number().int().positive(),
+        })
+      )
+      .min(1),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return sendError(res, 400, 'VALIDATION_ERROR', 'Invalid purchase return payload', parsed.error.format());
+  }
+  const po = purchaseOrders.find((p) => p.id === req.params.id);
+  if (!po) {
+    return sendError(res, 404, 'NOT_FOUND', 'Purchase order not found');
+  }
+
+  const actor = getRequestAuthUser() || currentUser;
+  const returnLines: PurchaseReturn['items'] = [];
+  let totalReturn = 0;
+
+  for (const reqItem of parsed.data.items) {
+    const poLine = po.items.find((l) => l.itemId === reqItem.itemId);
+    if (!poLine) continue;
+    if (reqItem.returnQty > poLine.receivedQty) {
+      return sendError(res, 422, 'EXCEEDS_RECEIVED_QTY', `Cannot return ${reqItem.returnQty} of "${poLine.itemName}" — only ${poLine.receivedQty} received.`);
+    }
+    const inv = inventoryItems.find((i) => i.id === reqItem.itemId);
+    if (!inv) continue;
+    if (inv.currentStock < reqItem.returnQty) {
+      return sendError(res, 422, 'INSUFFICIENT_STOCK', `Insufficient stock on hand for "${inv.name}" (${inv.currentStock} available).`);
+    }
+    inv.currentStock -= reqItem.returnQty;
+    inv.status = inv.currentStock <= inv.reorderLevel ? 'low_stock' : 'in_stock';
+    poLine.receivedQty = Math.max(0, poLine.receivedQty - reqItem.returnQty);
+
+    const lineTotal = Number((reqItem.returnQty * poLine.unitCostBDT).toFixed(2));
+    totalReturn = Number((totalReturn + lineTotal).toFixed(2));
+    returnLines.push({
+      itemId: inv.id,
+      itemName: inv.name,
+      returnedQty: reqItem.returnQty,
+      unitCostBDT: poLine.unitCostBDT,
+      totalBDT: lineTotal,
+    });
+    stockAdjustments.unshift({
+      id: `stk-ret-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+      itemId: inv.id,
+      itemName: inv.name,
+      branchId: inv.branchId,
+      batchNumber: inv.batchNumber || '',
+      adjustmentType: 'audit_correction',
+      quantityDelta: -reqItem.returnQty,
+      balanceAfter: inv.currentStock,
+      unitCostBDT: poLine.unitCostBDT,
+      reason: `Purchase Return (${po.poNumber}): ${parsed.data.reason}`,
+      adjustedBy: actor.name,
+      adjustedAt: new Date().toISOString(),
+    });
+  }
+
+  if (returnLines.length === 0) {
+    return sendError(res, 400, 'VALIDATION_ERROR', 'No valid items specified for return');
+  }
+
+  po.totalBDT = Math.max(0, Number((po.totalBDT - totalReturn).toFixed(2)));
+  const currentDue = po.dueBDT ?? Math.max(0, po.totalBDT - (po.paidBDT || 0));
+  po.dueBDT = Math.max(0, Number((currentDue - totalReturn).toFixed(2)));
+  po.paymentStatus = po.dueBDT <= 0.01 ? 'paid' : (po.paidBDT || 0) > 0 ? 'partial' : 'unpaid';
+
+  const supplier = suppliers.find((s) => s.id === po.supplierId);
+  if (supplier) {
+    supplier.balanceDueBDT = Math.max(0, Number((supplier.balanceDueBDT - totalReturn).toFixed(2)));
+  }
+
+  const branch = resolvePrototypeBranch(actor.branchId);
+  const purchaseReturn: PurchaseReturn = {
+    id: `pret-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+    returnNumber: `PRET-${new Date().getFullYear()}-${String(purchaseReturns.length + 101).padStart(4, '0')}`,
+    purchaseOrderId: po.id,
+    supplierId: po.supplierId,
+    branchId: branch.id,
+    items: returnLines,
+    totalReturnBDT: totalReturn,
+    reason: parsed.data.reason.trim(),
+    returnedByName: actor.name,
+    createdAt: new Date().toISOString(),
+  };
+  purchaseReturns.unshift(purchaseReturn);
+
+  logAuditEvent('PURCHASE_RETURN_RECORDED', 'inventory', po.id, `Returned ৳ ${totalReturn.toLocaleString()} on PO ${po.poNumber}`);
+  saveIdempotency(req.headers['idempotency-key'] as string, 201, { data: { po, purchaseReturn } });
+  return sendSuccess(res, { po, purchaseReturn }, {}, 201);
 });
 
 // Receive GRN
@@ -6987,6 +8042,7 @@ app.post('/api/v1/inventory/purchases/:id/receive', (req, res) => {
     return sendError(res, 400, 'VALIDATION_ERROR', 'Invalid GRN payload', parsed.error.format());
   }
 
+  const actor = getRequestAuthUser() || currentUser;
   let totalReceivedCost = 0;
   const grnItems: any[] = [];
 
@@ -7017,13 +8073,14 @@ app.post('/api/v1/inventory/purchases/:id/receive', (req, res) => {
         id: `stk-adj-${Date.now()}-${rec.itemId}`,
         itemId: inv.id,
         itemName: inv.name,
+        branchId: inv.branchId,
         batchNumber: rec.batchNumber,
         adjustmentType: 'restock',
         quantityDelta: rec.receivedQty,
         balanceAfter: inv.currentStock,
         unitCostBDT: unitCost,
         reason: `Goods Received Note for PO ${po.poNumber}. Supplier Invoice: ${parsed.data.invoiceRefNumber || 'N/A'}`,
-        adjustedBy: currentUser.name,
+        adjustedBy: actor.name,
         adjustedAt: new Date().toISOString(),
       });
     }
@@ -7045,6 +8102,12 @@ app.post('/api/v1/inventory/purchases/:id/receive', (req, res) => {
     });
   }
 
+  // Increase supplier balance due for newly received goods
+  const supplier = suppliers.find((s) => s.id === po.supplierId);
+  if (supplier && totalReceivedCost > 0) {
+    supplier.balanceDueBDT = Number((supplier.balanceDueBDT + totalReceivedCost).toFixed(2));
+  }
+
   // Update PO status
   const allFulfilled = po.items.every((it) => it.receivedQty >= it.orderedQty);
   po.status = allFulfilled ? 'received' : 'partially_received';
@@ -7058,7 +8121,7 @@ app.post('/api/v1/inventory/purchases/:id/receive', (req, res) => {
     supplierId: po.supplierId,
     supplierName: po.supplierName,
     receivedDate: new Date().toISOString().split('T')[0],
-    receivedBy: currentUser.name,
+    receivedBy: actor.name,
     invoiceRefNumber: parsed.data.invoiceRefNumber,
     items: grnItems,
     totalCostBDT: totalReceivedCost,
@@ -7145,6 +8208,7 @@ app.post(
       unitCostBDT: z.number().min(0).default(0),
       vendorName: z.string().optional(),
       storageLocation: z.string().optional(),
+      expiryDate: z.string().optional(),
       branchId: z.string().optional(),
     });
     const parsed = schema.safeParse(req.body);
@@ -7168,6 +8232,7 @@ app.post(
       unitCostBDT: d.unitCostBDT,
       vendorName: d.vendorName?.trim() || undefined,
       storageLocation: d.storageLocation?.trim() || undefined,
+      expiryDate: d.expiryDate?.trim() || undefined,
       isSellable: false,
       branchId: targetBranch.id,
       branchName: targetBranch.name,
@@ -7218,6 +8283,7 @@ app.patch(
     if (raw.unitCostBDT !== undefined) item.unitCostBDT = Number(raw.unitCostBDT);
     if (raw.vendorName !== undefined) item.vendorName = raw.vendorName;
     if (raw.storageLocation !== undefined) item.storageLocation = raw.storageLocation;
+    if (raw.expiryDate !== undefined) item.expiryDate = raw.expiryDate || undefined;
     if (raw.isActive !== undefined) item.isActive = Boolean(raw.isActive);
     item.status = computePreviewStoreStatus(item.currentStock, item.reorderLevel);
     item.updatedAt = new Date().toISOString();
@@ -7236,6 +8302,8 @@ app.post(
       vendorName: z.string().optional(),
       referenceNo: z.string().optional(),
       notes: z.string().optional(),
+      recordExpense: z.boolean().default(true),
+      paymentMethod: z.enum(['cash', 'card', 'bkash', 'nagad', 'bank_transfer']).default('cash'),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return sendError(res, 400, 'VALIDATION_ERROR', 'Invalid stock-in payload', parsed.error.format());
@@ -7249,6 +8317,8 @@ app.post(
     item.status = computePreviewStoreStatus(item.currentStock, item.reorderLevel);
     item.updatedAt = new Date().toISOString();
 
+    const totalValue = Number((d.quantity * item.unitCostBDT).toFixed(2));
+    const refNo = d.referenceNo?.trim() || `STK-IN-${Date.now().toString().slice(-4)}`;
     const ledgerEntry: StoreLedgerEntry = {
       id: `str-ldg-${Date.now()}`,
       itemId: item.id,
@@ -7259,9 +8329,9 @@ app.post(
       quantityDelta: d.quantity,
       balanceAfter: item.currentStock,
       unitCostBDT: item.unitCostBDT,
-      totalValueBDT: Number((d.quantity * item.unitCostBDT).toFixed(2)),
+      totalValueBDT: totalValue,
       department: 'Central Store',
-      referenceNo: d.referenceNo?.trim() || `STK-IN-${Date.now().toString().slice(-4)}`,
+      referenceNo: refNo,
       reason: d.notes?.trim() || `Store purchase / restock from ${item.vendorName || 'Vendor'}`,
       performedByName: actor.name,
       branchId: item.branchId,
@@ -7269,6 +8339,26 @@ app.post(
       createdAt: item.updatedAt,
     };
     storeLedgerEntries.unshift(ledgerEntry);
+
+    if (d.recordExpense !== false && totalValue > 0) {
+      const expenseDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dhaka' }).format(new Date());
+      clinicExpenses.unshift({
+        id: `exp-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+        branchId: item.branchId,
+        branchName: item.branchName,
+        category: 'Clinical Supplies & Consumables',
+        title: `Store Restock: ${item.name} (${d.quantity} ${item.unit})`,
+        amountBDT: totalValue,
+        paymentMethod: d.paymentMethod,
+        expenseDate,
+        referenceNo: refNo,
+        notes: d.notes?.trim() || `Clinic Store stock-in from ${item.vendorName || 'Vendor'}`,
+        recordedById: actor.id,
+        recordedByName: actor.name,
+        createdAt: item.updatedAt,
+      });
+    }
+
     saveIdempotency(req.headers['idempotency-key'] as string, 201, { data: { item, ledgerEntry } });
     return sendSuccess(res, { item, ledgerEntry }, {}, 201);
   }

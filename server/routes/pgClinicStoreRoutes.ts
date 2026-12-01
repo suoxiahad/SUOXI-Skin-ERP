@@ -103,6 +103,7 @@ export function createPgClinicStoreRouter(deps: PgClinicStoreRouterDeps): expres
         unitCostBDT: z.number().min(0).default(0),
         vendorName: z.string().optional(),
         storageLocation: z.string().optional(),
+        expiryDate: z.string().optional(),
         branchId: z.string().optional(),
       });
       const parsed = schema.safeParse(req.body);
@@ -158,6 +159,8 @@ export function createPgClinicStoreRouter(deps: PgClinicStoreRouterDeps): expres
         vendorName: z.string().optional(),
         referenceNo: z.string().optional(),
         notes: z.string().optional(),
+        recordExpense: z.boolean().default(true),
+        paymentMethod: z.enum(['cash', 'card', 'bkash', 'nagad', 'bank_transfer']).default('cash'),
       });
       const parsed = schema.safeParse(req.body);
       if (!parsed.success) {

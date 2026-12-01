@@ -9,11 +9,14 @@ import type {
   GoodsReceivedNote,
   GRNItem,
   InventoryItem,
+  PaymentMethod,
   ProductBatch,
   PurchaseOrder,
   PurchaseOrderItem,
+  PurchaseReturn,
   StockAdjustment,
   Supplier,
+  SupplierPayment,
   User,
 } from '../../src/types/index.ts';
 import { pgQuery, withPgTransaction } from '../db/pgPool.ts';
@@ -74,6 +77,7 @@ function mapStockAdjustmentRow(row: Record<string, unknown>): StockAdjustment {
     id: String(row.id),
     itemId: String(row.item_id),
     itemName: String(row.item_name),
+    branchId: row.branch_id ? String(row.branch_id) : undefined,
     batchNumber: String(row.batch_number || ''),
     adjustmentType: row.adjustment_type as StockAdjustment['adjustmentType'],
     quantityDelta: toNumber(row.quantity_delta),
@@ -412,10 +416,31 @@ export const pgInventoryRepo = {
   // ---------------------------------------------------------------------------
   // Non-Destructive Stock Adjustments (ACID Row-Locked)
   // ---------------------------------------------------------------------------
-  async listAdjustments(limit = 200): Promise<StockAdjustment[]> {
+  async listAdjustments(limit = 200, branchId?: string): Promise<StockAdjustment[]> {
+    const safeLimit = Math.min(Math.max(limit, 1), 1000);
+    if (branchId && branchId !== 'all') {
+      const res = await pgQuery(
+        `
+        SELECT sa.*, COALESCE(sa.branch_id, ii.branch_id) AS branch_id
+        FROM stock_adjustments sa
+        LEFT JOIN inventory_items ii ON ii.id = sa.item_id
+        WHERE COALESCE(sa.branch_id, ii.branch_id) = $1
+        ORDER BY sa.adjusted_at DESC
+        LIMIT $2
+        `,
+        [branchId, safeLimit]
+      );
+      return res.rows.map((r) => mapStockAdjustmentRow(r as Record<string, unknown>));
+    }
     const res = await pgQuery(
-      'SELECT * FROM stock_adjustments ORDER BY adjusted_at DESC LIMIT $1',
-      [Math.min(Math.max(limit, 1), 1000)]
+      `
+      SELECT sa.*, COALESCE(sa.branch_id, ii.branch_id) AS branch_id
+      FROM stock_adjustments sa
+      LEFT JOIN inventory_items ii ON ii.id = sa.item_id
+      ORDER BY sa.adjusted_at DESC
+      LIMIT $1
+      `,
+      [safeLimit]
     );
     return res.rows.map((r) => mapStockAdjustmentRow(r as Record<string, unknown>));
   },
@@ -470,16 +495,17 @@ export const pgInventoryRepo = {
       const adjRes = await client.query(
         `
         INSERT INTO stock_adjustments (
-          id, item_id, item_name, batch_number, adjustment_type,
+          id, item_id, item_name, branch_id, batch_number, adjustment_type,
           quantity_delta, balance_after, unit_cost_bdt, reason, adjusted_by, adjusted_at
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW())
         RETURNING *
         `,
         [
           adjId,
           item.id,
           item.name,
+          item.branchId,
           batchNumber,
           input.adjustmentType,
           input.quantityDelta,
@@ -595,6 +621,254 @@ export const pgInventoryRepo = {
     });
   },
 
+  async updateSupplier(
+    id: string,
+    patch: Partial<{
+      name: string;
+      contactPerson: string;
+      phone: string;
+      email: string;
+      address: string;
+      brandsSupplied: string[];
+      paymentTerms: Supplier['paymentTerms'];
+      isActive: boolean;
+    }>,
+    actor: User,
+    ipAddress: string
+  ): Promise<Supplier | null> {
+    return withPgTransaction(async (client) => {
+      const curRes = await client.query('SELECT * FROM suppliers WHERE id = $1 FOR UPDATE', [id]);
+      if (curRes.rowCount === 0) return null;
+      const cur = mapSupplierRow(curRes.rows[0] as Record<string, unknown>);
+
+      const upd = await client.query(
+        `
+        UPDATE suppliers
+        SET name = $2,
+            contact_person = $3,
+            phone = $4,
+            email = $5,
+            address = $6,
+            brands_supplied = $7::jsonb,
+            payment_terms = $8,
+            is_active = $9
+        WHERE id = $1
+        RETURNING *
+        `,
+        [
+          id,
+          patch.name ?? cur.name,
+          patch.contactPerson ?? cur.contactPerson,
+          patch.phone ?? cur.phone,
+          patch.email ?? cur.email,
+          patch.address ?? cur.address,
+          JSON.stringify(patch.brandsSupplied ?? cur.brandsSupplied),
+          patch.paymentTerms ?? cur.paymentTerms,
+          patch.isActive !== undefined ? patch.isActive : cur.isActive,
+        ]
+      );
+      const updated = mapSupplierRow(upd.rows[0] as Record<string, unknown>);
+      await pgLogAuditEvent(
+        actor,
+        'SUPPLIER_UPDATED',
+        'inventory',
+        updated.id,
+        `Updated supplier ${updated.name} (${updated.code})`,
+        ipAddress,
+        client
+      );
+      return updated;
+    });
+  },
+
+  async listSupplierPayments(supplierId?: string): Promise<SupplierPayment[]> {
+    const res = supplierId
+      ? await pgQuery('SELECT * FROM supplier_payments WHERE supplier_id = $1 ORDER BY paid_date DESC, created_at DESC', [supplierId])
+      : await pgQuery('SELECT * FROM supplier_payments ORDER BY paid_date DESC, created_at DESC LIMIT 300');
+    return res.rows.map((r) => ({
+      id: String(r.id),
+      paymentNumber: String(r.payment_number),
+      supplierId: String(r.supplier_id),
+      purchaseOrderId: r.purchase_order_id ? String(r.purchase_order_id) : undefined,
+      branchId: r.branch_id ? String(r.branch_id) : undefined,
+      amountBDT: toNumber(r.amount_bdt),
+      method: (r.method as PaymentMethod) || 'bank_transfer',
+      transactionRef: r.transaction_ref ? String(r.transaction_ref) : undefined,
+      paidDate: toDateOnly(r.paid_date),
+      notes: r.notes ? String(r.notes) : undefined,
+      paidById: r.paid_by_id ? String(r.paid_by_id) : undefined,
+      paidByName: String(r.paid_by_name || ''),
+      createdAt: toIsoString(r.created_at),
+    }));
+  },
+
+  async recordSupplierPayment(
+    supplierId: string,
+    input: {
+      amountBDT: number;
+      method: PaymentMethod;
+      transactionRef?: string;
+      paidDate?: string;
+      notes?: string;
+      branchId?: string;
+      recordExpense?: boolean;
+      purchaseOrderId?: string;
+    },
+    actor: User,
+    ipAddress: string
+  ): Promise<{ supplier: Supplier; payment: SupplierPayment; po?: PurchaseOrder }> {
+    return withPgTransaction(async (client) => {
+      const supRes = await client.query('SELECT * FROM suppliers WHERE id = $1 FOR UPDATE', [supplierId]);
+      if (supRes.rowCount === 0) {
+        const err = new Error('Supplier not found') as Error & { statusCode?: number; code?: string };
+        err.statusCode = 404;
+        err.code = 'NOT_FOUND';
+        throw err;
+      }
+      const supRow = supRes.rows[0];
+      const currentBalance = toNumber(supRow.balance_due_bdt, 0);
+      const amount = Number(Number(input.amountBDT).toFixed(2));
+      if (!Number.isFinite(amount) || amount <= 0) {
+        const err = new Error('Payment amount must be greater than zero') as Error & { statusCode?: number; code?: string };
+        err.statusCode = 400;
+        err.code = 'VALIDATION_ERROR';
+        throw err;
+      }
+
+      let updatedPo: PurchaseOrder | undefined;
+      if (input.purchaseOrderId) {
+        const poRes = await client.query('SELECT * FROM purchase_orders WHERE id = $1 FOR UPDATE', [input.purchaseOrderId]);
+        if (poRes.rowCount === 0) {
+          const err = new Error('Purchase order not found') as Error & { statusCode?: number; code?: string };
+          err.statusCode = 404;
+          err.code = 'NOT_FOUND';
+          throw err;
+        }
+        const poCur = mapPurchaseOrderRow(poRes.rows[0] as Record<string, unknown>);
+        const prevPaid = poCur.paidBDT || 0;
+        const poTotal = poCur.totalBDT || 0;
+        const poRemaining = Math.max(0, poTotal - prevPaid);
+        if (amount > poRemaining + 0.01) {
+          const err = new Error(
+            `Payment ৳ ${amount} exceeds PO remaining due ৳ ${poRemaining.toFixed(2)}`
+          ) as Error & { statusCode?: number; code?: string };
+          err.statusCode = 422;
+          err.code = 'EXCEEDS_PO_DUE';
+          throw err;
+        }
+        const nextPaid = Number((prevPaid + amount).toFixed(2));
+        const nextDue = Math.max(0, Number((poTotal - nextPaid).toFixed(2)));
+        const nextPayStatus: PurchaseOrder['paymentStatus'] =
+          nextDue <= 0.01 ? 'paid' : nextPaid > 0 ? 'partial' : 'unpaid';
+        const poUpd = await client.query(
+          `
+          UPDATE purchase_orders
+          SET paid_bdt = $2, due_bdt = $3, payment_status = $4
+          WHERE id = $1
+          RETURNING *
+          `,
+          [poCur.id, nextPaid, nextDue, nextPayStatus]
+        );
+        updatedPo = mapPurchaseOrderRow(poUpd.rows[0] as Record<string, unknown>);
+      }
+
+      const nextSupDue = Math.max(0, Number((currentBalance - amount).toFixed(2)));
+      const supUpd = await client.query(
+        'UPDATE suppliers SET balance_due_bdt = $2 WHERE id = $1 RETURNING *',
+        [supplierId, nextSupDue]
+      );
+      const supplier = mapSupplierRow(supUpd.rows[0] as Record<string, unknown>);
+
+      const branch = await pgRequireBranch(input.branchId || actor.branchId, client);
+      const paidDate = input.paidDate || new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dhaka' }).format(new Date());
+      const payId = `spay-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
+      const payNum = `SPAY-${new Date().getFullYear()}-${crypto.randomInt(1000, 9999)}`;
+
+      const insPay = await client.query(
+        `
+        INSERT INTO supplier_payments (
+          id, payment_number, supplier_id, purchase_order_id, branch_id,
+          amount_bdt, method, transaction_ref, paid_date, notes, paid_by_id, paid_by_name
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::date, $10, $11, $12)
+        RETURNING *
+        `,
+        [
+          payId,
+          payNum,
+          supplierId,
+          input.purchaseOrderId || null,
+          branch.id,
+          amount,
+          input.method,
+          input.transactionRef?.trim() || null,
+          paidDate,
+          input.notes?.trim() || null,
+          actor.id,
+          actor.name,
+        ]
+      );
+
+      if (input.recordExpense !== false) {
+        const expId = `exp-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
+        const expTitle = updatedPo
+          ? `Supplier Payment: ${supplier.name} (${updatedPo.poNumber})`
+          : `Supplier Payment: ${supplier.name}`;
+        await client.query(
+          `
+          INSERT INTO clinic_expenses (
+            id, branch_id, branch_name, category, title, amount_bdt,
+            payment_method, expense_date, reference_no, notes, recorded_by_id, recorded_by_name
+          )
+          VALUES ($1, $2, $3, 'Clinical Supplies & Consumables', $4, $5, $6, $7::date, $8, $9, $10, $11)
+          `,
+          [
+            expId,
+            branch.id,
+            branch.name,
+            expTitle,
+            amount,
+            input.method,
+            paidDate,
+            input.transactionRef?.trim() || payNum,
+            input.notes?.trim() || `Supplier settlement (${payNum})`,
+            actor.id,
+            actor.name,
+          ]
+        );
+      }
+
+      await pgLogAuditEvent(
+        actor,
+        'SUPPLIER_PAYMENT_RECORDED',
+        'inventory',
+        supplier.id,
+        `Paid ৳ ${amount.toLocaleString()} to ${supplier.name} via ${input.method} (${payNum})${updatedPo ? ` for PO ${updatedPo.poNumber}` : ''}`,
+        ipAddress,
+        client
+      );
+
+      const pr = insPay.rows[0];
+      const payment: SupplierPayment = {
+        id: String(pr.id),
+        paymentNumber: String(pr.payment_number),
+        supplierId: String(pr.supplier_id),
+        purchaseOrderId: pr.purchase_order_id ? String(pr.purchase_order_id) : undefined,
+        branchId: pr.branch_id ? String(pr.branch_id) : undefined,
+        amountBDT: toNumber(pr.amount_bdt),
+        method: (pr.method as PaymentMethod) || 'bank_transfer',
+        transactionRef: pr.transaction_ref ? String(pr.transaction_ref) : undefined,
+        paidDate: toDateOnly(pr.paid_date),
+        notes: pr.notes ? String(pr.notes) : undefined,
+        paidById: pr.paid_by_id ? String(pr.paid_by_id) : undefined,
+        paidByName: String(pr.paid_by_name || actor.name),
+        createdAt: toIsoString(pr.created_at),
+      };
+
+      return { supplier, payment, po: updatedPo };
+    });
+  },
+
   // ---------------------------------------------------------------------------
   // Purchase Orders & Goods Received Notes (GRN)
   // ---------------------------------------------------------------------------
@@ -612,6 +886,7 @@ export const pgInventoryRepo = {
     input: {
       supplierId: string;
       expectedDeliveryDate: string;
+      invoiceNo?: string;
       items: Array<{ itemId: string; orderedQty: number; unitCostBDT: number }>;
       notes?: string;
     },
@@ -661,20 +936,21 @@ export const pgInventoryRepo = {
       const ins = await client.query(
         `
         INSERT INTO purchase_orders (
-          id, po_number, supplier_id, supplier_name, order_date, expected_delivery_date,
+          id, po_number, invoice_no, supplier_id, supplier_name, order_date, expected_delivery_date,
           items, subtotal_bdt, discount_bdt, tax_bdt, total_bdt, paid_bdt, due_bdt,
           status, payment_status, notes, created_by
         )
         VALUES (
-          $1, $2, $3, $4, $5::date, $6::date,
-          $7::jsonb, $8, 0, 0, $8, 0, $8,
-          'ordered', 'unpaid', $9, $10
+          $1, $2, $3, $4, $5, $6::date, $7::date,
+          $8::jsonb, $9, 0, 0, $9, 0, $9,
+          'ordered', 'unpaid', $10, $11
         )
         RETURNING *
         `,
         [
           id,
           poNumber,
+          input.invoiceNo?.trim() || null,
           supplier.id,
           supplier.name,
           orderDate,
@@ -793,15 +1069,16 @@ export const pgInventoryRepo = {
           await client.query(
             `
             INSERT INTO stock_adjustments (
-              id, item_id, item_name, batch_number, adjustment_type,
+              id, item_id, item_name, branch_id, batch_number, adjustment_type,
               quantity_delta, balance_after, unit_cost_bdt, reason, adjusted_by, adjusted_at
             )
-            VALUES ($1, $2, $3, $4, 'restock', $5, $6, $7, $8, $9, NOW())
+            VALUES ($1, $2, $3, $4, $5, 'restock', $6, $7, $8, $9, $10, NOW())
             `,
             [
               adjId,
               inv.id,
               inv.name,
+              inv.branchId,
               rec.batchNumber,
               rec.receivedQty,
               nextStock,
@@ -944,6 +1221,189 @@ export const pgInventoryRepo = {
       );
 
       return { po: updatedPo, grn };
+    });
+  },
+
+  async recordPurchaseReturn(
+    poId: string,
+    input: {
+      reason: string;
+      items: Array<{ itemId: string; returnQty: number }>;
+    },
+    actor: User,
+    ipAddress: string
+  ): Promise<{ po: PurchaseOrder; purchaseReturn: PurchaseReturn }> {
+    return withPgTransaction(async (client) => {
+      const poRes = await client.query('SELECT * FROM purchase_orders WHERE id = $1 FOR UPDATE', [poId]);
+      if (poRes.rowCount === 0) {
+        const err = new Error('Purchase order not found') as Error & { statusCode?: number; code?: string };
+        err.statusCode = 404;
+        err.code = 'NOT_FOUND';
+        throw err;
+      }
+      const po = mapPurchaseOrderRow(poRes.rows[0] as Record<string, unknown>);
+      const poItems = [...po.items];
+      const returnLines: PurchaseReturn['items'] = [];
+      let totalReturn = 0;
+
+      for (const reqItem of input.items) {
+        if (!reqItem.returnQty || reqItem.returnQty <= 0) continue;
+        const poLine = poItems.find((l) => l.itemId === reqItem.itemId);
+        if (!poLine) continue;
+        if (reqItem.returnQty > poLine.receivedQty) {
+          const err = new Error(
+            `Cannot return ${reqItem.returnQty} of "${poLine.itemName}" — only ${poLine.receivedQty} received.`
+          ) as Error & { statusCode?: number; code?: string };
+          err.statusCode = 422;
+          err.code = 'EXCEEDS_RECEIVED_QTY';
+          throw err;
+        }
+
+        const invRes = await client.query('SELECT * FROM inventory_items WHERE id = $1 FOR UPDATE', [reqItem.itemId]);
+        if (invRes.rowCount === 0) continue;
+        const inv = mapInventoryRow(invRes.rows[0] as Record<string, unknown>);
+        if (inv.currentStock < reqItem.returnQty) {
+          const err = new Error(
+            `Insufficient stock on hand for "${inv.name}" (${inv.currentStock} available) to return ${reqItem.returnQty}.`
+          ) as Error & { statusCode?: number; code?: string };
+          err.statusCode = 422;
+          err.code = 'INSUFFICIENT_STOCK';
+          throw err;
+        }
+
+        const nextStock = inv.currentStock - reqItem.returnQty;
+        const nextStatus = computeInventoryStatus(nextStock, inv.reorderLevel, inv.expiryDate);
+        await client.query(
+          'UPDATE inventory_items SET current_stock = $2, status = $3, updated_at = NOW() WHERE id = $1',
+          [inv.id, nextStock, nextStatus]
+        );
+
+        const lineReturnTotal = Number((reqItem.returnQty * poLine.unitCostBDT).toFixed(2));
+        totalReturn = Number((totalReturn + lineReturnTotal).toFixed(2));
+        poLine.receivedQty = Math.max(0, poLine.receivedQty - reqItem.returnQty);
+
+        returnLines.push({
+          itemId: inv.id,
+          itemName: inv.name,
+          returnedQty: reqItem.returnQty,
+          unitCostBDT: poLine.unitCostBDT,
+          totalBDT: lineReturnTotal,
+        });
+
+        await client.query(
+          `
+          INSERT INTO stock_adjustments (
+            id, item_id, item_name, branch_id, batch_number, adjustment_type,
+            quantity_delta, balance_after, unit_cost_bdt, reason, adjusted_by, adjusted_at
+          )
+          VALUES ($1, $2, $3, $4, $5, 'audit_correction', $6, $7, $8, $9, $10, NOW())
+          `,
+          [
+            `stk-ret-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+            inv.id,
+            inv.name,
+            inv.branchId,
+            inv.batchNumber || '',
+            -reqItem.returnQty,
+            nextStock,
+            poLine.unitCostBDT,
+            `Purchase Return (${po.poNumber}): ${input.reason}`,
+            actor.name,
+          ]
+        );
+
+        await client.query(
+          `
+          INSERT INTO stock_movements (
+            id, branch_id, inventory_item_id, batch_number, movement_type,
+            quantity_delta, balance_after, unit_cost_bdt, reference_type, reference_id, reason, performed_by
+          )
+          VALUES ($1, $2, $3, $4, 'purchase_return', $5, $6, $7, 'purchase_order', $8, $9, $10)
+          `,
+          [
+            `smv-ret-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+            inv.branchId,
+            inv.id,
+            inv.batchNumber || null,
+            -reqItem.returnQty,
+            nextStock,
+            poLine.unitCostBDT,
+            po.id,
+            `Purchase Return (${po.poNumber}): ${input.reason}`,
+            actor.id,
+          ]
+        );
+      }
+
+      if (returnLines.length === 0) {
+        const err = new Error('No valid items specified for return') as Error & { statusCode?: number; code?: string };
+        err.statusCode = 400;
+        err.code = 'VALIDATION_ERROR';
+        throw err;
+      }
+
+      const nextDue = Math.max(0, Number(((po.dueBDT ?? po.totalBDT) - totalReturn).toFixed(2)));
+      const nextTotal = Math.max(0, Number((po.totalBDT - totalReturn).toFixed(2)));
+      const nextPayStatus: PurchaseOrder['paymentStatus'] =
+        nextDue <= 0.01 ? 'paid' : (po.paidBDT || 0) > 0 ? 'partial' : 'unpaid';
+
+      const updPo = await client.query(
+        `
+        UPDATE purchase_orders
+        SET items = $2::jsonb, total_bdt = $3, due_bdt = $4, payment_status = $5
+        WHERE id = $1
+        RETURNING *
+        `,
+        [po.id, JSON.stringify(poItems), nextTotal, nextDue, nextPayStatus]
+      );
+
+      await client.query(
+        'UPDATE suppliers SET balance_due_bdt = GREATEST(0, balance_due_bdt - $2) WHERE id = $1',
+        [po.supplierId, totalReturn]
+      );
+
+      const retId = `pret-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
+      const retNum = `PRET-${new Date().getFullYear()}-${crypto.randomInt(1000, 9999)}`;
+      const branch = await pgRequireBranch(actor.branchId, client);
+
+      const insRet = await client.query(
+        `
+        INSERT INTO purchase_returns (
+          id, return_number, purchase_order_id, supplier_id, branch_id,
+          items, total_return_bdt, reason, returned_by_name
+        )
+        VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9)
+        RETURNING *
+        `,
+        [retId, retNum, po.id, po.supplierId, branch.id, JSON.stringify(returnLines), totalReturn, input.reason.trim(), actor.name]
+      );
+
+      await pgLogAuditEvent(
+        actor,
+        'PURCHASE_RETURN_RECORDED',
+        'inventory',
+        po.id,
+        `Returned ৳ ${totalReturn.toLocaleString()} of stock on PO ${po.poNumber} to ${po.supplierName} (${retNum})`,
+        ipAddress,
+        client
+      );
+
+      const rr = insRet.rows[0];
+      return {
+        po: mapPurchaseOrderRow(updPo.rows[0] as Record<string, unknown>),
+        purchaseReturn: {
+          id: String(rr.id),
+          returnNumber: String(rr.return_number),
+          purchaseOrderId: String(rr.purchase_order_id),
+          supplierId: String(rr.supplier_id),
+          branchId: rr.branch_id ? String(rr.branch_id) : undefined,
+          items: returnLines,
+          totalReturnBDT: toNumber(rr.total_return_bdt),
+          reason: String(rr.reason),
+          returnedByName: String(rr.returned_by_name),
+          createdAt: toIsoString(rr.created_at),
+        },
+      };
     });
   },
 };

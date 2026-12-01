@@ -16,18 +16,33 @@ import {
 } from 'lucide-react';
 import { useApp } from '../../../context/AppContext.tsx';
 import { api } from '../../../api/client.ts';
+import type { Patient } from '../../../types/index.ts';
 import { formatBDT, formatDateDhaka, formatTime12h } from '../../../utils/format.ts';
 import { Skeleton } from '../../common/Skeleton.tsx';
 
 export const PatientPortalView: React.FC = () => {
-  const { setActivePrescriptionPrintId, language, branches } = useApp();
+  const { setActivePrescriptionPrintId, language, branches, selectedPatientId } = useApp();
+  const [patients, setPatients] = useState<Patient[]>([]);
+  const [patientId, setPatientId] = useState<string>(selectedPatientId || '');
   const [portalData, setPortalData] = useState<any>(null);
   const [isLoading, setIsLoading] = useState(true);
 
-  // Default patient pt-1 (Taslima Akter)
-  const patientId = 'pt-1';
+  useEffect(() => {
+    api.patients
+      .list()
+      .then((list) => {
+        setPatients(list || []);
+        if (!patientId && list && list.length > 0) {
+          setPatientId(list[0].id);
+        }
+      })
+      .catch(() => {
+        if (!patientId) setPatientId('pt-1');
+      });
+  }, []);
 
   useEffect(() => {
+    if (!patientId) return;
     setIsLoading(true);
     api.patientPortal
       .getPortalData(patientId)
@@ -40,7 +55,7 @@ export const PatientPortalView: React.FC = () => {
       .finally(() => {
         setIsLoading(false);
       });
-  }, []);
+  }, [patientId]);
 
   if (isLoading || !portalData) {
     return (
@@ -60,6 +75,27 @@ export const PatientPortalView: React.FC = () => {
 
   return (
     <div className="max-w-md mx-auto space-y-4 pb-12 animate-in fade-in duration-200">
+      {/* Live Patient Switcher */}
+      {patients.length > 0 && (
+        <div className="bg-white rounded-xl border border-slate-200 px-3 py-2 flex items-center justify-between gap-2 text-xs">
+          <span className="font-semibold text-slate-600 shrink-0 flex items-center gap-1.5">
+            <User className="w-3.5 h-3.5 text-[#0DA54F]" />
+            {language === 'bn' ? 'রোগী পরিবর্তন' : 'Preview Patient'}
+          </span>
+          <select
+            value={patientId}
+            onChange={(e) => setPatientId(e.target.value)}
+            className="flex-1 bg-slate-50 border border-slate-200 rounded-lg px-2 py-1 text-xs font-medium text-slate-800 focus:outline-none focus:border-[#0DA54F]"
+          >
+            {patients.map((pt) => (
+              <option key={pt.id} value={pt.id}>
+                {pt.name} ({pt.patientIdCode})
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+
       {/* Mobile-first Patient Header */}
       <div className="bg-gradient-to-br from-[#0DA54F] to-[#0a8740] rounded-2xl p-5 text-white shadow-md relative overflow-hidden">
         <div className="absolute right-0 bottom-0 translate-x-4 translate-y-4 opacity-10">

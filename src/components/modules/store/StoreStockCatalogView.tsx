@@ -17,7 +17,7 @@ import { api } from '../../../api/client.ts';
 import { useApp } from '../../../context/AppContext.tsx';
 import { formatBDT } from '../../../utils/format.ts';
 import { canManageClinicStore, canViewClinicStoreCosts } from '../../../utils/rbac.ts';
-import type { StoreItem, StoreItemCategory, StoreItemUnit } from '../../../types/index.ts';
+import type { PaymentMethod, StoreItem, StoreItemCategory, StoreItemUnit } from '../../../types/index.ts';
 
 const STORE_CATEGORIES: StoreItemCategory[] = [
   'Clinical & Hygiene Consumables',
@@ -40,6 +40,7 @@ export const StoreStockCatalogView: React.FC = () => {
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [branchFilter, setBranchFilter] = useState<string>(activeBranchId || 'all');
+  const [showArchived, setShowArchived] = useState<boolean>(false);
 
   // Modals
   const [itemModalMode, setItemModalMode] = useState<'create' | 'edit' | null>(null);
@@ -58,6 +59,7 @@ export const StoreStockCatalogView: React.FC = () => {
   const [formCost, setFormCost] = useState<number>(0);
   const [formVendor, setFormVendor] = useState('');
   const [formLocation, setFormLocation] = useState('');
+  const [formExpiryDate, setFormExpiryDate] = useState('');
   const [formBranchId, setFormBranchId] = useState(activeBranchId || '');
 
   // Stock-In form state
@@ -66,6 +68,8 @@ export const StoreStockCatalogView: React.FC = () => {
   const [inVendor, setInVendor] = useState('');
   const [inRefNo, setInRefNo] = useState('');
   const [inNotes, setInNotes] = useState('');
+  const [inRecordExpense, setInRecordExpense] = useState<boolean>(true);
+  const [inPaymentMethod, setInPaymentMethod] = useState<PaymentMethod>('cash');
 
   // Adjust form state
   const [adjType, setAdjType] = useState<'damaged' | 'expired' | 'wastage' | 'audit_correction'>('damaged');
@@ -100,6 +104,7 @@ export const StoreStockCatalogView: React.FC = () => {
   const filteredItems = useMemo(() => {
     const q = search.trim().toLowerCase();
     return items.filter((item) => {
+      if (!showArchived && item.isActive === false) return false;
       if (categoryFilter !== 'all' && item.category !== categoryFilter) return false;
       if (statusFilter !== 'all' && item.status !== statusFilter) return false;
       if (q) {
@@ -113,15 +118,17 @@ export const StoreStockCatalogView: React.FC = () => {
       }
       return true;
     });
-  }, [items, search, categoryFilter, statusFilter]);
+  }, [items, search, categoryFilter, statusFilter, showArchived]);
+
+  const activeItems = useMemo(() => items.filter((i) => i.isActive !== false), [items]);
 
   const metrics = useMemo(() => {
-    const totalSkus = items.length;
-    const inStock = items.filter((i) => i.status === 'in_stock').length;
-    const alerts = items.filter((i) => i.status === 'low_stock' || i.status === 'out_of_stock').length;
-    const totalValuation = items.reduce((sum, i) => sum + i.currentStock * i.unitCostBDT, 0);
+    const totalSkus = activeItems.length;
+    const inStock = activeItems.filter((i) => i.status === 'in_stock').length;
+    const alerts = activeItems.filter((i) => i.status === 'low_stock' || i.status === 'out_of_stock').length;
+    const totalValuation = activeItems.reduce((sum, i) => sum + i.currentStock * i.unitCostBDT, 0);
     return { totalSkus, inStock, alerts, totalValuation };
-  }, [items]);
+  }, [activeItems]);
 
   const openCreateModal = () => {
     setEditingItem(null);
@@ -134,6 +141,7 @@ export const StoreStockCatalogView: React.FC = () => {
     setFormCost(0);
     setFormVendor('');
     setFormLocation('');
+    setFormExpiryDate('');
     setFormBranchId(activeBranchId || currentUser?.branchId || branches[0]?.id || '');
     setItemModalMode('create');
   };
@@ -149,6 +157,7 @@ export const StoreStockCatalogView: React.FC = () => {
     setFormCost(item.unitCostBDT);
     setFormVendor(item.vendorName || '');
     setFormLocation(item.storageLocation || '');
+    setFormExpiryDate(item.expiryDate || '');
     setFormBranchId(item.branchId);
     setItemModalMode('edit');
   };
@@ -160,6 +169,8 @@ export const StoreStockCatalogView: React.FC = () => {
     setInVendor(item.vendorName || '');
     setInRefNo('');
     setInNotes('');
+    setInRecordExpense(true);
+    setInPaymentMethod('cash');
   };
 
   const openAdjustModal = (item: StoreItem) => {
@@ -185,6 +196,7 @@ export const StoreStockCatalogView: React.FC = () => {
           unitCostBDT: Math.max(0, Number(formCost) || 0),
           vendorName: formVendor.trim() || undefined,
           storageLocation: formLocation.trim() || undefined,
+          expiryDate: formExpiryDate || undefined,
           branchId: formBranchId || undefined,
         });
         addToast({ type: 'success', title: 'Store Item Added', description: `${formName.trim()} added to Clinic Store.` });
@@ -198,6 +210,7 @@ export const StoreStockCatalogView: React.FC = () => {
           unitCostBDT: Math.max(0, Number(formCost) || 0),
           vendorName: formVendor.trim() || undefined,
           storageLocation: formLocation.trim() || undefined,
+          expiryDate: formExpiryDate || undefined,
         });
         addToast({ type: 'success', title: 'Store Item Updated', description: `${formName.trim()} details saved.` });
       }
@@ -207,6 +220,21 @@ export const StoreStockCatalogView: React.FC = () => {
       addToast({ type: 'error', title: 'Action Failed', description: err instanceof Error ? err.message : 'Unable to save item.' });
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleToggleArchive = async (item: StoreItem) => {
+    const nextActive = item.isActive === false;
+    try {
+      await api.store.updateItem(item.id, { isActive: nextActive });
+      addToast({
+        type: 'success',
+        title: nextActive ? 'Item Restored' : 'Item Archived',
+        description: `${item.name} ${nextActive ? 'restored to active store catalog' : 'archived from active catalog'}.`,
+      });
+      await loadItems();
+    } catch (err) {
+      addToast({ type: 'error', title: 'Action Failed', description: err instanceof Error ? err.message : 'Unable to update item status.' });
     }
   };
 
@@ -221,11 +249,13 @@ export const StoreStockCatalogView: React.FC = () => {
         vendorName: inVendor.trim() || undefined,
         referenceNo: inRefNo.trim() || undefined,
         notes: inNotes.trim() || undefined,
+        recordExpense: inRecordExpense,
+        paymentMethod: inRecordExpense ? inPaymentMethod : undefined,
       });
       addToast({
         type: 'success',
         title: 'Stock Received',
-        description: `Added ${inQty} ${stockInItem.unit} to ${stockInItem.name}.`,
+        description: `Added ${inQty} ${stockInItem.unit} to ${stockInItem.name}${inRecordExpense ? ' & logged OPEX expense.' : '.'}`,
       });
       setStockInItem(null);
       await loadItems();
@@ -393,6 +423,16 @@ export const StoreStockCatalogView: React.FC = () => {
             ))}
           </select>
         )}
+
+        <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 cursor-pointer select-none ml-auto">
+          <input
+            type="checkbox"
+            checked={showArchived}
+            onChange={(e) => setShowArchived(e.target.checked)}
+            className="rounded border-slate-300 text-teal-600 focus:ring-teal-500"
+          />
+          <span>Show Archived</span>
+        </label>
       </div>
 
       {/* Data Table */}
@@ -436,16 +476,38 @@ export const StoreStockCatalogView: React.FC = () => {
               <tbody className="divide-y divide-slate-100 text-xs">
                 {filteredItems.map((item) => {
                   const totalValue = item.currentStock * item.unitCostBDT;
+                  const daysUntilExpiry = item.expiryDate
+                    ? Math.ceil((new Date(item.expiryDate).getTime() - Date.now()) / (1000 * 60 * 60 * 24))
+                    : null;
+                  const isExpiredDate = daysUntilExpiry !== null && daysUntilExpiry <= 0;
+                  const isExpiringSoon = daysUntilExpiry !== null && daysUntilExpiry > 0 && daysUntilExpiry <= 30;
                   return (
-                    <tr key={item.id} className="hover:bg-slate-50/70 transition-colors">
+                    <tr key={item.id} className={`hover:bg-slate-50/70 transition-colors ${item.isActive === false ? 'opacity-60 bg-slate-50' : ''}`}>
                       <td className="py-3 px-4 font-mono font-semibold text-slate-700 whitespace-nowrap">
                         {item.itemCode}
+                        {item.isActive === false && (
+                          <span className="block text-[9px] uppercase text-slate-500 font-sans">Archived</span>
+                        )}
                       </td>
                       <td className="py-3 px-4">
                         <div className="font-semibold text-slate-900">{item.name}</div>
-                        <div className="text-[11px] text-slate-500 flex items-center gap-2 mt-0.5">
+                        <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-2 mt-0.5">
                           {item.subCategory && <span>{item.subCategory}</span>}
                           {item.vendorName && <span>• {item.vendorName}</span>}
+                          {item.expiryDate && (
+                            <span
+                              className={`font-medium ${
+                                isExpiredDate
+                                  ? 'text-rose-600 font-bold'
+                                  : isExpiringSoon
+                                  ? 'text-amber-600 font-semibold'
+                                  : 'text-slate-400'
+                              }`}
+                            >
+                              • Exp: {item.expiryDate}
+                              {isExpiredDate ? ' (Expired)' : isExpiringSoon ? ` (${daysUntilExpiry}d)` : ''}
+                            </span>
+                          )}
                         </div>
                       </td>
                       <td className="py-3 px-4 text-slate-600">{item.category}</td>
@@ -494,24 +556,28 @@ export const StoreStockCatalogView: React.FC = () => {
                       {isManager && (
                         <td className="py-3 px-4 text-right whitespace-nowrap">
                           <div className="inline-flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => openStockInModal(item)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-teal-50 hover:bg-teal-100 text-teal-700 border border-teal-200 text-[11px] font-semibold cursor-pointer"
-                              title="Receive New Purchase / Stock-In"
-                            >
-                              <ArrowDownToLine className="w-3 h-3" />
-                              Stock In
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => openAdjustModal(item)}
-                              className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 text-[11px] font-semibold cursor-pointer"
-                              title="Adjust Damaged, Expired, or Audit Stock"
-                            >
-                              <SlidersHorizontal className="w-3 h-3" />
-                              Adjust
-                            </button>
+                            {item.isActive !== false && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => openStockInModal(item)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-teal-50 hover:bg-teal-100 text-teal-700 border border-teal-200 text-[11px] font-semibold cursor-pointer"
+                                  title="Receive New Purchase / Stock-In"
+                                >
+                                  <ArrowDownToLine className="w-3 h-3" />
+                                  Stock In
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => openAdjustModal(item)}
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 text-[11px] font-semibold cursor-pointer"
+                                  title="Adjust Damaged, Expired, or Audit Stock"
+                                >
+                                  <SlidersHorizontal className="w-3 h-3" />
+                                  Adjust
+                                </button>
+                              </>
+                            )}
                             <button
                               type="button"
                               onClick={() => openEditModal(item)}
@@ -519,6 +585,18 @@ export const StoreStockCatalogView: React.FC = () => {
                               title="Edit Item Details"
                             >
                               <Edit3 className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleToggleArchive(item)}
+                              className={`px-2 py-1 rounded-md border text-[11px] font-semibold cursor-pointer ${
+                                item.isActive === false
+                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+                                  : 'bg-white text-slate-500 border-slate-200 hover:bg-slate-100'
+                              }`}
+                              title={item.isActive === false ? 'Restore Item' : 'Archive Item'}
+                            >
+                              {item.isActive === false ? 'Restore' : 'Archive'}
                             </button>
                           </div>
                         </td>
@@ -662,6 +740,16 @@ export const StoreStockCatalogView: React.FC = () => {
                   />
                 </div>
 
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Expiry Date (Optional)</label>
+                  <input
+                    type="date"
+                    value={formExpiryDate}
+                    onChange={(e) => setFormExpiryDate(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg focus:outline-none focus:border-teal-500"
+                  />
+                </div>
+
                 {itemModalMode === 'create' && branches.length > 0 && (
                   <div className="sm:col-span-2">
                     <label className="block font-semibold text-slate-700 mb-1">Branch</label>
@@ -780,6 +868,35 @@ export const StoreStockCatalogView: React.FC = () => {
                   placeholder="Optional batch or delivery notes"
                   className="w-full px-3 py-2 border border-slate-200 rounded-lg focus:outline-none focus:border-teal-500"
                 />
+              </div>
+
+              <div className="p-3 rounded-lg bg-teal-50/70 border border-teal-200 space-y-2.5">
+                <label className="flex items-center gap-2 text-xs font-semibold text-teal-900 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={inRecordExpense}
+                    onChange={(e) => setInRecordExpense(e.target.checked)}
+                    className="rounded border-teal-300 text-teal-600 focus:ring-teal-500"
+                  />
+                  <span>Auto-record purchase cost ({formatBDT((Number(inQty) || 0) * (Number(inUnitCost) || 0))}) in Clinic OPEX Expenses</span>
+                </label>
+
+                {inRecordExpense && (
+                  <div>
+                    <label className="block text-[11px] font-semibold text-teal-800 mb-1">Payment Channel</label>
+                    <select
+                      value={inPaymentMethod}
+                      onChange={(e) => setInPaymentMethod(e.target.value as PaymentMethod)}
+                      className="w-full px-3 py-1.5 border border-teal-200 rounded-lg bg-white text-slate-700 focus:outline-none focus:border-teal-500"
+                    >
+                      <option value="cash">Cash Counter</option>
+                      <option value="bank_transfer">Bank Transfer</option>
+                      <option value="bkash">bKash Merchant</option>
+                      <option value="nagad">Nagad Business</option>
+                      <option value="card">Card / POS</option>
+                    </select>
+                  </div>
+                )}
               </div>
 
               <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">

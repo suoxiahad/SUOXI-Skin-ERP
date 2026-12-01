@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import { calendarApi } from '../../api/calendar.js';
 import { appointmentsApi } from '../../api/appointments.js';
+import { api } from '../../api/client.js';
 import { NewAppointmentDrawer } from '../appointments/NewAppointmentDrawer.js';
 import { AppointmentDetailDrawer } from '../appointments/AppointmentDetailDrawer.js';
 import { RescheduleAppointmentModal } from '../appointments/RescheduleAppointmentModal.js';
@@ -48,10 +49,8 @@ interface DoctorConfig {
   titleBn: string;
 }
 
-const DOCTORS: DoctorConfig[] = [
+const FALLBACK_DOCTORS: DoctorConfig[] = [
   { id: 'usr-101', name: 'Dr. Nusrat Jahan', nameBn: 'ডাঃ নুসরত জাহান', title: 'Consultant Dermatologist', titleBn: 'কনসালট্যান্ট ডার্মাটোলজিস্ট' },
-  { id: 'usr-102', name: 'Dr. Farhana Khan', nameBn: 'ডাঃ ফারহানা খান', title: 'Laser Specialist', titleBn: 'লেজার স্পেশালিস্ট' },
-  { id: 'usr-103', name: 'Sabrina Mostafa', nameBn: 'সাবরিনা মোস্তফা', title: 'Aesthetic Therapist', titleBn: 'এস্থেটিক থেরাপিস্ট' },
 ];
 
 // Clinic operating slots: 09:00 to 19:30 in 30-minute intervals (Asia/Dhaka)
@@ -95,14 +94,16 @@ function formatTime12h(time24: string): string {
 export const CalendarView: React.FC = () => {
   const { lang, t } = useI18n();
   const isBn = lang === 'bn';
-  const { user } = useAuth();
+  const { user, activeBranchId } = useAuth();
   const { has } = usePermissions();
+  const effectiveBranchId = activeBranchId || user?.branches?.[0]?.id || 'br-shantinagar';
 
   // Calendar navigation state
   const [currentDate, setCurrentDate] = useState<Date>(new Date());
   const [viewMode, setViewMode] = useState<CalendarViewMode>('day');
   const [selectedDoctor, setSelectedDoctor] = useState<string>('all');
   const [selectedResource, setSelectedResource] = useState<string>('all');
+  const [doctors, setDoctors] = useState<DoctorConfig[]>(FALLBACK_DOCTORS);
 
   // Server state
   const [appointments, setAppointments] = useState<CalendarAppointmentItemDto[]>([]);
@@ -185,15 +186,31 @@ export const CalendarView: React.FC = () => {
     };
   }, [currentDate, viewMode]);
 
-  // Load resources once
+  // Load active clinicians and branch resources dynamically
   useEffect(() => {
+    api
+      .get<Array<Record<string, unknown>>>('/users?status=active')
+      .then((users) => {
+        const list = (Array.isArray(users) ? users : [])
+          .filter((u) => ['doctor', 'therapist', 'super_admin'].includes(String(u.role || '').toLowerCase()))
+          .map((u) => ({
+            id: String(u.id || ''),
+            name: String(u.name || ''),
+            nameBn: String(u.nameBn || u.name || ''),
+            title: String(u.specialization || u.designation || (u.role === 'therapist' ? 'Aesthetic Therapist' : 'Dermatologist')),
+            titleBn: String(u.specialization || u.designation || (u.role === 'therapist' ? 'এস্থেটিক থেরাপিস্ট' : 'ডার্মাটোলজিস্ট')),
+          }));
+        if (list.length > 0) setDoctors(list);
+      })
+      .catch(() => {});
+
     appointmentsApi
-      .getResources('br-dhanmondi')
+      .getResources(effectiveBranchId)
       .then((res) => {
         setResources(res || []);
       })
       .catch(() => {});
-  }, []);
+  }, [effectiveBranchId]);
 
   // Fetch calendar data
   const fetchCalendarData = useCallback(async () => {
@@ -205,7 +222,7 @@ export const CalendarView: React.FC = () => {
         to: toDateStr,
         providerId: selectedDoctor !== 'all' ? selectedDoctor : undefined,
         resourceId: selectedResource !== 'all' ? selectedResource : undefined,
-        branchId: 'br-dhanmondi',
+        branchId: effectiveBranchId,
       });
 
       setAppointments(res.appointments || []);
@@ -219,7 +236,7 @@ export const CalendarView: React.FC = () => {
     } finally {
       setIsLoading(false);
     }
-  }, [fromDateStr, toDateStr, selectedDoctor, selectedResource]);
+  }, [fromDateStr, toDateStr, selectedDoctor, selectedResource, effectiveBranchId]);
 
   useEffect(() => {
     fetchCalendarData();
@@ -253,7 +270,7 @@ export const CalendarView: React.FC = () => {
   // Slot click -> Open prefilled booking drawer
   const handleEmptySlotClick = (dateStr: string, timeStr: string, doctorId?: string) => {
     setNewAppointmentPrefill({
-      doctorId: doctorId || (selectedDoctor !== 'all' ? selectedDoctor : 'usr-101'),
+      doctorId: doctorId || (selectedDoctor !== 'all' ? selectedDoctor : doctors[0]?.id || 'usr-101'),
       date: dateStr,
       time: timeStr,
     });
@@ -449,10 +466,10 @@ export const CalendarView: React.FC = () => {
 
   const activeDoctors = useMemo(() => {
     if (selectedDoctor !== 'all') {
-      return DOCTORS.filter((d) => d.id === selectedDoctor);
+      return doctors.filter((d) => d.id === selectedDoctor);
     }
-    return DOCTORS;
-  }, [selectedDoctor]);
+    return doctors;
+  }, [selectedDoctor, doctors]);
 
   // Week days array
   const weekDays = useMemo(() => {
@@ -598,7 +615,7 @@ export const CalendarView: React.FC = () => {
               aria-label="Filter by doctor"
             >
               <option value="all">{isBn ? 'সকল ডাক্তার' : 'All Doctors'}</option>
-              {DOCTORS.map((doc) => (
+              {doctors.map((doc) => (
                 <option key={doc.id} value={doc.id}>
                   {isBn ? doc.nameBn : doc.name}
                 </option>
@@ -628,7 +645,7 @@ export const CalendarView: React.FC = () => {
           <button
             onClick={() => {
               setNewAppointmentPrefill({
-                doctorId: selectedDoctor !== 'all' ? selectedDoctor : 'usr-101',
+                doctorId: selectedDoctor !== 'all' ? selectedDoctor : doctors[0]?.id || 'usr-101',
                 date: formatDateDhaka(currentDate),
                 time: '11:00',
               });
@@ -855,7 +872,7 @@ export const CalendarView: React.FC = () => {
 
                     {/* Day Columns */}
                     {weekDays.map((w) => {
-                      const docId = selectedDoctor !== 'all' ? selectedDoctor : 'usr-101';
+                      const docId = selectedDoctor !== 'all' ? selectedDoctor : doctors[0]?.id || 'usr-101';
                       const isWorking = isProviderWorking(docId, w.dateStr, timeSlot);
                       const timeOff = getProviderTimeOff(docId, w.dateStr, timeSlot);
 

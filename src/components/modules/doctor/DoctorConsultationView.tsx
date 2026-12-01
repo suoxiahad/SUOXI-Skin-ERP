@@ -44,6 +44,8 @@ import type {
   PackageDeduction,
   MedicalAttachment,
   RxProtocol,
+  InventoryItem,
+  ReceptionQueueItem,
 } from '../../../types/index.ts';
 import { formatBDT, formatDateDhaka } from '../../../utils/format.ts';
 import {
@@ -107,6 +109,9 @@ export const DoctorConsultationView: React.FC = () => {
   // Directory & Patient State
   const [patients, setPatients] = useState<Patient[]>([]);
   const [appointments, setAppointments] = useState<Appointment[]>([]);
+  const [receptionQueue, setReceptionQueue] = useState<ReceptionQueueItem[]>([]);
+  const [liveProcedures, setLiveProcedures] = useState<Array<{ name: string; priceBDT: number; category: string }>>(PROCEDURE_OPTIONS);
+  const [retailProducts, setRetailProducts] = useState<InventoryItem[]>([]);
   const [activePatient, setActivePatient] = useState<Patient | null>(null);
   const [patientSearch, setPatientSearch] = useState('');
   const [patientSearchError, setPatientSearchError] = useState('');
@@ -216,15 +221,33 @@ export const DoctorConsultationView: React.FC = () => {
   const [isFinalizing, setIsFinalizing] = useState(false);
   const [createdPrescription, setCreatedPrescription] = useState<Prescription | null>(null);
 
-  // Load initial patients & today's appointments
+  // Load initial patients, live catalog treatments, retail Rx stock, and reception queue
   useEffect(() => {
     Promise.all([
       api.patients.list(),
       api.appointments.list().catch(() => [] as Appointment[]),
+      api.catalog.listTreatments({ activeOnly: true }).catch(() => []),
+      api.inventory.list({ branchId: activeBranchId || undefined }).catch(() => [] as InventoryItem[]),
+      api.reception.listQueue({ branchId: activeBranchId || undefined }).catch(() => [] as ReceptionQueueItem[]),
     ])
-      .then(([pts, apts]) => {
+      .then(([pts, apts, treatments, inv, queueRes]) => {
         setPatients(pts);
         setAppointments(apts);
+        if (treatments && treatments.length > 0) {
+          setLiveProcedures(
+            treatments.map((t) => ({
+              name: t.name,
+              priceBDT: Number(t.basePriceBDT || 0),
+              category: t.categoryName || 'Clinical Procedure',
+            }))
+          );
+        }
+        setRetailProducts(
+          (inv || []).filter((item) => item.isActive !== false && item.productType !== 'consumable' && item.status !== 'expired')
+        );
+        setReceptionQueue(
+          (queueRes || []).filter((q) => q.status === 'Waiting in Lounge' || q.status === 'In Consultation')
+        );
         if (selectedPatientId) {
           const found = pts.find((p) => p.id === selectedPatientId);
           if (found) setActivePatient(found);
@@ -233,7 +256,7 @@ export const DoctorConsultationView: React.FC = () => {
       .catch((err) => {
         console.error('Failed to load consultation directory:', err);
       });
-  }, [selectedPatientId]);
+  }, [selectedPatientId, activeBranchId]);
 
   // Load live Rx Protocols from central library + handle "Load in Desk" handoff
   useEffect(() => {
@@ -815,9 +838,12 @@ export const DoctorConsultationView: React.FC = () => {
     setIsPushingCashier(true);
     try {
       const items = recommendedProcedures.map((procName) => {
-        const matched = PROCEDURE_OPTIONS.find((p) => p.name === procName);
+        const matched =
+          liveProcedures.find((p) => p.name === procName) ||
+          PROCEDURE_OPTIONS.find((p) => p.name === procName);
         return {
           description: procName,
+          itemType: 'procedure' as const,
           quantity: 1,
           unitPriceBDT: matched ? matched.priceBDT : 3500,
           discountBDT: 0,
@@ -1199,11 +1225,43 @@ export const DoctorConsultationView: React.FC = () => {
                 <p className="text-xs text-rose-600 font-medium">{patientSearchError}</p>
               )}
 
+              {/* Reception Lounge Queue Quick Pull (Persisted Tokens) */}
+              {receptionQueue.length > 0 && (
+                <div className="pt-1 flex items-center gap-2 overflow-x-auto pb-0.5">
+                  <span className="text-[11px] font-semibold text-[#0DA54F] shrink-0">
+                    Lounge queue:
+                  </span>
+                  {receptionQueue.slice(0, 6).map((qItem) => (
+                    <button
+                      key={qItem.id}
+                      type="button"
+                      onClick={() => {
+                        const pt = patients.find((p) => p.id === qItem.patientId);
+                        if (pt) {
+                          setActivePatient(pt);
+                          setSelectedPatientId(pt.id);
+                          setPatientSearchError('');
+                          if (qItem.status === 'Waiting in Lounge') {
+                            void api.reception.updateStatus(qItem.id, 'In Consultation').then((updated) => {
+                              setReceptionQueue((prev) => prev.map((x) => (x.id === qItem.id ? updated : x)));
+                            }).catch(() => {});
+                          }
+                        }
+                      }}
+                      className="px-2.5 py-1 rounded-lg border border-emerald-200 bg-emerald-50/60 hover:border-[#0DA54F] hover:bg-emerald-100/70 text-[11px] font-semibold text-emerald-900 transition-all whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <span className="font-mono font-bold mr-1">{qItem.tokenNumber}</span>
+                      {qItem.patientName} · <span className="text-emerald-700">{qItem.status === 'In Consultation' ? 'In Room' : 'Waiting'}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+
               {/* Today's Queue Quick Select (No Dropdown) */}
               {queuePatientList.length > 0 && (
                 <div className="pt-1 flex items-center gap-2 overflow-x-auto pb-0.5">
                   <span className="text-[11px] font-semibold text-slate-400 shrink-0">
-                    Today’s queue:
+                    Appointments:
                   </span>
                   {queuePatientList.slice(0, 4).map(({ patient, appointment }) => (
                     <button
@@ -1996,7 +2054,7 @@ export const DoctorConsultationView: React.FC = () => {
               </div>
 
               <div className="flex flex-wrap gap-1.5">
-                {PROCEDURE_OPTIONS.map((proc) => {
+                {liveProcedures.map((proc) => {
                   const selected = recommendedProcedures.includes(proc.name);
                   return (
                     <button
@@ -2011,6 +2069,9 @@ export const DoctorConsultationView: React.FC = () => {
                     >
                       {selected && <Check className="w-3 h-3" />}
                       <span>{proc.name}</span>
+                      <span className={`text-[10px] font-mono ${selected ? 'text-emerald-100' : 'text-slate-400'}`}>
+                        {formatBDT(proc.priceBDT)}
+                      </span>
                     </button>
                   );
                 })}
@@ -2074,6 +2135,45 @@ export const DoctorConsultationView: React.FC = () => {
                   </button>
                 ))}
               </div>
+
+              {retailProducts.length > 0 && (
+                <div className="pt-2 border-t border-emerald-200/60 space-y-1.5">
+                  <p className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                    Clinic Retail &amp; Topical Stock (Live Inventory)
+                  </p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {retailProducts.slice(0, 8).map((prod) => (
+                      <button
+                        key={prod.id}
+                        type="button"
+                        onClick={() =>
+                          handleAddMedicine({
+                            name: prod.name,
+                            genericName: prod.brand || prod.category || '',
+                            form: prod.name.toLowerCase().includes('serum')
+                              ? 'Serum'
+                              : prod.name.toLowerCase().includes('sunscreen') || prod.name.toLowerCase().includes('spf')
+                              ? 'Sunscreen'
+                              : prod.name.toLowerCase().includes('cleanser') || prod.name.toLowerCase().includes('wash')
+                              ? 'Facewash'
+                              : prod.name.toLowerCase().includes('gel')
+                              ? 'Gel'
+                              : 'Cream',
+                            dosage: 'AM + PM',
+                            duration: '30 days',
+                            instructions: 'Apply evenly on clean skin as directed',
+                            instructionsBn: 'পরিষ্কার ত্বকে নির্দেশনা অনুযায়ী ব্যবহার করুন',
+                          })
+                        }
+                        className="px-2 py-1 rounded-lg bg-white hover:bg-emerald-50 border border-slate-200 text-[10.5px] font-medium text-slate-700 transition-colors cursor-pointer"
+                      >
+                        + {prod.name}{' '}
+                        <span className="text-[10px] font-mono text-slate-400">({prod.currentStock})</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Editable Medicine / Skincare Cards */}

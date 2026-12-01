@@ -26,12 +26,13 @@ import {
   Percent,
   Users,
   Tag,
+  RefreshCw,
 } from 'lucide-react';
 import { useApp } from '../../../context/AppContext.tsx';
 import { api } from '../../../api/client.ts';
 import type { Patient, Invoice, PaymentMethod } from '../../../types/index.ts';
-import type { ReferrerDto } from '@suoxi/shared-types';
-import { formatBDT, formatDateDhaka } from '../../../utils/format.ts';
+import type { CommissionRuleDto, ReferrerDto } from '@suoxi/shared-types';
+import { formatBDT } from '../../../utils/format.ts';
 import { A4InvoiceModal } from './A4InvoiceModal.tsx';
 
 interface CartItem {
@@ -42,6 +43,40 @@ interface CartItem {
   category: string;
   price: number;
   quantity: number;
+  totalSessions?: number;
+  maxStock?: number;
+}
+
+interface ProcedureCatalogItem {
+  id: string;
+  code: string;
+  name: string;
+  nameBn?: string;
+  category: string;
+  price: number;
+}
+
+interface PackageCatalogItem {
+  id: string;
+  code: string;
+  name: string;
+  nameBn?: string;
+  category: string;
+  totalSessions: number;
+  price: number;
+}
+
+interface ProductCatalogItem {
+  id: string;
+  name: string;
+  brand?: string;
+  category: string;
+  price: number;
+  currentStock: number;
+  unit: string;
+  status: string;
+  expiryDate?: string;
+  isExpired?: boolean;
 }
 
 export const POSBillingCounterView: React.FC = () => {
@@ -55,6 +90,7 @@ export const POSBillingCounterView: React.FC = () => {
 
   // Referral Attribution State
   const [referrers, setReferrers] = useState<ReferrerDto[]>([]);
+  const [commissionRules, setCommissionRules] = useState<CommissionRuleDto[]>([]);
   const [selectedReferrerId, setSelectedReferrerId] = useState<string>('');
   const [isLoadingReferrers, setIsLoadingReferrers] = useState(false);
 
@@ -74,33 +110,87 @@ export const POSBillingCounterView: React.FC = () => {
   const [nagadRef, setNagadRef] = useState<string>('');
 
   const [isProcessing, setIsProcessing] = useState(false);
+  const [isPullingRx, setIsPullingRx] = useState(false);
   const [completedInvoice, setCompletedInvoice] = useState<Invoice | null>(null);
   const [receiptModalType, setReceiptModalType] = useState<'thermal' | 'a4' | null>(null);
 
-  // Catalog items
-  const procedureCatalog = [
-    { id: 'srv-1', name: 'HydraFacial MD Radiance Protocol', nameBn: 'হাইড্রাফেসিয়াল গ্লো প্রোটোকল', category: 'Skin Care', price: 4500 },
-    { id: 'srv-2', name: 'Fractional CO2 Laser Resurfacing', nameBn: 'ফ্র্যাকশনাল সিও২ লেজার', category: 'Laser & Energy', price: 8500 },
-    { id: 'srv-3', name: 'Hollywood Carbon Laser Peel & Toning', nameBn: 'হলিউড কার্বন লেজার পিল', category: 'Laser & Energy', price: 6000 },
-    { id: 'srv-4', name: 'Medical Chemical Peel (Acne Clearing)', nameBn: 'মেডিকেল কেমিক্যাল পিল', category: 'Chemical Peels', price: 3500 },
-    { id: 'srv-5', name: 'Autologous PRP Skin Rejuvenation', nameBn: 'পিআরপি স্কিন থেরাপি', category: 'Anti-Aging', price: 8000 },
-    { id: 'srv-6', name: 'Q-Switched Nd:YAG Laser Melasma Toning', nameBn: 'এনডি:ইয়াগ লেজার টোনিং', category: 'Laser & Energy', price: 5500 },
-  ];
+  // Live Real-Time Catalogs (Fetched from DB / Backend)
+  const [procedureCatalog, setProcedureCatalog] = useState<ProcedureCatalogItem[]>([]);
+  const [packageCatalog, setPackageCatalog] = useState<PackageCatalogItem[]>([]);
+  const [productCatalog, setProductCatalog] = useState<ProductCatalogItem[]>([]);
+  const [isLoadingCatalog, setIsLoadingCatalog] = useState(true);
+  const [catalogSearch, setCatalogSearch] = useState('');
 
-  const packageCatalog = [
-    { id: 'pkg-1', name: 'HydraFacial MD Bundle (4 Sessions)', nameBn: 'হাইড্রাফেসিয়াল বান্ডেল (৪ সেশন)', category: 'Packages', price: 15000 },
-    { id: 'pkg-2', name: 'Hollywood Carbon Laser (6 Sessions)', nameBn: 'কার্বন লেজার (৬ সেশন)', category: 'Packages', price: 36000 },
-    { id: 'pkg-3', name: 'Fractional CO2 Scar Protocol (4 Sessions)', nameBn: 'সিও২ স্কার প্রোটোকল (৪ সেশন)', category: 'Packages', price: 28000 },
-    { id: 'pkg-4', name: 'PRP Hair Restoration (6 Sessions)', nameBn: 'পিআরপি হেয়ার রিজেনারেশন (৬ সেশন)', category: 'Packages', price: 42000 },
-  ];
+  const loadLiveCatalogs = async () => {
+    setIsLoadingCatalog(true);
+    try {
+      const [treatmentsRes, masterPackagesRes, inventoryRes] = await Promise.all([
+        api.catalog.listTreatments({ activeOnly: true }).catch(() => []),
+        api.packages.listMaster().catch(() => []),
+        api.inventory.list({ branchId: activeBranchId || undefined }).catch(() => []),
+      ]);
 
-  const productCatalog = [
-    { id: 'prd-1', name: 'Suoxi Mineral Sunscreen SPF 50+ PA++++', nameBn: 'সুওক্সি মিনারেল সানস্ক্রিন', category: 'Homecare', price: 1850 },
-    { id: 'prd-2', name: 'Azelaic Acid 20% DermaCream (30g)', nameBn: 'অ্যাজেলাইক অ্যাসিড ক্রিম', category: 'Topical Rx', price: 1200 },
-    { id: 'prd-3', name: 'Suoxi Cica Soothing Barrier Recovery Balm', nameBn: 'সিকা সুদিং ব্যারিয়ার বাম', category: 'Post-Care', price: 1650 },
-    { id: 'prd-4', name: 'Hyaluronic Acid B5 Hydrating Serum', nameBn: 'হায়ালুরোনিক অ্যাসিড সিরাম', category: 'Homecare', price: 2100 },
-    { id: 'prd-5', name: 'Gentle Foaming pH 5.5 Cleanser', nameBn: 'জেন্টল ফোমিং ক্লিনজার', category: 'Homecare', price: 1400 },
-  ];
+      setProcedureCatalog(
+        (treatmentsRes || [])
+          .filter((t) => t.isActive !== false)
+          .map((t) => ({
+            id: t.id,
+            code: t.code,
+            name: t.name,
+            nameBn: t.nameBn,
+            category: t.categoryName || 'Clinical Procedure',
+            price: Number(t.basePriceBDT || 0),
+          }))
+      );
+
+      setPackageCatalog(
+        (masterPackagesRes || [])
+          .filter((pkg) => pkg.isActive !== false)
+          .map((pkg) => ({
+            id: pkg.id,
+            code: pkg.code,
+            name: pkg.name,
+            nameBn: pkg.nameBn,
+            category: pkg.serviceCategory || 'Packages',
+            totalSessions: Number(pkg.totalSessions || 4),
+            price: Number(pkg.packagePriceBDT || 0),
+          }))
+      );
+
+      const todayDhaka = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dhaka' }).format(new Date());
+      setProductCatalog(
+        (inventoryRes || [])
+          .filter(
+            (item) =>
+              item.isActive !== false &&
+              item.productType !== 'consumable' &&
+              Number(item.sellingPriceBDT || 0) > 0
+          )
+          .map((item) => {
+            const isExpired =
+              item.status === 'expired' || (Boolean(item.expiryDate) && item.expiryDate < todayDhaka);
+            return {
+              id: item.id,
+              name: item.name,
+              brand: item.brand,
+              category: item.category,
+              price: Number(item.sellingPriceBDT || 0),
+              currentStock: Number(item.currentStock || 0),
+              unit: item.unit || 'units',
+              status: item.status,
+              expiryDate: item.expiryDate,
+              isExpired,
+            };
+          })
+      );
+    } finally {
+      setIsLoadingCatalog(false);
+    }
+  };
+
+  useEffect(() => {
+    loadLiveCatalogs();
+  }, [activeBranchId]);
 
   // Fetch patients
   useEffect(() => {
@@ -122,19 +212,18 @@ export const POSBillingCounterView: React.FC = () => {
     };
   }, []);
 
-  // Fetch active referrers for attribution
+  // Fetch active referrers & live commission rules
   useEffect(() => {
     let isMounted = true;
     setIsLoadingReferrers(true);
-    api.referrals
-      .list({ limit: 50, status: 'active' })
-      .then((res) => {
-        if (isMounted && res.data) {
-          setReferrers(res.data);
-        }
-      })
-      .catch((err) => {
-        console.warn('Could not load referrers for POS', err);
+    Promise.all([
+      api.referrals.list({ limit: 50, status: 'active' }).catch(() => ({ data: [] as ReferrerDto[] })),
+      api.commissions.listRules({ isActive: true }).catch(() => [] as CommissionRuleDto[]),
+    ])
+      .then(([refRes, rules]) => {
+        if (!isMounted) return;
+        setReferrers(refRes.data || []);
+        setCommissionRules(rules || []);
       })
       .finally(() => {
         if (isMounted) setIsLoadingReferrers(false);
@@ -161,14 +250,100 @@ export const POSBillingCounterView: React.FC = () => {
     return referrers.find((r) => r.id === selectedReferrerId) || null;
   }, [referrers, selectedReferrerId]);
 
+  const filteredProcedures = useMemo(() => {
+    const q = catalogSearch.trim().toLowerCase();
+    if (!q) return procedureCatalog;
+    return procedureCatalog.filter(
+      (p) =>
+        p.name.toLowerCase().includes(q) ||
+        p.category.toLowerCase().includes(q) ||
+        p.code.toLowerCase().includes(q)
+    );
+  }, [procedureCatalog, catalogSearch]);
+
+  const filteredPackages = useMemo(() => {
+    const q = catalogSearch.trim().toLowerCase();
+    if (!q) return packageCatalog;
+    return packageCatalog.filter(
+      (p) =>
+        p.name.toLowerCase().includes(q) ||
+        p.category.toLowerCase().includes(q) ||
+        p.code.toLowerCase().includes(q)
+    );
+  }, [packageCatalog, catalogSearch]);
+
+  const filteredProducts = useMemo(() => {
+    const q = catalogSearch.trim().toLowerCase();
+    if (!q) return productCatalog;
+    return productCatalog.filter(
+      (p) =>
+        p.name.toLowerCase().includes(q) ||
+        p.category.toLowerCase().includes(q) ||
+        (p.brand && p.brand.toLowerCase().includes(q))
+    );
+  }, [productCatalog, catalogSearch]);
+
   // Cart operations
-  const addToCart = (item: { id: string; name: string; nameBn?: string; category: string; price: number }, type: 'procedure' | 'package' | 'product') => {
+  const addToCart = (
+    item: {
+      id: string;
+      name: string;
+      nameBn?: string;
+      category: string;
+      price: number;
+      totalSessions?: number;
+      currentStock?: number;
+      isExpired?: boolean;
+      expiryDate?: string;
+    },
+    type: 'procedure' | 'package' | 'product'
+  ) => {
+    if (type === 'product' && item.isExpired) {
+      addToast({
+        type: 'error',
+        title: isBn ? 'মেয়াদোত্তীর্ণ পণ্য' : 'Expired Product Blocked',
+        description: `${item.name} expired on ${item.expiryDate || 'record'} and cannot be sold.`,
+      });
+      return;
+    }
+    if (type === 'product' && typeof item.currentStock === 'number') {
+      if (item.currentStock <= 0) {
+        addToast({
+          type: 'warning',
+          title: isBn ? 'স্টক নেই' : 'Out of Stock',
+          description: `${item.name} currently has 0 available stock in this branch.`,
+        });
+        return;
+      }
+    }
+
     setCart((prev) => {
       const existing = prev.find((i) => i.id === item.id);
       if (existing) {
+        if (type === 'product' && typeof item.currentStock === 'number' && existing.quantity >= item.currentStock) {
+          addToast({
+            type: 'warning',
+            title: isBn ? 'স্টক সীমা পূর্ণ' : 'Stock Limit Reached',
+            description: `Only ${item.currentStock} unit(s) of ${item.name} available.`,
+          });
+          return prev;
+        }
         return prev.map((i) => (i.id === item.id ? { ...i, quantity: i.quantity + 1 } : i));
       }
-      return [...prev, { ...item, type, quantity: 1 }];
+      return [
+        ...prev,
+        {
+          id: item.id,
+          type,
+          name: item.name,
+          nameBn: item.nameBn,
+          category: item.category,
+          price: item.price,
+          quantity: 1,
+          totalSessions: item.totalSessions,
+          maxStock: item.currentStock,
+        },
+      ];
     });
   };
 
@@ -178,6 +353,9 @@ export const POSBillingCounterView: React.FC = () => {
         .map((i) => {
           if (i.id === id) {
             const newQ = i.quantity + delta;
+            if (delta > 0 && i.type === 'product' && typeof i.maxStock === 'number' && newQ > i.maxStock) {
+              return i;
+            }
             return newQ > 0 ? { ...i, quantity: newQ } : null;
           }
           return i;
@@ -218,22 +396,22 @@ export const POSBillingCounterView: React.FC = () => {
 
   const estimatedCommission = useMemo(() => {
     if (!selectedReferrer || netPayable <= 0) return 0;
-    if (selectedReferrer.referrerType === 'doctor') {
-      return Math.round(netPayable * 0.10);
+    const rule =
+      commissionRules.find((r) => r.isActive && r.referrerType === selectedReferrer.referrerType) ||
+      commissionRules.find((r) => r.isActive && r.referrerType === 'all');
+    if (!rule) return 0;
+    if (rule.minBaseAmount && netPayable < rule.minBaseAmount) return 0;
+    let raw =
+      rule.calculationType === 'fixed'
+        ? Number(rule.rateValue || 0)
+        : Math.round((netPayable * Number(rule.rateValue || 0)) / 100);
+    if (rule.maxCommissionAmount && raw > rule.maxCommissionAmount) {
+      raw = rule.maxCommissionAmount;
     }
-    if (selectedReferrer.referrerType === 'staff') {
-      return Math.round(netPayable * 0.05);
-    }
-    if (selectedReferrer.referrerType === 'agent' || selectedReferrer.referrerType === 'organization') {
-      return Math.min(1000, Math.round(netPayable * 0.08));
-    }
-    if (selectedReferrer.referrerType === 'patient') {
-      return 800;
-    }
-    return Math.round(netPayable * 0.05);
-  }, [selectedReferrer, netPayable]);
+    return Math.max(0, raw);
+  }, [selectedReferrer, netPayable, commissionRules]);
 
-  // Quick fill payment
+  // Quick fill payment (never invent fake Auth/TrxID strings)
   const handleQuickPayFull = (method: 'cash' | 'card' | 'bkash' | 'nagad') => {
     setCashAmount(0);
     setCardAmount(0);
@@ -241,36 +419,111 @@ export const POSBillingCounterView: React.FC = () => {
     setNagadAmount(0);
 
     if (method === 'cash') setCashAmount(netPayable);
-    if (method === 'card') {
-      setCardAmount(netPayable);
-      setCardRef(`AUTH-${Math.floor(100000 + Math.random() * 900000)}`);
-    }
-    if (method === 'bkash') {
-      setBkashAmount(netPayable);
-      setBkashRef(`BKH-${Math.floor(100000 + Math.random() * 900000)}`);
-    }
-    if (method === 'nagad') {
-      setNagadAmount(netPayable);
-      setNagadRef(`NGD-${Math.floor(100000 + Math.random() * 900000)}`);
-    }
+    if (method === 'card') setCardAmount(netPayable);
+    if (method === 'bkash') setBkashAmount(netPayable);
+    if (method === 'nagad') setNagadAmount(netPayable);
   };
 
-  // Pull doctor's prescribed cart
-  const handlePullDoctorPrescription = () => {
+  // Pull doctor's real prescribed cart from patient's latest prescription
+  const handlePullDoctorPrescription = async () => {
     if (!selectedPatient) return;
-    setCart([
-      { id: 'srv-1', type: 'procedure', name: 'HydraFacial MD Radiance Protocol', category: 'Skin Care', price: 4500, quantity: 1 },
-      { id: 'srv-6', type: 'procedure', name: 'Q-Switched Nd:YAG Laser Melasma Toning', category: 'Laser & Energy', price: 5500, quantity: 1 },
-      { id: 'prd-1', type: 'product', name: 'Suoxi Mineral Sunscreen SPF 50+ PA++++', category: 'Homecare', price: 1850, quantity: 1 },
-      { id: 'prd-2', type: 'product', name: 'Azelaic Acid 20% DermaCream (30g)', category: 'Topical Rx', price: 1200, quantity: 1 },
-    ]);
-    addToast({
-      type: 'success',
-      title: isBn ? 'ডাক্তারের আরএক্স কার্টে লোড হয়েছে' : 'Doctor Prescribed Items Loaded',
-      description: isBn
-        ? 'ডাঃ নুসরাত জাহান কর্তৃক প্রস্তাবিত প্রসিডিউর ও ওষুধ বিলিং কার্টে যুক্ত হয়েছে।'
-        : 'Prescribed procedures and topical care added to cashier cart.',
-    });
+    setIsPullingRx(true);
+    try {
+      const profile = await api.patients.getById(selectedPatient.id);
+      const rxs = [...(profile.prescriptions || [])].sort((a, b) =>
+        (b.createdAt || '').localeCompare(a.createdAt || '')
+      );
+      const latestRx = rxs[0];
+
+      if (!latestRx) {
+        addToast({
+          type: 'info',
+          title: isBn ? 'কোনো প্রেসক্রিপশন পাওয়া যায়নি' : 'No Doctor Prescription Found',
+          description: isBn
+            ? 'এই পেশেন্টের কোনো সংরক্ষিত প্রেসক্রিপশন পাওয়া যায়নি।'
+            : 'No saved clinical prescription exists yet for this patient.',
+        });
+        return;
+      }
+
+      const matchedCart: CartItem[] = [];
+      const seenIds = new Set<string>();
+
+      for (const procName of latestRx.recommendedProcedures || []) {
+        const needle = procName.trim().toLowerCase();
+        if (!needle) continue;
+        const match = procedureCatalog.find(
+          (p) =>
+            p.name.toLowerCase() === needle ||
+            p.name.toLowerCase().includes(needle) ||
+            needle.includes(p.name.toLowerCase())
+        );
+        if (match && !seenIds.has(match.id)) {
+          seenIds.add(match.id);
+          matchedCart.push({
+            id: match.id,
+            type: 'procedure',
+            name: match.name,
+            nameBn: match.nameBn,
+            category: match.category,
+            price: match.price,
+            quantity: 1,
+          });
+        }
+      }
+
+      for (const med of latestRx.medicines || []) {
+        const needle = (med.name || '').trim().toLowerCase();
+        if (!needle) continue;
+        const match = productCatalog.find(
+          (p) =>
+            p.currentStock > 0 &&
+            (p.name.toLowerCase() === needle ||
+              p.name.toLowerCase().includes(needle) ||
+              needle.includes(p.name.toLowerCase()))
+        );
+        if (match && !seenIds.has(match.id)) {
+          seenIds.add(match.id);
+          matchedCart.push({
+            id: match.id,
+            type: 'product',
+            name: match.name,
+            category: match.category,
+            price: match.price,
+            quantity: 1,
+            maxStock: match.currentStock,
+          });
+        }
+      }
+
+      if (matchedCart.length === 0) {
+        addToast({
+          type: 'info',
+          title: isBn ? 'ক্যাটালগে ম্যাচ পাওয়া যায়নি' : 'No Matching Catalog Items',
+          description: isBn
+            ? 'সর্বশেষ আরএক্স-এর আইটেমগুলোর সাথে ক্লিনিক ক্যাটালগের মিল পাওয়া যায়নি; অনুগ্রহ করে ক্যাটালগ থেকে নির্বাচন করুন।'
+            : 'Latest Rx items do not match active billable procedures/products. Please select items from the catalog.',
+        });
+        return;
+      }
+
+      setCart(matchedCart);
+      addToast({
+        type: 'success',
+        title: isBn ? 'ডাক্তারের আরএক্স কার্টে লোড হয়েছে' : 'Doctor Prescribed Items Loaded',
+        description: isBn
+          ? `${latestRx.doctorName || 'ডাক্তার'} কর্তৃক প্রস্তাবিত ${matchedCart.length}টি আইটেম বিলিং কার্টে যুক্ত হয়েছে।`
+          : `Loaded ${matchedCart.length} item(s) from ${latestRx.doctorName || 'Doctor'}'s latest Rx.`,
+      });
+    } catch (err: any) {
+      addToast({
+        type: 'error',
+        title: 'Failed to load prescription',
+        description: err?.message || 'Could not retrieve patient prescription.',
+      });
+    } finally {
+      setIsPullingRx(false);
+    }
   };
 
   // Complete checkout & process payments
@@ -287,11 +540,14 @@ export const POSBillingCounterView: React.FC = () => {
     try {
       setIsProcessing(true);
 
-      // 1. Create Invoice
+      // 1. Create Invoice (includes itemType & inventoryItemId for atomic retail stock deduction)
       const invoicePayload = {
         patientId: selectedPatient.id,
+        branchId: activeBranchId || selectedPatient.branchId || undefined,
         items: cart.map((i) => ({
           description: i.name,
+          itemType: i.type,
+          inventoryItemId: i.type === 'product' ? i.id : undefined,
           quantity: i.quantity,
           unitPriceBDT: i.price,
         })),
@@ -317,7 +573,7 @@ export const POSBillingCounterView: React.FC = () => {
         const res = await api.invoices.recordPayment(newInv.id, {
           amountBDT: cardAmount,
           method: 'card',
-          transactionRef: cardRef || `POS-${Math.floor(100000 + Math.random() * 900000)}`,
+          transactionRef: cardRef.trim() || undefined,
         });
         updatedInv = res.invoice;
       }
@@ -326,7 +582,7 @@ export const POSBillingCounterView: React.FC = () => {
         const res = await api.invoices.recordPayment(newInv.id, {
           amountBDT: bkashAmount,
           method: 'bkash',
-          transactionRef: bkashRef || `BKH-${Math.floor(100000 + Math.random() * 900000)}`,
+          transactionRef: bkashRef.trim() || undefined,
         });
         updatedInv = res.invoice;
       }
@@ -335,7 +591,7 @@ export const POSBillingCounterView: React.FC = () => {
         const res = await api.invoices.recordPayment(newInv.id, {
           amountBDT: nagadAmount,
           method: 'nagad',
-          transactionRef: nagadRef || `NGD-${Math.floor(100000 + Math.random() * 900000)}`,
+          transactionRef: nagadRef.trim() || undefined,
         });
         updatedInv = res.invoice;
       }
@@ -366,10 +622,12 @@ export const POSBillingCounterView: React.FC = () => {
       // Auto-register package balance if cart included packages
       for (const item of cart) {
         if (item.type === 'package') {
-          let totalSessions = 4;
-          const match = item.name.match(/(\d+)\s*Session/i);
-          if (match) {
-            totalSessions = parseInt(match[1], 10);
+          let totalSessions = item.totalSessions || 4;
+          if (!item.totalSessions) {
+            const match = item.name.match(/(\d+)\s*Session/i);
+            if (match) {
+              totalSessions = parseInt(match[1], 10);
+            }
           }
           try {
             await api.packages.assignToPatient({
@@ -377,7 +635,7 @@ export const POSBillingCounterView: React.FC = () => {
               patientName: selectedPatient.name,
               packageName: item.name,
               serviceCategory: item.category || 'Packages',
-              totalSessions,
+              totalSessions: totalSessions * item.quantity,
               priceBDT: item.price * item.quantity,
               invoiceId: newInv.id,
             });
@@ -387,7 +645,7 @@ export const POSBillingCounterView: React.FC = () => {
         }
       }
 
-      // Reset cart and tender
+      // Reset cart and tender & refresh live stock counts
       setCart([]);
       setSelectedReferrerId('');
       setCashAmount(0);
@@ -395,6 +653,7 @@ export const POSBillingCounterView: React.FC = () => {
       setBkashAmount(0);
       setNagadAmount(0);
       setDiscountAmount(0);
+      void loadLiveCatalogs();
 
       addToast({
         type: 'success',
@@ -461,10 +720,19 @@ export const POSBillingCounterView: React.FC = () => {
               {selectedPatient && (
                 <button
                   onClick={handlePullDoctorPrescription}
-                  className="text-[11px] font-bold text-[#0DA54F] hover:text-[#0a853f] bg-emerald-50 hover:bg-emerald-100 px-2.5 py-1 rounded-lg border border-emerald-200 transition-colors flex items-center gap-1 cursor-pointer"
+                  disabled={isPullingRx}
+                  className="text-[11px] font-bold text-[#0DA54F] hover:text-[#0a853f] bg-emerald-50 hover:bg-emerald-100 px-2.5 py-1 rounded-lg border border-emerald-200 transition-colors flex items-center gap-1 cursor-pointer disabled:opacity-60"
                 >
                   <Sparkles className="w-3 h-3 text-[#0DA54F]" />
-                  <span>{isBn ? 'ডাক্তারের আরএক্স থেকে কার্টে আনুন' : 'Pull Prescribed Rx Cart'}</span>
+                  <span>
+                    {isPullingRx
+                      ? isBn
+                        ? 'লোড হচ্ছে...'
+                        : 'Loading Rx...'
+                      : isBn
+                      ? 'ডাক্তারের আরএক্স থেকে কার্টে আনুন'
+                      : 'Pull Prescribed Rx Cart'}
+                  </span>
                 </button>
               )}
             </div>
@@ -602,275 +870,347 @@ export const POSBillingCounterView: React.FC = () => {
             )}
           </div>
 
-          {/* Quick Item Catalog */}
+          {/* Live Real-Time Item Catalog */}
           <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-2xs space-y-3">
-            {/* Catalog Tabs */}
-            <div className="flex items-center gap-2 border-b border-slate-200 pb-2">
-              <button
-                onClick={() => setCatalogTab('procedures')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                  catalogTab === 'procedures'
-                    ? 'bg-[#0DA54F] text-white shadow-2xs'
-                    : 'text-slate-600 hover:bg-slate-100'
-                }`}
-              >
-                1. Clinical Procedures ({procedureCatalog.length})
-              </button>
-              <button
-                onClick={() => setCatalogTab('packages')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                  catalogTab === 'packages'
-                    ? 'bg-[#0DA54F] text-white shadow-2xs'
-                    : 'text-slate-600 hover:bg-slate-100'
-                }`}
-              >
-                2. Master Packages ({packageCatalog.length})
-              </button>
-              <button
-                onClick={() => setCatalogTab('products')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                  catalogTab === 'products'
-                    ? 'bg-[#0DA54F] text-white shadow-2xs'
-                    : 'text-slate-600 hover:bg-slate-100'
-                }`}
-              >
-                3. Retail Skincare Products ({productCatalog.length})
-              </button>
+            {/* Catalog Tabs + Search + Refresh */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-200 pb-2.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  onClick={() => setCatalogTab('procedures')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+                    catalogTab === 'procedures'
+                      ? 'bg-[#0DA54F] text-white shadow-2xs'
+                      : 'text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  1. Clinical Procedures ({procedureCatalog.length})
+                </button>
+                <button
+                  onClick={() => setCatalogTab('packages')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+                    catalogTab === 'packages'
+                      ? 'bg-[#0DA54F] text-white shadow-2xs'
+                      : 'text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  2. Master Packages ({packageCatalog.length})
+                </button>
+                <button
+                  onClick={() => setCatalogTab('products')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+                    catalogTab === 'products'
+                      ? 'bg-[#0DA54F] text-white shadow-2xs'
+                      : 'text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  3. Retail Skincare Products ({productCatalog.length})
+                </button>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <div className="relative flex-1 sm:w-44">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={catalogSearch}
+                    onChange={(e) => setCatalogSearch(e.target.value)}
+                    placeholder={isBn ? 'খুঁজুন...' : 'Filter catalog...'}
+                    className="w-full pl-7 pr-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-1 focus:ring-[#0DA54F] focus:bg-white"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={loadLiveCatalogs}
+                  disabled={isLoadingCatalog}
+                  className="p-1.5 rounded-lg border border-slate-200 hover:bg-slate-100 text-slate-500 hover:text-slate-800 cursor-pointer shrink-0"
+                  title="Refresh live catalog"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isLoadingCatalog ? 'animate-spin text-[#0DA54F]' : ''}`} />
+                </button>
+              </div>
             </div>
 
             {/* Catalog Items Grid */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-[380px] overflow-y-auto pr-1">
-              {catalogTab === 'procedures' &&
-                procedureCatalog.map((proc) => {
-                  const cartItem = cart.find((c) => c.id === proc.id);
-                  const inCart = Boolean(cartItem);
-                  const qty = cartItem?.quantity || 0;
-
-                  return (
-                    <div
-                      key={proc.id}
-                      onClick={() => addToCart(proc, 'procedure')}
-                      className={`p-3 rounded-xl border text-left transition-all group flex flex-col justify-between cursor-pointer relative ${
-                        inCart
-                          ? 'border-[#0DA54F] bg-emerald-50/50 shadow-xs ring-2 ring-[#0DA54F]/20'
-                          : 'border-slate-200 hover:border-emerald-300 bg-white hover:bg-emerald-50/30 shadow-2xs'
-                      }`}
-                    >
-                      <div>
-                        <div className="flex items-center justify-between gap-1">
-                          <span className={`text-[10px] font-bold uppercase tracking-wider ${inCart ? 'text-[#0DA54F]' : 'text-slate-400'}`}>
-                            {proc.category}
-                          </span>
-                          {inCart ? (
-                            <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#0DA54F] text-white shadow-2xs shrink-0 animate-in zoom-in-95 duration-100">
-                              <Check className="w-3 h-3 stroke-[3]" />
-                              <span>{isBn ? 'কার্টে যুক্ত' : 'In Cart'} ({qty})</span>
-                            </span>
-                          ) : (
-                            <div className="w-6 h-6 rounded-md bg-slate-100 group-hover:bg-emerald-100 flex items-center justify-center transition-colors shrink-0">
-                              <Plus className="w-3.5 h-3.5 text-slate-400 group-hover:text-[#0DA54F] group-hover:scale-110 transition-all" />
-                            </div>
-                          )}
-                        </div>
-                        <h4 className={`font-semibold text-xs line-clamp-1 mt-1 ${inCart ? 'text-slate-900 font-bold' : 'text-slate-800'}`}>
-                          {proc.name}
-                        </h4>
-                      </div>
-
-                      <div className="pt-2 flex items-center justify-between border-t border-slate-100 mt-2">
-                        <div className="font-mono font-bold text-xs text-[#0DA54F]">
-                          {formatBDT(proc.price)}
-                        </div>
-
-                        {inCart ? (
-                          <div
-                            className="flex items-center gap-1 bg-white border border-emerald-300 rounded-lg p-0.5 shadow-2xs"
-                            onClick={(e) => e.stopPropagation()}
-                          >
-                            <button
-                              type="button"
-                              onClick={() => updateQuantity(proc.id, -1)}
-                              className="w-5 h-5 flex items-center justify-center rounded hover:bg-rose-50 text-slate-500 hover:text-rose-600 transition-colors"
-                              title="Decrease"
-                            >
-                              <Minus className="w-3 h-3" />
-                            </button>
-                            <span className="font-mono font-bold text-xs px-1 text-emerald-800 min-w-[16px] text-center">
-                              {qty}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => addToCart(proc, 'procedure')}
-                              className="w-5 h-5 flex items-center justify-center rounded bg-emerald-100 hover:bg-[#0DA54F] text-[#0DA54F] hover:text-white transition-colors"
-                              title="Increase"
-                            >
-                              <Plus className="w-3 h-3" />
-                            </button>
-                          </div>
-                        ) : (
-                          <span className="text-[10px] text-slate-400 group-hover:text-[#0DA54F] font-medium">
-                            + {isBn ? 'যোগ করুন' : 'Add'}
-                          </span>
-                        )}
-                      </div>
+            {isLoadingCatalog ? (
+              <div className="py-12 text-center text-xs text-slate-500 flex flex-col items-center gap-2">
+                <RefreshCw className="w-5 h-5 animate-spin text-[#0DA54F]" />
+                <span>{isBn ? 'লাইভ ক্যাটালগ লোড হচ্ছে...' : 'Loading live clinic catalog...'}</span>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-[380px] overflow-y-auto pr-1">
+                {catalogTab === 'procedures' &&
+                  (filteredProcedures.length === 0 ? (
+                    <div className="col-span-full py-10 text-center text-xs text-slate-400">
+                      {isBn ? 'কোনো সক্রিয় ট্রিটমেন্ট পাওয়া যায়নি।' : 'No active clinical procedures found.'}
                     </div>
-                  );
-                })}
+                  ) : (
+                    filteredProcedures.map((proc) => {
+                      const cartItem = cart.find((c) => c.id === proc.id);
+                      const inCart = Boolean(cartItem);
+                      const qty = cartItem?.quantity || 0;
 
-              {catalogTab === 'packages' &&
-                packageCatalog.map((pkg) => {
-                  const cartItem = cart.find((c) => c.id === pkg.id);
-                  const inCart = Boolean(cartItem);
-                  const qty = cartItem?.quantity || 0;
-
-                  return (
-                    <div
-                      key={pkg.id}
-                      onClick={() => addToCart(pkg, 'package')}
-                      className={`p-3 rounded-xl border text-left transition-all group flex flex-col justify-between cursor-pointer relative ${
-                        inCart
-                          ? 'border-purple-600 bg-purple-50/60 shadow-xs ring-2 ring-purple-500/20'
-                          : 'border-purple-200 hover:border-purple-300 bg-purple-50/20 hover:bg-purple-50/50 shadow-2xs'
-                      }`}
-                    >
-                      <div>
-                        <div className="flex items-center justify-between gap-1">
-                          <span className="text-[10px] font-bold text-purple-600 uppercase tracking-wider">
-                            Package Bundle
-                          </span>
-                          {inCart ? (
-                            <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-purple-600 text-white shadow-2xs shrink-0 animate-in zoom-in-95 duration-100">
-                              <Check className="w-3 h-3 stroke-[3]" />
-                              <span>{isBn ? 'কার্টে যুক্ত' : 'In Cart'} ({qty})</span>
-                            </span>
-                          ) : (
-                            <div className="w-6 h-6 rounded-md bg-purple-100/70 group-hover:bg-purple-200 flex items-center justify-center transition-colors shrink-0">
-                              <Plus className="w-3.5 h-3.5 text-purple-500 group-hover:text-purple-700 group-hover:scale-110 transition-all" />
+                      return (
+                        <div
+                          key={proc.id}
+                          onClick={() => addToCart(proc, 'procedure')}
+                          className={`p-3 rounded-xl border text-left transition-all group flex flex-col justify-between cursor-pointer relative ${
+                            inCart
+                              ? 'border-[#0DA54F] bg-emerald-50/50 shadow-xs ring-2 ring-[#0DA54F]/20'
+                              : 'border-slate-200 hover:border-emerald-300 bg-white hover:bg-emerald-50/30 shadow-2xs'
+                          }`}
+                        >
+                          <div>
+                            <div className="flex items-center justify-between gap-1">
+                              <span className={`text-[10px] font-bold uppercase tracking-wider truncate ${inCart ? 'text-[#0DA54F]' : 'text-slate-400'}`}>
+                                {proc.category}
+                              </span>
+                              {inCart ? (
+                                <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#0DA54F] text-white shadow-2xs shrink-0 animate-in zoom-in-95 duration-100">
+                                  <Check className="w-3 h-3 stroke-[3]" />
+                                  <span>{isBn ? 'কার্টে যুক্ত' : 'In Cart'} ({qty})</span>
+                                </span>
+                              ) : (
+                                <div className="w-6 h-6 rounded-md bg-slate-100 group-hover:bg-emerald-100 flex items-center justify-center transition-colors shrink-0">
+                                  <Plus className="w-3.5 h-3.5 text-slate-400 group-hover:text-[#0DA54F] group-hover:scale-110 transition-all" />
+                                </div>
+                              )}
                             </div>
-                          )}
-                        </div>
-                        <h4 className="font-semibold text-xs text-slate-900 line-clamp-1 mt-1">
-                          {pkg.name}
-                        </h4>
-                      </div>
-
-                      <div className="pt-2 flex items-center justify-between border-t border-purple-100 mt-2">
-                        <div className="font-mono font-bold text-xs text-purple-700">
-                          {formatBDT(pkg.price)}
-                        </div>
-
-                        {inCart ? (
-                          <div
-                            className="flex items-center gap-1 bg-white border border-purple-300 rounded-lg p-0.5 shadow-2xs"
-                            onClick={(e) => e.stopPropagation()}
-                          >
-                            <button
-                              type="button"
-                              onClick={() => updateQuantity(pkg.id, -1)}
-                              className="w-5 h-5 flex items-center justify-center rounded hover:bg-rose-50 text-slate-500 hover:text-rose-600 transition-colors"
-                              title="Decrease"
-                            >
-                              <Minus className="w-3 h-3" />
-                            </button>
-                            <span className="font-mono font-bold text-xs px-1 text-purple-900 min-w-[16px] text-center">
-                              {qty}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => addToCart(pkg, 'package')}
-                              className="w-5 h-5 flex items-center justify-center rounded bg-purple-100 hover:bg-purple-600 text-purple-700 hover:text-white transition-colors"
-                              title="Increase"
-                            >
-                              <Plus className="w-3 h-3" />
-                            </button>
+                            <h4 className={`font-semibold text-xs line-clamp-1 mt-1 ${inCart ? 'text-slate-900 font-bold' : 'text-slate-800'}`}>
+                              {proc.name}
+                            </h4>
                           </div>
-                        ) : (
-                          <span className="text-[10px] text-purple-500 group-hover:text-purple-700 font-medium">
-                            + {isBn ? 'যোগ করুন' : 'Add'}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
 
-              {catalogTab === 'products' &&
-                productCatalog.map((prd) => {
-                  const cartItem = cart.find((c) => c.id === prd.id);
-                  const inCart = Boolean(cartItem);
-                  const qty = cartItem?.quantity || 0;
-
-                  return (
-                    <div
-                      key={prd.id}
-                      onClick={() => addToCart(prd, 'product')}
-                      className={`p-3 rounded-xl border text-left transition-all group flex flex-col justify-between cursor-pointer relative ${
-                        inCart
-                          ? 'border-blue-600 bg-blue-50/60 shadow-xs ring-2 ring-blue-500/20'
-                          : 'border-blue-200 hover:border-blue-300 bg-blue-50/20 hover:bg-blue-50/50 shadow-2xs'
-                      }`}
-                    >
-                      <div>
-                        <div className="flex items-center justify-between gap-1">
-                          <span className="text-[10px] font-bold text-blue-600 uppercase tracking-wider">
-                            {prd.category}
-                          </span>
-                          {inCart ? (
-                            <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-blue-600 text-white shadow-2xs shrink-0 animate-in zoom-in-95 duration-100">
-                              <Check className="w-3 h-3 stroke-[3]" />
-                              <span>{isBn ? 'কার্টে যুক্ত' : 'In Cart'} ({qty})</span>
-                            </span>
-                          ) : (
-                            <div className="w-6 h-6 rounded-md bg-blue-100/70 group-hover:bg-blue-200 flex items-center justify-center transition-colors shrink-0">
-                              <Plus className="w-3.5 h-3.5 text-blue-500 group-hover:text-blue-700 group-hover:scale-110 transition-all" />
+                          <div className="pt-2 flex items-center justify-between border-t border-slate-100 mt-2">
+                            <div className="font-mono font-bold text-xs text-[#0DA54F]">
+                              {formatBDT(proc.price)}
                             </div>
-                          )}
-                        </div>
-                        <h4 className="font-semibold text-xs text-slate-900 line-clamp-1 mt-1">
-                          {prd.name}
-                        </h4>
-                      </div>
 
-                      <div className="pt-2 flex items-center justify-between border-t border-blue-100 mt-2">
-                        <div className="font-mono font-bold text-xs text-blue-700">
-                          {formatBDT(prd.price)}
-                        </div>
-
-                        {inCart ? (
-                          <div
-                            className="flex items-center gap-1 bg-white border border-blue-300 rounded-lg p-0.5 shadow-2xs"
-                            onClick={(e) => e.stopPropagation()}
-                          >
-                            <button
-                              type="button"
-                              onClick={() => updateQuantity(prd.id, -1)}
-                              className="w-5 h-5 flex items-center justify-center rounded hover:bg-rose-50 text-slate-500 hover:text-rose-600 transition-colors"
-                              title="Decrease"
-                            >
-                              <Minus className="w-3 h-3" />
-                            </button>
-                            <span className="font-mono font-bold text-xs px-1 text-blue-900 min-w-[16px] text-center">
-                              {qty}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => addToCart(prd, 'product')}
-                              className="w-5 h-5 flex items-center justify-center rounded bg-blue-100 hover:bg-blue-600 text-blue-700 hover:text-white transition-colors"
-                              title="Increase"
-                            >
-                              <Plus className="w-3 h-3" />
-                            </button>
+                            {inCart ? (
+                              <div
+                                className="flex items-center gap-1 bg-white border border-emerald-300 rounded-lg p-0.5 shadow-2xs"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => updateQuantity(proc.id, -1)}
+                                  className="w-5 h-5 flex items-center justify-center rounded hover:bg-rose-50 text-slate-500 hover:text-rose-600 transition-colors"
+                                  title="Decrease"
+                                >
+                                  <Minus className="w-3 h-3" />
+                                </button>
+                                <span className="font-mono font-bold text-xs px-1 text-emerald-800 min-w-[16px] text-center">
+                                  {qty}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => addToCart(proc, 'procedure')}
+                                  className="w-5 h-5 flex items-center justify-center rounded bg-emerald-100 hover:bg-[#0DA54F] text-[#0DA54F] hover:text-white transition-colors"
+                                  title="Increase"
+                                >
+                                  <Plus className="w-3 h-3" />
+                                </button>
+                              </div>
+                            ) : (
+                              <span className="text-[10px] text-slate-400 group-hover:text-[#0DA54F] font-medium">
+                                + {isBn ? 'যোগ করুন' : 'Add'}
+                              </span>
+                            )}
                           </div>
-                        ) : (
-                          <span className="text-[10px] text-blue-500 group-hover:text-blue-700 font-medium">
-                            + {isBn ? 'যোগ করুন' : 'Add'}
-                          </span>
-                        )}
-                      </div>
+                        </div>
+                      );
+                    })
+                  ))}
+
+                {catalogTab === 'packages' &&
+                  (filteredPackages.length === 0 ? (
+                    <div className="col-span-full py-10 text-center text-xs text-slate-400">
+                      {isBn ? 'কোনো সক্রিয় মাস্টার প্যাকেজ পাওয়া যায়নি।' : 'No active master packages found.'}
                     </div>
-                  );
-                })}
-            </div>
+                  ) : (
+                    filteredPackages.map((pkg) => {
+                      const cartItem = cart.find((c) => c.id === pkg.id);
+                      const inCart = Boolean(cartItem);
+                      const qty = cartItem?.quantity || 0;
+
+                      return (
+                        <div
+                          key={pkg.id}
+                          onClick={() => addToCart(pkg, 'package')}
+                          className={`p-3 rounded-xl border text-left transition-all group flex flex-col justify-between cursor-pointer relative ${
+                            inCart
+                              ? 'border-purple-600 bg-purple-50/60 shadow-xs ring-2 ring-purple-500/20'
+                              : 'border-purple-200 hover:border-purple-300 bg-purple-50/20 hover:bg-purple-50/50 shadow-2xs'
+                          }`}
+                        >
+                          <div>
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="text-[10px] font-bold text-purple-600 uppercase tracking-wider truncate">
+                                {pkg.totalSessions} Sessions · {pkg.category}
+                              </span>
+                              {inCart ? (
+                                <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-purple-600 text-white shadow-2xs shrink-0 animate-in zoom-in-95 duration-100">
+                                  <Check className="w-3 h-3 stroke-[3]" />
+                                  <span>{isBn ? 'কার্টে যুক্ত' : 'In Cart'} ({qty})</span>
+                                </span>
+                              ) : (
+                                <div className="w-6 h-6 rounded-md bg-purple-100/70 group-hover:bg-purple-200 flex items-center justify-center transition-colors shrink-0">
+                                  <Plus className="w-3.5 h-3.5 text-purple-500 group-hover:text-purple-700 group-hover:scale-110 transition-all" />
+                                </div>
+                              )}
+                            </div>
+                            <h4 className="font-semibold text-xs text-slate-900 line-clamp-1 mt-1">
+                              {pkg.name}
+                            </h4>
+                          </div>
+
+                          <div className="pt-2 flex items-center justify-between border-t border-purple-100 mt-2">
+                            <div className="font-mono font-bold text-xs text-purple-700">
+                              {formatBDT(pkg.price)}
+                            </div>
+
+                            {inCart ? (
+                              <div
+                                className="flex items-center gap-1 bg-white border border-purple-300 rounded-lg p-0.5 shadow-2xs"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => updateQuantity(pkg.id, -1)}
+                                  className="w-5 h-5 flex items-center justify-center rounded hover:bg-rose-50 text-slate-500 hover:text-rose-600 transition-colors"
+                                  title="Decrease"
+                                >
+                                  <Minus className="w-3 h-3" />
+                                </button>
+                                <span className="font-mono font-bold text-xs px-1 text-purple-900 min-w-[16px] text-center">
+                                  {qty}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => addToCart(pkg, 'package')}
+                                  className="w-5 h-5 flex items-center justify-center rounded bg-purple-100 hover:bg-purple-600 text-purple-700 hover:text-white transition-colors"
+                                  title="Increase"
+                                >
+                                  <Plus className="w-3 h-3" />
+                                </button>
+                              </div>
+                            ) : (
+                              <span className="text-[10px] text-purple-500 group-hover:text-purple-700 font-medium">
+                                + {isBn ? 'যোগ করুন' : 'Add'}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })
+                  ))}
+
+                {catalogTab === 'products' &&
+                  (filteredProducts.length === 0 ? (
+                    <div className="col-span-full py-10 text-center text-xs text-slate-400">
+                      {isBn ? 'এই ব্রাঞ্চে বিক্রয়যোগ্য কোনো প্রোডাক্ট পাওয়া যায়নি।' : 'No sellable retail products found in this branch.'}
+                    </div>
+                  ) : (
+                    filteredProducts.map((prd) => {
+                      const cartItem = cart.find((c) => c.id === prd.id);
+                      const inCart = Boolean(cartItem);
+                      const qty = cartItem?.quantity || 0;
+                      const outOfStock = prd.currentStock <= 0;
+                      const blocked = outOfStock || Boolean(prd.isExpired);
+
+                      return (
+                        <div
+                          key={prd.id}
+                          onClick={() => addToCart(prd, 'product')}
+                          className={`p-3 rounded-xl border text-left transition-all group flex flex-col justify-between relative ${
+                            blocked
+                              ? 'border-slate-200 bg-slate-50/70 opacity-70 cursor-not-allowed'
+                              : inCart
+                              ? 'border-blue-600 bg-blue-50/60 shadow-xs ring-2 ring-blue-500/20 cursor-pointer'
+                              : 'border-blue-200 hover:border-blue-300 bg-blue-50/20 hover:bg-blue-50/50 shadow-2xs cursor-pointer'
+                          }`}
+                        >
+                          <div>
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="text-[10px] font-bold text-blue-600 uppercase tracking-wider truncate">
+                                {prd.category}
+                              </span>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <span
+                                  className={`text-[10px] font-bold px-1.5 py-0.5 rounded-md tabular-nums ${
+                                    prd.isExpired
+                                      ? 'bg-rose-100 text-rose-800'
+                                      : outOfStock
+                                      ? 'bg-rose-100 text-rose-700'
+                                      : prd.status === 'low_stock'
+                                      ? 'bg-amber-100 text-amber-800'
+                                      : 'bg-slate-100 text-slate-600'
+                                  }`}
+                                >
+                                  {prd.isExpired ? 'Expired' : outOfStock ? 'Out of Stock' : `${prd.currentStock} ${prd.unit}`}
+                                </span>
+                                {inCart ? (
+                                  <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-blue-600 text-white shadow-2xs shrink-0 animate-in zoom-in-95 duration-100">
+                                    <Check className="w-3 h-3 stroke-[3]" />
+                                    <span>({qty})</span>
+                                  </span>
+                                ) : !blocked ? (
+                                  <div className="w-6 h-6 rounded-md bg-blue-100/70 group-hover:bg-blue-200 flex items-center justify-center transition-colors shrink-0">
+                                    <Plus className="w-3.5 h-3.5 text-blue-500 group-hover:text-blue-700 group-hover:scale-110 transition-all" />
+                                  </div>
+                                ) : null}
+                              </div>
+                            </div>
+                            <h4 className="font-semibold text-xs text-slate-900 line-clamp-1 mt-1">
+                              {prd.name}
+                            </h4>
+                          </div>
+
+                          <div className="pt-2 flex items-center justify-between border-t border-blue-100 mt-2">
+                            <div className="font-mono font-bold text-xs text-blue-700">
+                              {formatBDT(prd.price)}
+                            </div>
+
+                            {inCart ? (
+                              <div
+                                className="flex items-center gap-1 bg-white border border-blue-300 rounded-lg p-0.5 shadow-2xs"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => updateQuantity(prd.id, -1)}
+                                  className="w-5 h-5 flex items-center justify-center rounded hover:bg-rose-50 text-slate-500 hover:text-rose-600 transition-colors"
+                                  title="Decrease"
+                                >
+                                  <Minus className="w-3 h-3" />
+                                </button>
+                                <span className="font-mono font-bold text-xs px-1 text-blue-900 min-w-[16px] text-center">
+                                  {qty}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => addToCart(prd, 'product')}
+                                  className="w-5 h-5 flex items-center justify-center rounded bg-blue-100 hover:bg-blue-600 text-blue-700 hover:text-white transition-colors"
+                                  title="Increase"
+                                >
+                                  <Plus className="w-3 h-3" />
+                                </button>
+                              </div>
+                            ) : (
+                              <span className="text-[10px] text-blue-500 group-hover:text-blue-700 font-medium">
+                                {prd.isExpired
+                                  ? (isBn ? 'মেয়াদোত্তীর্ণ' : 'Expired')
+                                  : outOfStock
+                                  ? (isBn ? 'স্টক শেষ' : 'Unavailable')
+                                  : `+ ${isBn ? 'যোগ করুন' : 'Add'}`}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })
+                  ))}
+              </div>
+            )}
           </div>
         </div>
 

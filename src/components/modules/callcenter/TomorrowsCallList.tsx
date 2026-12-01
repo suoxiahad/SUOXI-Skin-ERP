@@ -18,7 +18,6 @@ import {
   CheckCircle2,
   PhoneIncoming,
   RotateCcw,
-  MessageCircle,
   UserCheck,
   Tag,
   ArrowRight,
@@ -620,11 +619,6 @@ export const TomorrowsCallList: React.FC = () => {
                     ? task.patientIntent.replaceAll('_', ' ')
                     : 'Follow-up Later';
 
-                  const waText = encodeURIComponent(
-                    `Hello ${task.patientName}, this is SUOXI Skin Care & Aesthetic Center. Regarding your upcoming appointment with ${task.doctorName} for ${task.serviceName}. Please let us know if you need any assistance.`
-                  );
-                  const waLink = `https://wa.me/${task.patientPhone.replace(/\D/g, '')}?text=${waText}`;
-
                   return (
                     <tr
                       key={`task-row-${task.id || ''}-${index}`}
@@ -727,7 +721,7 @@ export const TomorrowsCallList: React.FC = () => {
 
                       {/* Agent / Last Call */}
                       <td className="py-2.5 px-3.5 text-slate-600 text-[11px]">
-                        <div>{task.agentName || 'Tania Khan'}</div>
+                        <div>{task.agentName || currentUser?.name || 'Unassigned'}</div>
                         <div className="text-[10px] text-slate-400 flex items-center gap-1.5">
                           <span>
                             {task.lastCalledAt ? formatDateDhaka(task.lastCalledAt.substring(0, 10)) : 'Pending'}
@@ -764,26 +758,16 @@ export const TomorrowsCallList: React.FC = () => {
 
                       {/* Action */}
                       <td className="py-2.5 px-3.5 text-right sticky right-0 bg-white border-l border-slate-200/80">
-                        <div className="flex items-center justify-end gap-2">
-                          <a
-                            href={waLink}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="group/wa p-2 text-emerald-600 hover:text-emerald-700 bg-emerald-50/80 hover:bg-emerald-100/90 rounded-xl transition-all duration-200 border border-emerald-200/80 hover:border-emerald-300 shadow-2xs hover:shadow-xs hover:scale-105 active:scale-95 cursor-pointer"
-                            title="Send WhatsApp Follow-up Message"
-                          >
-                            <MessageCircle className="w-3.5 h-3.5 transition-transform duration-200 group-hover/wa:rotate-6" />
-                          </a>
-
+                        <div className="flex items-center justify-end">
                           <button
                             onClick={() => openLogModal(task)}
-                            className="group/btn inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-gradient-to-r from-[#0DA54F] via-emerald-600 to-[#0a8740] hover:from-[#0c9547] hover:to-[#087337] rounded-xl transition-all duration-200 shadow-xs hover:shadow-md hover:shadow-emerald-600/20 hover:-translate-y-0.5 active:translate-y-0 active:scale-95 cursor-pointer"
-                            title="Log Follow-up Call Outcome"
+                            className="group/btn inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-gradient-to-r from-[#0DA54F] via-emerald-600 to-[#0a8740] hover:from-[#0c9547] hover:to-[#087337] rounded-xl transition-all duration-200 shadow-xs hover:shadow-md hover:shadow-emerald-600/20 hover:-translate-y-0.5 active:translate-y-0 active:scale-95 cursor-pointer whitespace-nowrap shrink-0"
+                            title="Update Follow-up Outcome & Schedule"
                           >
-                            <div className="w-4 h-4 rounded-md bg-white/20 flex items-center justify-center transition-transform duration-200 group-hover/btn:scale-110">
+                            <div className="w-4 h-4 rounded-md bg-white/20 flex items-center justify-center transition-transform duration-200 group-hover/btn:scale-110 shrink-0">
                               <PhoneCall className="w-2.5 h-2.5" />
                             </div>
-                            <span>Log Call</span>
+                            <span>Update Follow-up</span>
                           </button>
                         </div>
                       </td>
@@ -810,7 +794,7 @@ export const TomorrowsCallList: React.FC = () => {
                 </div>
                 <div>
                   <h2 className="font-bold text-slate-900 text-base">
-                    Log Follow-up Call
+                    Update Follow-up
                   </h2>
                   <p className="text-xs text-slate-500">
                     Record patient interaction, intent, and schedule next follow-up

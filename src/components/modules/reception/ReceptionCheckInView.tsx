@@ -12,32 +12,21 @@ import {
 } from 'lucide-react';
 import { useApp } from '../../../context/AppContext.tsx';
 import { api } from '../../../api/client.ts';
-import type { Patient } from '../../../types/index.ts';
+import type { Appointment, Patient, ReceptionQueueItem, ReceptionQueueStatus, User } from '../../../types/index.ts';
+import { getDhakaDateOffsetISO, formatTime12h } from '../../../utils/format.ts';
 import { canManageBilling } from '../../../utils/rbac.ts';
-
-interface QueueToken {
-  id: string;
-  tokenNumber: string; // e.g. T-101
-  patientId: string;
-  patientName: string;
-  patientPhone: string;
-  doctorName: string;
-  roomName: string;
-  serviceCategory: string;
-  status: 'Waiting in Lounge' | 'In Consultation' | 'At Billing Desk' | 'Completed';
-  checkInTime: string;
-  fitzpatrickScale?: string;
-  allergies?: string[];
-}
 
 type CheckInTab = 'phone' | 'walkin';
 
 export const ReceptionCheckInView: React.FC = () => {
-  const { addToast, navigate, currentUser } = useApp();
+  const { addToast, navigate, currentUser, activeBranchId } = useApp();
   const allowBillingPos = canManageBilling(currentUser);
 
   const [activeTab, setActiveTab] = useState<CheckInTab>('phone');
   const [patients, setPatients] = useState<Patient[]>([]);
+  const [doctors, setDoctors] = useState<User[]>([]);
+  const [rooms, setRooms] = useState<Array<{ id: string; name: string; resource_type: string }>>([]);
+  const [todayAppointments, setTodayAppointments] = useState<Appointment[]>([]);
   const [searchPhone, setSearchPhone] = useState('');
   const [hasSearched, setHasSearched] = useState(false);
   const [matchedPatients, setMatchedPatients] = useState<Patient[]>([]);
@@ -54,72 +43,57 @@ export const ReceptionCheckInView: React.FC = () => {
   const [newSkinType, setNewSkinType] = useState('Type IV (South Asian Moderate Brown)');
   const [newSkinConcern, setNewSkinConcern] = useState('Acne Outbreaks & Hyperpigmentation');
   const [newAllergies, setNewAllergies] = useState('None');
-  const [assignedDoctor, setAssignedDoctor] = useState('Dr. Nusrat Jahan');
-  const [assignedRoom, setAssignedRoom] = useState('Room 302 (Dermatology Suite)');
+  const [assignedDoctor, setAssignedDoctor] = useState('Duty Doctor');
+  const [assignedRoom, setAssignedRoom] = useState('Consultation Room 1');
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  // Live Reception Queue
-  const [queue, setQueue] = useState<QueueToken[]>([
-    {
-      id: 'q-1',
-      tokenNumber: 'T-101',
-      patientId: 'pt-1',
-      patientName: 'Taslima Akter',
-      patientPhone: '+8801712345678',
-      doctorName: 'Dr. Nusrat Jahan',
-      roomName: 'Room 302 (Dermatology Suite)',
-      serviceCategory: 'Skin Care & Laser',
-      status: 'In Consultation',
-      checkInTime: '10:15 AM',
-      fitzpatrickScale: 'Type IV',
-      allergies: ['Penicillin'],
-    },
-    {
-      id: 'q-2',
-      tokenNumber: 'T-102',
-      patientId: 'pt-2',
-      patientName: 'Md. Farhan Chowdhury',
-      patientPhone: '+8801819876543',
-      doctorName: 'Dr. Nusrat Jahan',
-      roomName: 'Laser Suite 1',
-      serviceCategory: 'Fractional CO2 Laser',
-      status: 'Waiting in Lounge',
-      checkInTime: '10:45 AM',
-      fitzpatrickScale: 'Type III',
-    },
-    {
-      id: 'q-3',
-      tokenNumber: 'T-103',
-      patientId: 'pt-3',
-      patientName: 'Sadia Rahman',
-      patientPhone: '+8801911223399',
-      doctorName: 'Dr. Tanvir Ahmed',
-      roomName: 'Room 305 (Cosmetic Suite)',
-      serviceCategory: 'Rosacea Laser Toning',
-      status: 'Waiting in Lounge',
-      checkInTime: '11:00 AM',
-      fitzpatrickScale: 'Type IV',
-      allergies: ['Fragrance'],
-    },
-  ]);
+  // Live Reception Queue (Persisted via backend API)
+  const [queue, setQueue] = useState<ReceptionQueueItem[]>([]);
 
-  // Load patient directory for fast lookup
+  const loadReceptionData = async (mounted = true) => {
+    setIsLoading(true);
+    try {
+      const dhakaToday = getDhakaDateOffsetISO(0);
+      const [patientsRes, queueRes, usersRes, resourcesRes, apptsRes] = await Promise.all([
+        api.patients.list().catch(() => []),
+        api.reception.listQueue({ branchId: activeBranchId }).catch(() => []),
+        api.users.list({ status: 'active' }).catch(() => []),
+        api.resources.list(activeBranchId).catch(() => []),
+        api.appointments.list({ date: dhakaToday, branchId: activeBranchId }).catch(() => []),
+      ]);
+      if (!mounted) return;
+      setPatients(patientsRes || []);
+      setQueue(queueRes || []);
+      const clinicians = (usersRes || []).filter((u) =>
+        ['doctor', 'therapist', 'super_admin'].includes(String(u.role || '').toLowerCase())
+      );
+      setDoctors(clinicians);
+      if (clinicians.length > 0 && assignedDoctor === 'Duty Doctor') {
+        setAssignedDoctor(clinicians[0].name);
+      }
+      setRooms(resourcesRes || []);
+      if (resourcesRes && resourcesRes.length > 0 && assignedRoom === 'Consultation Room 1') {
+        setAssignedRoom(resourcesRes[0].name);
+      }
+      setTodayAppointments((apptsRes || []).filter((a) => a.status !== 'cancelled'));
+    } finally {
+      if (mounted) setIsLoading(false);
+    }
+  };
+
   useEffect(() => {
     let isMounted = true;
-    setIsLoading(true);
-    api.patients
-      .list()
-      .then((data) => {
-        if (isMounted) setPatients(data || []);
-      })
-      .finally(() => {
-        if (isMounted) setIsLoading(false);
-      });
-
+    void loadReceptionData(isMounted);
+    const interval = setInterval(() => {
+      void api.reception.listQueue({ branchId: activeBranchId }).then((q) => {
+        if (isMounted) setQueue(q || []);
+      }).catch(() => {});
+    }, 10000);
     return () => {
       isMounted = false;
+      clearInterval(interval);
     };
-  }, []);
+  }, [activeBranchId]);
 
   // Search by phone or SX-ID
   const handlePhoneSearch = async () => {
@@ -174,35 +148,60 @@ export const ReceptionCheckInView: React.FC = () => {
     setActiveTab('walkin');
   };
 
-  // Check-in existing patient
-  const handleCheckInExisting = () => {
-    if (!matchedPatient) return;
-    const nextTokenNum = `T-${100 + queue.length + 1}`;
-    const newQueueItem: QueueToken = {
-      id: `q-${Date.now()}`,
-      tokenNumber: nextTokenNum,
-      patientId: matchedPatient.id,
-      patientName: matchedPatient.name,
-      patientPhone: matchedPatient.phone,
-      doctorName: assignedDoctor,
-      roomName: assignedRoom,
-      serviceCategory: 'Aesthetic Consultation',
-      status: 'Waiting in Lounge',
-      checkInTime: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-      fitzpatrickScale: 'Type IV',
-      allergies: matchedPatient.allergies,
-    };
+  // Check-in existing patient (or scheduled appointment)
+  const handleCheckInExisting = async (appointmentOverride?: Appointment) => {
+    const targetPatient = appointmentOverride
+      ? patients.find((p) => p.id === appointmentOverride.patientId) || {
+          id: appointmentOverride.patientId,
+          name: appointmentOverride.patientName || 'Scheduled Patient',
+          phone: appointmentOverride.patientPhone || '',
+          allergies: [],
+        }
+      : matchedPatient;
+    if (!targetPatient) return;
 
-    setQueue((prev) => [newQueueItem, ...prev]);
-    addToast({
-      type: 'success',
-      title: 'Patient Checked-In to Lounge',
-      description: `Token ${nextTokenNum} assigned to ${matchedPatient.name}. Waiting for ${assignedDoctor}.`,
-    });
-    setMatchedPatient(null);
-    setMatchedPatients([]);
-    setHasSearched(false);
-    setSearchPhone('');
+    const docName = appointmentOverride?.doctorName || assignedDoctor;
+    const matchedDoc = doctors.find((d) => d.name === docName);
+
+    try {
+      const created = await api.reception.checkIn({
+        branchId: activeBranchId,
+        patientId: targetPatient.id,
+        patientName: targetPatient.name,
+        patientPhone: targetPatient.phone,
+        appointmentId: appointmentOverride?.id,
+        doctorId: appointmentOverride?.doctorId || matchedDoc?.id,
+        doctorName: docName,
+        roomName: assignedRoom,
+        serviceCategory: appointmentOverride?.serviceName || appointmentOverride?.diseaseName || 'Aesthetic Consultation',
+        fitzpatrickScale: 'Type IV',
+        allergies: targetPatient.allergies,
+      });
+
+      setQueue((prev) => [created, ...prev]);
+      if (appointmentOverride) {
+        setTodayAppointments((prev) =>
+          prev.map((a) => (a.id === appointmentOverride.id ? { ...a, status: 'confirmed' } : a))
+        );
+      }
+      addToast({
+        type: 'success',
+        title: 'Patient Checked-In to Lounge',
+        description: `Token ${created.tokenNumber} assigned to ${targetPatient.name}. Waiting for ${docName}.`,
+      });
+      if (!appointmentOverride) {
+        setMatchedPatient(null);
+        setMatchedPatients([]);
+        setHasSearched(false);
+        setSearchPhone('');
+      }
+    } catch (err: unknown) {
+      addToast({
+        type: 'error',
+        title: 'Check-In Failed',
+        description: err instanceof Error ? err.message : 'Unable to check in patient',
+      });
+    }
   };
 
   // Register & Check-in new walk-in patient
@@ -227,29 +226,27 @@ export const ReceptionCheckInView: React.FC = () => {
         medicalHistory: `First-time aesthetic intake: ${newSkinConcern}. Phototype: ${newSkinType}.`,
       });
 
-      const nextTokenNum = `T-${100 + queue.length + 1}`;
-      const newQueueItem: QueueToken = {
-        id: `q-${Date.now()}`,
-        tokenNumber: nextTokenNum,
+      const matchedDoc = doctors.find((d) => d.name === assignedDoctor);
+      const createdQueueItem = await api.reception.checkIn({
+        branchId: activeBranchId,
         patientId: created.id,
         patientName: created.name,
         patientPhone: created.phone,
+        doctorId: matchedDoc?.id,
         doctorName: assignedDoctor,
         roomName: assignedRoom,
         serviceCategory: 'First-time Aesthetic Consultation',
-        status: 'Waiting in Lounge',
-        checkInTime: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         fitzpatrickScale: newSkinType,
         allergies: created.allergies,
-      };
+      });
 
-      setQueue((prev) => [newQueueItem, ...prev]);
+      setQueue((prev) => [createdQueueItem, ...prev]);
       setPatients((prev) => [created, ...prev]);
 
       addToast({
         type: 'success',
         title: 'New Patient Registered & Checked In',
-        description: `Patient ID ${created.patientIdCode} generated. Assigned Token ${nextTokenNum}.`,
+        description: `Patient ID ${created.patientIdCode} generated. Assigned Token ${createdQueueItem.tokenNumber}.`,
       });
 
       // Reset form
@@ -274,11 +271,18 @@ export const ReceptionCheckInView: React.FC = () => {
     }
   };
 
-  // Queue status update
-  const handleUpdateQueueStatus = (id: string, newStatus: QueueToken['status']) => {
-    setQueue((prev) =>
-      prev.map((q) => (q.id === id ? { ...q, status: newStatus } : q))
-    );
+  // Queue status update (persisted)
+  const handleUpdateQueueStatus = async (id: string, newStatus: ReceptionQueueStatus) => {
+    try {
+      const updated = await api.reception.updateStatus(id, newStatus);
+      setQueue((prev) => prev.map((q) => (q.id === id ? updated : q)));
+    } catch (err: unknown) {
+      addToast({
+        type: 'error',
+        title: 'Status Update Failed',
+        description: err instanceof Error ? err.message : 'Could not update token status',
+      });
+    }
   };
 
   return (
@@ -446,8 +450,15 @@ export const ReceptionCheckInView: React.FC = () => {
                           onChange={(e) => setAssignedDoctor(e.target.value)}
                           className="w-full p-2 bg-white border border-emerald-200 rounded-lg text-slate-800"
                         >
-                          <option value="Dr. Nusrat Jahan">Dr. Nusrat Jahan (Dermatologist)</option>
-                          <option value="Dr. Tanvir Ahmed">Dr. Tanvir Ahmed (Laser Specialist)</option>
+                          {doctors.length > 0 ? (
+                            doctors.map((doc) => (
+                              <option key={doc.id} value={doc.name}>
+                                {doc.name} {doc.specialization ? `(${doc.specialization})` : ''}
+                              </option>
+                            ))
+                          ) : (
+                            <option value="Duty Doctor">Duty Doctor</option>
+                          )}
                         </select>
                       </div>
 
@@ -458,16 +469,22 @@ export const ReceptionCheckInView: React.FC = () => {
                           onChange={(e) => setAssignedRoom(e.target.value)}
                           className="w-full p-2 bg-white border border-emerald-200 rounded-lg text-slate-800"
                         >
-                          <option value="Room 302 (Dermatology Suite)">Room 302 (Dermatology)</option>
-                          <option value="Room 305 (Cosmetic Suite)">Room 305 (Cosmetic Suite)</option>
-                          <option value="Laser Suite 1">Laser Suite 1 (CO2 &amp; Nd:YAG)</option>
+                          {rooms.length > 0 ? (
+                            rooms.map((rm) => (
+                              <option key={rm.id} value={rm.name}>
+                                {rm.name} ({rm.resource_type === 'device' ? 'Device' : 'Room'})
+                              </option>
+                            ))
+                          ) : (
+                            <option value="Consultation Room 1">Consultation Room 1</option>
+                          )}
                         </select>
                       </div>
                     </div>
 
                     <button
                       type="button"
-                      onClick={handleCheckInExisting}
+                      onClick={() => void handleCheckInExisting()}
                       className="w-full py-2.5 px-4 bg-[#0DA54F] hover:bg-[#0a8740] text-white font-bold text-xs rounded-lg shadow-2xs cursor-pointer flex items-center justify-center gap-2 whitespace-nowrap shrink-0"
                     >
                       <UserCheck className="w-4 h-4" />
@@ -664,8 +681,15 @@ export const ReceptionCheckInView: React.FC = () => {
                         onChange={(e) => setAssignedDoctor(e.target.value)}
                         className="w-full p-2 bg-slate-50 border border-slate-200 rounded-lg text-slate-800"
                       >
-                        <option value="Dr. Nusrat Jahan">Dr. Nusrat Jahan (Dermatologist)</option>
-                        <option value="Dr. Tanvir Ahmed">Dr. Tanvir Ahmed (Laser Specialist)</option>
+                        {doctors.length > 0 ? (
+                          doctors.map((doc) => (
+                            <option key={doc.id} value={doc.name}>
+                              {doc.name} {doc.specialization ? `(${doc.specialization})` : ''}
+                            </option>
+                          ))
+                        ) : (
+                          <option value="Duty Doctor">Duty Doctor</option>
+                        )}
                       </select>
                     </div>
 
@@ -676,9 +700,15 @@ export const ReceptionCheckInView: React.FC = () => {
                         onChange={(e) => setAssignedRoom(e.target.value)}
                         className="w-full p-2 bg-slate-50 border border-slate-200 rounded-lg text-slate-800"
                       >
-                        <option value="Room 302 (Dermatology Suite)">Room 302 (Dermatology)</option>
-                        <option value="Room 305 (Cosmetic Suite)">Room 305 (Cosmetic Suite)</option>
-                        <option value="Laser Suite 1">Laser Suite 1 (CO2 &amp; Nd:YAG)</option>
+                        {rooms.length > 0 ? (
+                          rooms.map((rm) => (
+                            <option key={rm.id} value={rm.name}>
+                              {rm.name} ({rm.resource_type === 'device' ? 'Device' : 'Room'})
+                            </option>
+                          ))
+                        ) : (
+                          <option value="Consultation Room 1">Consultation Room 1</option>
+                        )}
                       </select>
                     </div>
                   </div>
@@ -716,9 +746,46 @@ export const ReceptionCheckInView: React.FC = () => {
               </span>
             </div>
 
+            {/* Today's Scheduled Appointments Quick Check-In */}
+            {todayAppointments.length > 0 && (
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+                <div className="flex items-center justify-between text-[11px] font-bold text-slate-700">
+                  <span>Today's Scheduled Appointments ({todayAppointments.length})</span>
+                  <span className="text-slate-400 font-normal">1-click lounge check-in</span>
+                </div>
+                <div className="space-y-1.5 max-h-36 overflow-y-auto">
+                  {todayAppointments.map((apt) => {
+                    const alreadyCheckedIn = queue.some((q) => q.appointmentId === apt.id || (q.patientId === apt.patientId && q.status !== 'Completed'));
+                    return (
+                      <div key={apt.id} className="flex items-center justify-between gap-2 px-2.5 py-1.5 bg-white rounded-lg border border-slate-200 text-xs">
+                        <div className="min-w-0">
+                          <p className="font-semibold text-slate-800 truncate">{apt.patientName || apt.patientPhone}</p>
+                          <p className="text-[10px] text-slate-500 truncate">
+                            {formatTime12h(apt.appointmentTime)} · {apt.doctorName || 'Duty Doctor'} · {apt.serviceName || apt.diseaseName}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={alreadyCheckedIn}
+                          onClick={() => void handleCheckInExisting(apt)}
+                          className="px-2.5 py-1 rounded-md text-[11px] font-semibold bg-emerald-50 text-[#0DA54F] hover:bg-emerald-100 border border-emerald-200 disabled:opacity-50 cursor-pointer shrink-0"
+                        >
+                          {alreadyCheckedIn ? 'Checked In' : 'Check-In'}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             {/* Queue items */}
             <div className="space-y-3 max-h-[560px] overflow-y-auto pr-1">
-              {queue.map((item) => (
+              {queue.length === 0 ? (
+                <div className="p-8 text-center rounded-xl border border-dashed border-slate-200 bg-slate-50/40 text-xs text-slate-500">
+                  No patients currently checked into the lounge queue. Search a returning patient, select from today's appointments, or register a walk-in arrival.
+                </div>
+              ) : queue.map((item) => (
                 <div
                   key={item.id}
                   className={`p-4 rounded-xl border transition-all ${

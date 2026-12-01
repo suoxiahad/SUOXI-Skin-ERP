@@ -42,7 +42,7 @@ function numberToWordsBD(num: number | undefined | null): string {
 }
 
 function formatInvoiceDate(dateStr?: string): string {
-  if (!dateStr) return 'May 30, 2025';
+  if (!dateStr) return '—';
   try {
     const d = new Date(dateStr);
     if (isNaN(d.getTime())) return dateStr;
@@ -94,55 +94,49 @@ export const A4InvoiceModal: React.FC<A4InvoiceModalProps> = ({ invoice, onClose
   const logoUrl = 'https://i0.wp.com/suoxiskincare.com/wp-content/uploads/2025/01/suoxi-hospital-skin-care-logo-1.png';
 
   // Derived patient information
-  const patientName = (invoice.patientName || patientData?.name || 'MD AHAD ALI').toUpperCase();
-  const patientPhone = invoice.patientPhone || patientData?.phone || '+8801314113066';
+  const patientName = (invoice.patientName || patientData?.name || 'Patient').toUpperCase();
+  const patientPhone = invoice.patientPhone || patientData?.phone || '—';
   const patientGender =
     invoice.patientGender ||
-    (patientData?.gender === 'female' ? 'Female' : 'Male');
-  const patientAge = invoice.patientAge || patientData?.age || 31;
+    (patientData?.gender ? String(patientData.gender) : '—');
+  const patientAge = invoice.patientAge ?? patientData?.age ?? null;
   const patientIdCode =
     invoice.patientCode ||
     patientData?.patientIdCode ||
-    (invoice.patientId ? invoice.patientId.replace(/^pat-/, '') : '5465465');
+    (invoice.patientId ? invoice.patientId.replace(/^pat-/, '') : '—');
 
   // Derived payment method details
-  const primaryPayment = invoice.payments && invoice.payments.length > 0 ? invoice.payments[0] : null;
+  const validPayments = (invoice.payments || []).filter((p) => p.status !== 'reversed');
+  const primaryPayment = validPayments.length > 0 ? validPayments[0] : null;
   const paymentMethodName = primaryPayment
     ? primaryPayment.method === 'bkash'
       ? 'bKash'
       : primaryPayment.method === 'card'
-      ? 'City Bank POS Card'
+      ? 'POS Card'
       : primaryPayment.method === 'nagad'
       ? 'Nagad'
       : primaryPayment.method === 'bank_transfer'
-      ? 'BRAC Bank'
+      ? 'Bank Transfer'
       : 'Cash Counter'
-    : invoice.bankName || 'bKash';
+    : invoice.bankName || invoice.paymentMethod || 'Unpaid / Pending';
 
   const paymentAccountNumber =
     primaryPayment?.transactionRef ||
     primaryPayment?.receiptNumber ||
     invoice.accountNumber ||
-    '0123 4567 8901';
+    '—';
 
-  const preparedBy = invoice.createdBy || 'H.M. Zakir Hossain';
+  const preparedBy = invoice.createdBy || 'Billing Desk';
 
-  // Fallback demo items if none exist
-  const displayItems =
-    invoice.items && invoice.items.length > 0
-      ? invoice.items
-      : [
-          { id: '1', description: 'HydraFacial', quantity: 2, unitPriceBDT: 3000, discountBDT: 0, totalBDT: 6000 },
-          { id: '2', description: 'Fractional CO2 Laser', quantity: 1, unitPriceBDT: 2000, discountBDT: 0, totalBDT: 2000 },
-          { id: '3', description: 'Chemical Peel', quantity: 1, unitPriceBDT: 3000, discountBDT: 0, totalBDT: 3000 },
-          { id: '4', description: 'Mineral Sunscreen SPF 50+ PA++++', quantity: 1, unitPriceBDT: 1200, discountBDT: 0, totalBDT: 1200 },
-          { id: '5', description: 'Acid 20% DermaCream (30g)', quantity: 2, unitPriceBDT: 500, discountBDT: 0, totalBDT: 1000 },
-        ];
+  const displayItems = invoice.items || [];
 
-  const subtotal = invoice.subtotalBDT || displayItems.reduce((acc, it) => acc + (it.unitPriceBDT * it.quantity), 0);
-  const discount = invoice.discountBDT || 450;
-  const netPayable = invoice.totalAmountBDT || (subtotal - discount);
-  const totalPayment = invoice.paidAmountBDT > 0 ? invoice.paidAmountBDT : netPayable;
+  const subtotal =
+    invoice.subtotalBDT !== undefined
+      ? invoice.subtotalBDT
+      : displayItems.reduce((acc, it) => acc + it.unitPriceBDT * it.quantity, 0);
+  const discount = invoice.discountBDT ?? 0;
+  const netPayable = invoice.totalAmountBDT ?? Math.max(0, subtotal - discount + (invoice.vatAmountBDT || 0));
+  const totalPayment = invoice.paidAmountBDT ?? 0;
   const dueAmount = invoice.dueAmountBDT ?? Math.max(0, netPayable - totalPayment);
 
   return (
@@ -399,7 +393,7 @@ export const A4InvoiceModal: React.FC<A4InvoiceModalProps> = ({ invoice, onClose
                       fill="none"
                     />
                   </svg>
-                  <span>{patientAge}Y</span>
+                  <span>{patientAge !== null ? `${patientAge}Y` : '—'}</span>
                 </div>
               </div>
             </div>
@@ -460,7 +454,7 @@ export const A4InvoiceModal: React.FC<A4InvoiceModalProps> = ({ invoice, onClose
           <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-6 mb-6">
             {/* Left: In Word */}
             <div className="text-xs sm:text-sm text-slate-800 font-medium pt-2">
-              <span>In Ward: </span>
+              <span>In Words: </span>
               <span className="font-normal">{numberToWordsBD(netPayable)}</span>
             </div>
 

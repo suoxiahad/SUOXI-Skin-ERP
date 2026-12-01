@@ -26,10 +26,13 @@ import {
   DollarSign,
   AlertTriangle,
   Unlock,
+  Edit2,
+  Trash2,
+  Power,
 } from 'lucide-react';
 import { useApp } from '../../../context/AppContext.tsx';
 import { api } from '../../../api/client.ts';
-import type { TreatmentPackage, MasterPackage, PackageDeduction, Patient } from '../../../types/index.ts';
+import type { TreatmentPackage, MasterPackage, PackageDeduction, Patient, User } from '../../../types/index.ts';
 import { formatBDT, formatDateDhaka, getStatusBadgeClass } from '../../../utils/format.ts';
 import { TableSkeleton } from '../../common/Skeleton.tsx';
 import { EmptyState } from '../../common/EmptyState.tsx';
@@ -52,6 +55,9 @@ export const PackageManagement: React.FC = () => {
   const [patientPackages, setPatientPackages] = useState<TreatmentPackage[]>([]);
   const [deductionsHistory, setDeductionsHistory] = useState<PackageDeduction[]>([]);
   const [patients, setPatients] = useState<Patient[]>([]);
+  const [catalogCategories, setCatalogCategories] = useState<Array<{ id: string; name: string }>>([]);
+  const [catalogTreatments, setCatalogTreatments] = useState<Array<{ id: string; name: string; basePriceBDT: number; categoryName: string }>>([]);
+  const [staffClinicians, setStaffClinicians] = useState<User[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('all');
@@ -60,7 +66,7 @@ export const PackageManagement: React.FC = () => {
   const [deductingPackage, setDeductingPackage] = useState<TreatmentPackage | null>(null);
   const [treatmentNotes, setTreatmentNotes] = useState('');
   const [machineSettings, setMachineSettings] = useState('');
-  const [therapistName, setTherapistName] = useState(currentUser?.name || 'Lead Aesthetician');
+  const [therapistName, setTherapistName] = useState(currentUser?.name || '');
   const [nextSessionDate, setNextSessionDate] = useState('');
   const [nextSessionNotes, setNextSessionNotes] = useState('');
   const [isDeducting, setIsDeducting] = useState(false);
@@ -83,10 +89,12 @@ export const PackageManagement: React.FC = () => {
   // Session History Modal
   const [viewHistoryPackageId, setViewHistoryPackageId] = useState<string | null>(null);
 
-  // Form states for Add New Master Package
+  // Form states for Add / Edit Master Package
+  const [editingMasterId, setEditingMasterId] = useState<string | null>(null);
+  const [confirmDeleteMasterId, setConfirmDeleteMasterId] = useState<string | null>(null);
   const [formName, setFormName] = useState('');
   const [formNameBn, setFormNameBn] = useState('');
-  const [formCategory, setFormCategory] = useState('Facial & Skin Rejuvenation');
+  const [formCategory, setFormCategory] = useState('');
   const [formTotalSessions, setFormTotalSessions] = useState(4);
   const [formPackagePrice, setFormPackagePrice] = useState('15000');
   const [formRegularPrice, setFormRegularPrice] = useState('18000');
@@ -94,22 +102,41 @@ export const PackageManagement: React.FC = () => {
   const [formMinIntervalDays, setFormMinIntervalDays] = useState(14);
   const [formDescription, setFormDescription] = useState('');
   const [formDescriptionBn, setFormDescriptionBn] = useState('');
-  const [formIncludedServices, setFormIncludedServices] = useState('HydraFacial, Glow Mask, LED Therapy');
+  const [formSelectedServices, setFormSelectedServices] = useState<string[]>([]);
+  const [formCustomServices, setFormCustomServices] = useState('');
   const [isCreatingPackage, setIsCreatingPackage] = useState(false);
 
   const fetchData = async () => {
     setIsLoading(true);
     try {
-      const [masterList, patList, deductionsList, pts] = await Promise.all([
+      const [masterList, patList, deductionsList, pts, catsRes, srvsRes, usersRes] = await Promise.all([
         api.packages.listMaster(),
         api.packages.list(),
         api.packages.getDeductions(),
         api.patients.list(),
+        api.catalog.listCategories().catch(() => []),
+        api.catalog.listTreatments({ activeOnly: true }).catch(() => []),
+        api.users.list({ status: 'active' }).catch(() => []),
       ]);
       setMasterPackages(masterList);
       setPatientPackages(patList);
       setDeductionsHistory(deductionsList);
       setPatients(pts);
+      setCatalogCategories(catsRes.map((c) => ({ id: c.id, name: c.name })));
+      setCatalogTreatments(
+        srvsRes.map((s) => ({
+          id: s.id,
+          name: s.name,
+          basePriceBDT: s.basePriceBDT,
+          categoryName: s.categoryName,
+        }))
+      );
+      setStaffClinicians(
+        usersRes.filter((u) => ['doctor', 'therapist', 'super_admin', 'admin_manager'].includes(u.role))
+      );
+      if (!formCategory && catsRes.length > 0) {
+        setFormCategory(catsRes[0].name);
+      }
       if (pts.length > 0 && !selectedPatientId) {
         setSelectedPatientId(pts[0].id);
       }
@@ -223,7 +250,7 @@ export const PackageManagement: React.FC = () => {
     setDeductingPackage(pkg);
     setTreatmentNotes(`Session #${pkg.completedSessions + 1} completed. Skin texture hydrated and calm.`);
     setMachineSettings('Suction Level 2.5, Red LED 15 min, Serum Boost');
-    setTherapistName(currentUser?.name || 'Lead Aesthetician');
+    setTherapistName(staffClinicians[0]?.name || currentUser?.name || '');
     if (pkg.remainingSessions > 1) {
       const matchedMaster = masterPackages.find(
         (m) => m.name.toLowerCase() === pkg.packageName.toLowerCase() || m.serviceCategory === pkg.serviceCategory
@@ -350,7 +377,68 @@ export const PackageManagement: React.FC = () => {
     }
   };
 
-  // Handle Create New Master Package
+  const resetMasterForm = () => {
+    setEditingMasterId(null);
+    setFormName('');
+    setFormNameBn('');
+    setFormCategory(catalogCategories[0]?.name || 'Facial & Skin Rejuvenation');
+    setFormTotalSessions(4);
+    setFormPackagePrice('15000');
+    setFormRegularPrice('18000');
+    setFormValidityMonths(6);
+    setFormMinIntervalDays(14);
+    setFormDescription('');
+    setFormDescriptionBn('');
+    setFormSelectedServices([]);
+    setFormCustomServices('');
+  };
+
+  const openEditMasterModal = (pkg: MasterPackage) => {
+    setEditingMasterId(pkg.id);
+    setFormName(pkg.name);
+    setFormNameBn(pkg.nameBn || '');
+    setFormCategory(pkg.serviceCategory);
+    setFormTotalSessions(pkg.totalSessions);
+    setFormPackagePrice(String(pkg.packagePriceBDT));
+    setFormRegularPrice(String(pkg.regularPriceBDT));
+    setFormValidityMonths(pkg.validityMonths);
+    setFormMinIntervalDays(pkg.minIntervalDays);
+    setFormDescription(pkg.description || '');
+    setFormDescriptionBn(pkg.descriptionBn || '');
+    const catalogNames = new Set(catalogTreatments.map((t) => t.name));
+    const selected = (pkg.includedServices || []).filter((s) => catalogNames.has(s));
+    const custom = (pkg.includedServices || []).filter((s) => !catalogNames.has(s));
+    setFormSelectedServices(selected);
+    setFormCustomServices(custom.join(', '));
+    setIsAddPackageOpen(true);
+  };
+
+  const handleToggleMasterActive = async (pkg: MasterPackage) => {
+    try {
+      const updated = await api.packages.updateMaster(pkg.id, { isActive: !pkg.isActive });
+      setMasterPackages((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
+      addToast({
+        type: 'success',
+        title: `${updated.name} ${updated.isActive ? 'Activated' : 'Deactivated'}`,
+      });
+    } catch (err: unknown) {
+      addToast({ type: 'error', title: 'Failed to update status', description: (err as Error).message });
+    }
+  };
+
+  const handleDeleteMasterPackage = async (id: string) => {
+    try {
+      await api.packages.deleteMaster(id);
+      setMasterPackages((prev) => prev.filter((m) => m.id !== id));
+      setConfirmDeleteMasterId(null);
+      addToast({ type: 'success', title: isBn ? 'প্যাকেজ মুছে ফেলা হয়েছে' : 'Master Package Deleted' });
+    } catch (err: unknown) {
+      addToast({ type: 'error', title: 'Delete failed', description: (err as Error).message });
+      setConfirmDeleteMasterId(null);
+    }
+  };
+
+  // Handle Create / Update Master Package
   const handleCreateMasterPackage = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!formName.trim()) {
@@ -360,11 +448,12 @@ export const PackageManagement: React.FC = () => {
 
     setIsCreatingPackage(true);
     try {
-      const incServices = formIncludedServices.split(',').map((s) => s.trim()).filter(Boolean);
-      const newMaster = await api.packages.createMaster({
+      const customParts = formCustomServices.split(',').map((s) => s.trim()).filter(Boolean);
+      const incServices = Array.from(new Set([...formSelectedServices, ...customParts]));
+      const payload = {
         name: formName.trim(),
         nameBn: formNameBn.trim() || undefined,
-        serviceCategory: formCategory,
+        serviceCategory: formCategory || catalogCategories[0]?.name || 'Skin Care',
         totalSessions: Number(formTotalSessions),
         regularPriceBDT: Number(formRegularPrice) || Number(formPackagePrice),
         packagePriceBDT: Number(formPackagePrice),
@@ -372,25 +461,34 @@ export const PackageManagement: React.FC = () => {
         minIntervalDays: Number(formMinIntervalDays),
         description: formDescription.trim(),
         descriptionBn: formDescriptionBn.trim() || undefined,
-        includedServices: incServices.length > 0 ? incServices : [formName],
-      });
+        includedServices: incServices.length > 0 ? incServices : [formName.trim()],
+      };
 
-      setMasterPackages((prev) => [newMaster, ...prev]);
-      addToast({
-        type: 'success',
-        title: isBn ? 'নতুন প্যাকেজ সফলভাবে তৈরি হয়েছে!' : 'New Package Created Successfully!',
-        description: `Package "${newMaster.name}" is now available in the clinic master list.`,
-      });
+      if (editingMasterId) {
+        const updated = await api.packages.updateMaster(editingMasterId, payload);
+        setMasterPackages((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
+        addToast({
+          type: 'success',
+          title: isBn ? 'প্যাকেজ আপডেট সফল হয়েছে!' : 'Master Package Updated!',
+          description: `"${updated.name}" updated in catalog.`,
+        });
+      } else {
+        const newMaster = await api.packages.createMaster(payload);
+        setMasterPackages((prev) => [newMaster, ...prev]);
+        addToast({
+          type: 'success',
+          title: isBn ? 'নতুন প্যাকেজ সফলভাবে তৈরি হয়েছে!' : 'New Package Created Successfully!',
+          description: `Package "${newMaster.name}" is now available in the clinic master list.`,
+        });
+      }
 
-      // Reset form
-      setFormName('');
-      setFormNameBn('');
-      setFormDescription('');
+      resetMasterForm();
+      setIsAddPackageOpen(false);
       navigate('/packages');
     } catch (err: unknown) {
       addToast({
         type: 'error',
-        title: 'Failed to create package',
+        title: editingMasterId ? 'Failed to update package' : 'Failed to create package',
         description: (err as Error).message,
       });
     } finally {
@@ -421,17 +519,17 @@ export const PackageManagement: React.FC = () => {
     );
   });
 
-  const categories = [
-    'all',
-    'Facial & Skin Rejuvenation',
-    'Laser & Energy Devices',
-    'Hair & Scalp Therapy',
-    'Chemical Peels',
-    'Combination Packages',
-  ];
+  const dynamicCategoryNames = Array.from(
+    new Set([
+      ...catalogCategories.map((c) => c.name),
+      ...masterPackages.map((m) => m.serviceCategory).filter(Boolean),
+      'Combination Packages',
+    ])
+  );
+  const categories = ['all', ...dynamicCategoryNames];
 
   // =========================================================================
-  // STANDALONE PAGE: ADD NEW MASTER PACKAGE (একক পেজ)
+  // STANDALONE PAGE: ADD / EDIT MASTER PACKAGE (একক পেজ)
   // =========================================================================
   if (isAddPackageOpen || packageActiveTab === 'create') {
     return (
@@ -441,7 +539,11 @@ export const PackageManagement: React.FC = () => {
           <div className="flex items-center gap-3">
             <button
               type="button"
-              onClick={() => navigate('/packages')}
+              onClick={() => {
+                resetMasterForm();
+                setIsAddPackageOpen(false);
+                navigate('/packages');
+              }}
               className="p-2.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold flex items-center gap-2 shadow-2xs cursor-pointer transition-all hover:border-[#0DA54F]/40"
             >
               <ArrowLeft className="w-4 h-4" />
@@ -451,10 +553,16 @@ export const PackageManagement: React.FC = () => {
               <div className="flex items-center gap-2 text-xs text-slate-500">
                 <span>{isBn ? 'প্যাকেজ ও সেশন' : 'Package Catalog'}</span>
                 <span>/</span>
-                <span className="font-semibold text-[#0DA54F]">{isBn ? 'নতুন প্যাকেজ কনফিগার' : 'Add New Package'}</span>
+                <span className="font-semibold text-[#0DA54F]">
+                  {editingMasterId
+                    ? (isBn ? 'প্যাকেজ সম্পাদনা' : 'Edit Package')
+                    : (isBn ? 'নতুন প্যাকেজ কনফিগার' : 'Add New Package')}
+                </span>
               </div>
               <h1 className="text-xl font-bold text-slate-900 mt-0.5">
-                {isBn ? 'নতুন ক্লিনিক্যাল প্যাকেজ তৈরি করুন' : 'Create New Treatment Package'}
+                {editingMasterId
+                  ? (isBn ? 'মাস্টার প্যাকেজ সম্পাদনা করুন' : 'Edit Master Treatment Package')
+                  : (isBn ? 'নতুন ক্লিনিক্যাল প্যাকেজ তৈরি করুন' : 'Create New Treatment Package')}
               </h1>
             </div>
           </div>
@@ -464,7 +572,7 @@ export const PackageManagement: React.FC = () => {
         <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs p-6 sm:p-8 max-w-3xl mx-auto space-y-6">
           <div className="flex items-center gap-3 pb-4 border-b border-slate-100">
             <span className="p-2.5 bg-emerald-50 text-[#0DA54F] rounded-xl border border-emerald-100">
-              <Plus className="w-5 h-5" />
+              {editingMasterId ? <Edit2 className="w-5 h-5" /> : <Plus className="w-5 h-5" />}
             </span>
             <div>
               <h2 className="text-base font-bold text-slate-900">
@@ -520,11 +628,11 @@ export const PackageManagement: React.FC = () => {
                   onChange={(e) => setFormCategory(e.target.value)}
                   className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0DA54F]/20 focus:border-[#0DA54F]"
                 >
-                  <option value="Facial & Skin Rejuvenation">Facial & Skin Rejuvenation</option>
-                  <option value="Laser & Energy Devices">Laser & Energy Devices</option>
-                  <option value="Hair & Scalp Therapy">Hair & Scalp Therapy</option>
-                  <option value="Chemical Peels">Chemical Peels</option>
-                  <option value="Combination Packages">Combination Packages</option>
+                  {dynamicCategoryNames.map((cat) => (
+                    <option key={cat} value={cat}>
+                      {cat}
+                    </option>
+                  ))}
                 </select>
               </div>
 
@@ -606,16 +714,41 @@ export const PackageManagement: React.FC = () => {
               </div>
             </div>
 
-            {/* Included Services */}
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">
-                Included Treatments & Services (Comma separated)
+            {/* Included Services (Multi-Select Catalog Treatments + Custom) */}
+            <div className="space-y-2.5">
+              <label className="block text-xs font-semibold text-slate-700">
+                Included Treatments & Clinical Services (Linked to Live Treatment Catalog)
               </label>
+              {catalogTreatments.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 p-3 bg-slate-50 border border-slate-200 rounded-xl">
+                  {catalogTreatments.map((srv) => {
+                    const checked = formSelectedServices.includes(srv.name);
+                    return (
+                      <button
+                        key={srv.id}
+                        type="button"
+                        onClick={() => {
+                          setFormSelectedServices((prev) =>
+                            checked ? prev.filter((s) => s !== srv.name) : [...prev, srv.name]
+                          );
+                        }}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
+                          checked
+                            ? 'bg-[#0DA54F] text-white border-[#0DA54F]'
+                            : 'bg-white text-slate-700 border-slate-200 hover:border-[#0DA54F]/50'
+                        }`}
+                      >
+                        {srv.name} (৳{srv.basePriceBDT.toLocaleString('en-US')})
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
               <input
                 type="text"
-                value={formIncludedServices}
-                onChange={(e) => setFormIncludedServices(e.target.value)}
-                placeholder="e.g. HydraFacial MD, Peel, LED Phototherapy"
+                value={formCustomServices}
+                onChange={(e) => setFormCustomServices(e.target.value)}
+                placeholder="Additional custom inclusions (comma separated, e.g. LED Phototherapy, Cryo Mask)"
                 className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0DA54F]/20 focus:border-[#0DA54F]"
               />
             </div>
@@ -638,7 +771,11 @@ export const PackageManagement: React.FC = () => {
             <div className="pt-4 border-t border-slate-100 flex items-center justify-end gap-3">
               <button
                 type="button"
-                onClick={() => navigate('/packages')}
+                onClick={() => {
+                  resetMasterForm();
+                  setIsAddPackageOpen(false);
+                  navigate('/packages');
+                }}
                 disabled={isCreatingPackage}
                 className="px-4 py-2.5 border border-slate-200 rounded-xl text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer"
               >
@@ -837,14 +974,70 @@ export const PackageManagement: React.FC = () => {
                     className="bg-white rounded-2xl border border-slate-200/80 p-5 shadow-xs hover:border-[#0DA54F]/40 hover:shadow-lg transition-all duration-200 flex flex-col justify-between group hover:-translate-y-0.5"
                   >
                     <div>
-                      {/* Header: Code & Category */}
+                      {/* Header: Code, Category & Manage Actions */}
                       <div className="flex items-center justify-between gap-2 mb-3">
-                        <span className="font-mono text-[10px] font-bold px-2 py-0.5 rounded-lg bg-slate-100 text-slate-700 border border-slate-200">
-                          {pkg.code}
-                        </span>
-                        <span className={`text-[10px] font-semibold px-2.5 py-0.5 rounded-full border ${getCategoryStyle(pkg.serviceCategory)}`}>
-                          {pkg.serviceCategory}
-                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-mono text-[10px] font-bold px-2 py-0.5 rounded-lg bg-slate-100 text-slate-700 border border-slate-200">
+                            {pkg.code}
+                          </span>
+                          {!pkg.isActive && (
+                            <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-slate-200 text-slate-600">
+                              Inactive
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1">
+                          <span className={`text-[10px] font-semibold px-2.5 py-0.5 rounded-full border ${getCategoryStyle(pkg.serviceCategory)}`}>
+                            {pkg.serviceCategory}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => openEditMasterModal(pkg)}
+                            className="p-1 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg cursor-pointer"
+                            title="Edit master package"
+                          >
+                            <Edit2 className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleToggleMasterActive(pkg)}
+                            className={`p-1 rounded-lg cursor-pointer ${
+                              pkg.isActive
+                                ? 'text-emerald-600 hover:bg-emerald-50'
+                                : 'text-slate-400 hover:bg-slate-100'
+                            }`}
+                            title={pkg.isActive ? 'Deactivate package' : 'Activate package'}
+                          >
+                            <Power className="w-3.5 h-3.5" />
+                          </button>
+                          {confirmDeleteMasterId === pkg.id ? (
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteMasterPackage(pkg.id)}
+                                className="px-1.5 py-0.5 bg-rose-600 text-white text-[10px] font-bold rounded cursor-pointer"
+                              >
+                                Del
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteMasterId(null)}
+                                className="px-1.5 py-0.5 bg-slate-100 text-slate-600 text-[10px] rounded cursor-pointer"
+                              >
+                                No
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteMasterId(pkg.id)}
+                              className="p-1 text-rose-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg cursor-pointer"
+                              title="Delete master package"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
                       </div>
 
                       {/* Title */}
@@ -1274,13 +1467,31 @@ export const PackageManagement: React.FC = () => {
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   Performing Therapist / Clinician <span className="text-rose-500">*</span>
                 </label>
-                <input
-                  type="text"
-                  value={therapistName}
-                  onChange={(e) => setTherapistName(e.target.value)}
-                  className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0DA54F]/20 focus:border-[#0DA54F]"
-                  required
-                />
+                {staffClinicians.length > 0 ? (
+                  <select
+                    value={therapistName}
+                    onChange={(e) => setTherapistName(e.target.value)}
+                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0DA54F]/20 focus:border-[#0DA54F]"
+                    required
+                  >
+                    {staffClinicians.map((st) => (
+                      <option key={st.id} value={st.name}>
+                        {st.name} ({st.designation || st.role})
+                      </option>
+                    ))}
+                    {therapistName && !staffClinicians.some((s) => s.name === therapistName) && (
+                      <option value={therapistName}>{therapistName}</option>
+                    )}
+                  </select>
+                ) : (
+                  <input
+                    type="text"
+                    value={therapistName}
+                    onChange={(e) => setTherapistName(e.target.value)}
+                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0DA54F]/20 focus:border-[#0DA54F]"
+                    required
+                  />
+                )}
               </div>
 
               {/* Machine Settings & Parameters */}

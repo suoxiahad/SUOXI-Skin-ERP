@@ -1,122 +1,214 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import {
   Clock,
-  DollarSign,
   CreditCard,
   Smartphone,
   ShieldCheck,
   CheckCircle,
   AlertTriangle,
   Receipt,
-  FileText,
   Lock,
-  ArrowRight,
   Download,
   Calendar,
-  Sparkles,
+  Building2,
+  RefreshCw,
+  Banknote,
 } from 'lucide-react';
 import { useApp } from '../../../context/AppContext.tsx';
 import { api } from '../../../api/client.ts';
-import type { Invoice } from '../../../types/index.ts';
-import { formatBDT, formatDateDhaka } from '../../../utils/format.ts';
+import type { ClinicExpense, DailyClosingReport, Invoice, InvoiceRefund } from '../../../types/index.ts';
+import { formatBDT, formatDateDhaka, getDhakaDateOffsetISO } from '../../../utils/format.ts';
 import { TableSkeleton } from '../../common/Skeleton.tsx';
 
 export const DailyClosingView: React.FC = () => {
-  const { language, addToast, currentUser, navigate } = useApp();
+  const { language, addToast, currentUser, navigate, branches, activeBranchId } = useApp();
   const isBn = language === 'bn';
 
-  const [invoices, setInvoices] = useState<Invoice[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
+  const [closingDate, setClosingDate] = useState<string>(() => getDhakaDateOffsetISO(0));
+  const [selectedBranchId, setSelectedBranchId] = useState<string>(
+    activeBranchId && activeBranchId !== 'all' ? activeBranchId : currentUser?.branchId || branches[0]?.id || 'br-shantinagar'
+  );
 
-  // Cashier inputs
-  const [physicalCashCount, setPhysicalCashCount] = useState<number>(0);
-  const [cardBatchTerminalTotal, setCardBatchTerminalTotal] = useState<number>(0);
-  const [bkashStatementTotal, setBkashStatementTotal] = useState<number>(0);
+  const [invoices, setInvoices] = useState<Invoice[]>([]);
+  const [refunds, setRefunds] = useState<InvoiceRefund[]>([]);
+  const [expenses, setExpenses] = useState<ClinicExpense[]>([]);
+  const [closingHistory, setClosingHistory] = useState<DailyClosingReport[]>([]);
+  const [isLoading, setIsLoading] = useState(true);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+
+  // Blind Cashier Count inputs (intentionally NOT prefilled with expected cash)
+  const [openingCashBDT, setOpeningCashBDT] = useState<string>('0');
+  const [physicalCashCount, setPhysicalCashCount] = useState<string>('');
+  const [cardBatchTerminalTotal, setCardBatchTerminalTotal] = useState<string>('');
+  const [bkashStatementTotal, setBkashStatementTotal] = useState<string>('');
+  const [nagadStatementTotal, setNagadStatementTotal] = useState<string>('');
+  const [bankTransferTotal, setBankTransferTotal] = useState<string>('');
   const [handoverNotes, setHandoverNotes] = useState<string>('');
-  const [isShiftLocked, setIsShiftLocked] = useState<boolean>(false);
 
   useEffect(() => {
-    let isMounted = true;
+    if (activeBranchId && activeBranchId !== 'all') {
+      setSelectedBranchId(activeBranchId);
+    }
+  }, [activeBranchId]);
+
+  const loadData = async () => {
     setIsLoading(true);
-    api.invoices
-      .list()
-      .then((data) => {
-        if (isMounted) {
-          setInvoices(data || []);
-          // Auto calculate expected amounts
-          let cash = 0;
-          let card = 0;
-          let bkash = 0;
-          data.forEach((inv) => {
-            if (inv.payments) {
-              inv.payments.forEach((p) => {
-                if (p.method === 'cash') cash += p.amountBDT;
-                if (p.method === 'card') card += p.amountBDT;
-                if (p.method === 'bkash') bkash += p.amountBDT;
-              });
-            }
-          });
-          setPhysicalCashCount(cash);
-          setCardBatchTerminalTotal(card);
-          setBkashStatementTotal(bkash);
-        }
-      })
-      .finally(() => {
-        if (isMounted) setIsLoading(false);
-      });
+    try {
+      const [invList, refList, expList, clsList] = await Promise.all([
+        api.invoices.list().catch(() => [] as Invoice[]),
+        api.invoices.listRefunds().catch(() => [] as InvoiceRefund[]),
+        api.expenses.list({ branchId: selectedBranchId }).catch(() => [] as ClinicExpense[]),
+        api.dailyClosings.list(selectedBranchId).catch(() => [] as DailyClosingReport[]),
+      ]);
+      setInvoices(invList);
+      setRefunds(refList);
+      setExpenses(expList);
+      setClosingHistory(clsList);
+    } finally {
+      setIsLoading(false);
+    }
+  };
 
-    return () => {
-      isMounted = false;
-    };
-  }, []);
+  useEffect(() => {
+    void loadData();
+  }, [selectedBranchId]);
 
-  // Compute breakdown from invoices
-  const { systemCash, systemCard, systemBkash, systemNagad, totalCollected } = useMemo(() => {
-    let cash = 0;
-    let card = 0;
-    let bkash = 0;
-    let nagad = 0;
-    let total = 0;
+  // Compute day's reconciliation strictly for selectedDate + selectedBranchId (excluding voided invoices)
+  const summary = useMemo(() => {
+    const validBranchInvoices = invoices.filter(
+      (inv) => inv.status !== 'void' && (!selectedBranchId || selectedBranchId === 'all' || inv.branchId === selectedBranchId)
+    );
+    const branchInvoiceMap = new Map(validBranchInvoices.map((inv) => [inv.id, inv]));
 
-    invoices.forEach((inv) => {
-      total += inv.paidAmountBDT || 0;
-      if (inv.payments) {
-        inv.payments.forEach((p) => {
-          if (p.method === 'cash') cash += p.amountBDT;
-          if (p.method === 'card') card += p.amountBDT;
-          if (p.method === 'bkash') bkash += p.amountBDT;
-          if (p.method === 'nagad') nagad += p.amountBDT;
-        });
+    let cashIn = 0;
+    let cardIn = 0;
+    let bkashIn = 0;
+    let nagadIn = 0;
+    let bankIn = 0;
+    const processedInvoiceIds = new Set<string>();
+
+    validBranchInvoices.forEach((inv) => {
+      if ((inv.createdAt || '').slice(0, 10) === closingDate) {
+        processedInvoiceIds.add(inv.id);
       }
+      (inv.payments || []).forEach((p) => {
+        if (p.status !== 'valid') return;
+        const paidDay = (p.paidAt || inv.createdAt || '').slice(0, 10);
+        if (paidDay !== closingDate) return;
+        processedInvoiceIds.add(inv.id);
+        if (p.method === 'cash') cashIn += Number(p.amountBDT || 0);
+        else if (p.method === 'card') cardIn += Number(p.amountBDT || 0);
+        else if (p.method === 'bkash') bkashIn += Number(p.amountBDT || 0);
+        else if (p.method === 'nagad') nagadIn += Number(p.amountBDT || 0);
+        else if (p.method === 'bank_transfer') bankIn += Number(p.amountBDT || 0);
+      });
     });
+
+    // Deduct completed/approved refunds on closingDate
+    let cashRefunds = 0;
+    let totalRefunds = 0;
+    refunds.forEach((r) => {
+      if (r.status !== 'approved' && r.status !== 'completed') return;
+      if (!branchInvoiceMap.has(r.invoiceId)) return;
+      const refDay = (r.paidAt || r.createdAt || '').slice(0, 10);
+      if (refDay !== closingDate) return;
+      const amt = Number(r.amountBDT || 0);
+      totalRefunds += amt;
+      if (r.method === 'cash') cashRefunds += amt;
+      else if (r.method === 'card') cardIn = Math.max(0, cardIn - amt);
+      else if (r.method === 'bkash') bkashIn = Math.max(0, bkashIn - amt);
+      else if (r.method === 'nagad') nagadIn = Math.max(0, nagadIn - amt);
+      else if (r.method === 'bank_transfer') bankIn = Math.max(0, bankIn - amt);
+    });
+
+    // Cash drawer disbursements (cash expenses paid out on closingDate)
+    const cashExpensesOut = expenses
+      .filter((e) => e.expenseDate === closingDate && e.paymentMethod === 'cash')
+      .reduce((sum, e) => sum + Number(e.amountBDT || 0), 0);
+
+    const opening = Math.max(0, Number(openingCashBDT) || 0);
+    const netCashCollected = Math.max(0, cashIn - cashRefunds);
+    const expectedDrawerCash = Math.max(0, opening + netCashCollected - cashExpensesOut);
+    const totalCollected = Math.max(0, netCashCollected + cardIn + bkashIn + nagadIn + bankIn);
 
     return {
-      systemCash: cash,
-      systemCard: card,
-      systemBkash: bkash,
-      systemNagad: nagad,
-      totalCollected: total,
+      invoicesCount: processedInvoiceIds.size,
+      opening,
+      cashIn: netCashCollected,
+      cashRefunds,
+      cashExpensesOut,
+      expectedDrawerCash,
+      systemCard: cardIn,
+      systemBkash: bkashIn,
+      systemNagad: nagadIn,
+      systemBank: bankIn,
+      totalRefunds,
+      totalCollected,
     };
-  }, [invoices]);
+  }, [invoices, refunds, expenses, closingDate, selectedBranchId, openingCashBDT]);
 
-  const cashDiscrepancy = (physicalCashCount || 0) - systemCash;
-  const isBalanced = Math.abs(cashDiscrepancy) < 0.01;
+  const existingSubmissionForDate = useMemo(
+    () => closingHistory.find((c) => c.closingDate === closingDate && c.branchId === selectedBranchId),
+    [closingHistory, closingDate, selectedBranchId]
+  );
 
-  const handleSubmitShiftReport = () => {
-    setIsShiftLocked(true);
-    addToast({
-      type: 'success',
-      title: isBn ? 'দৈনিক শিফট ক্লোজিং সফল!' : 'Shift Closed & Drawer Reconciled!',
-      description: isBn
-        ? `ক্যাশ ড্রয়ার লক করা হয়েছে। মোট সংগৃহীত: ${formatBDT(totalCollected)}`
-        : `Shift closed by ${currentUser?.name}. Report submitted to admin audit log.`,
-    });
+  const countedCashNum = physicalCashCount === '' ? null : Number(physicalCashCount) || 0;
+  const cashDiscrepancy = countedCashNum === null ? 0 : countedCashNum - summary.expectedDrawerCash;
+  const isBalanced = countedCashNum !== null && Math.abs(cashDiscrepancy) < 0.01;
+
+  const handleSubmitShiftReport = async () => {
+    if (countedCashNum === null || countedCashNum < 0) {
+      addToast({
+        type: 'warning',
+        title: isBn ? 'ফিজিক্যাল ক্যাশ কাউন্ট দিন' : 'Physical Cash Count Required',
+        description: isBn
+          ? 'শিফট ক্লোজ করার আগে ড্রয়ারে থাকা নগদ টাকার পরিমাণ লিখুন।'
+          : 'Please count and enter the physical cash in drawer before locking the shift.',
+      });
+      return;
+    }
+
+    const branchObj = branches.find((b) => b.id === selectedBranchId);
+    setIsSubmitting(true);
+    try {
+      const created = await api.dailyClosings.create({
+        closingDate,
+        branchId: selectedBranchId,
+        branchName: branchObj?.name,
+        openingCashBDT: summary.opening,
+        expectedCashBDT: summary.expectedDrawerCash,
+        actualCashCountedBDT: countedCashNum,
+        cashDifferenceBDT: Number(cashDiscrepancy.toFixed(2)),
+        cardSettlementBDT: Number(cardBatchTerminalTotal) || summary.systemCard,
+        mfsBkashSettlementBDT: Number(bkashStatementTotal) || summary.systemBkash,
+        mfsNagadSettlementBDT: Number(nagadStatementTotal) || summary.systemNagad,
+        bankTransferBDT: Number(bankTransferTotal) || summary.systemBank,
+        totalCollectedBDT: summary.totalCollected,
+        totalInvoicesCount: summary.invoicesCount,
+        notes: handoverNotes.trim() || undefined,
+        status: 'submitted',
+      });
+      setClosingHistory((prev) => [created, ...prev]);
+      addToast({
+        type: 'success',
+        title: isBn ? 'দৈনিক শিফট ক্লোজিং সংরক্ষিত হয়েছে!' : 'Daily Shift Closing Saved!',
+        description: `${closingDate} (${branchObj?.name || selectedBranchId}) — Collected: ${formatBDT(summary.totalCollected)}`,
+      });
+    } catch (err: unknown) {
+      addToast({
+        type: 'error',
+        title: 'Failed to submit closing report',
+        description: (err as Error).message,
+      });
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   return (
     <div className="space-y-5 animate-in fade-in duration-200">
       {/* Top Header Card */}
-      <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-4">
+      <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div className="flex items-center gap-3.5">
           <div className="w-11 h-11 rounded-xl bg-gradient-to-br from-[#0DA54F] to-[#0a8740] flex items-center justify-center text-white shadow-sm shrink-0">
             <Clock className="w-5 h-5 text-white" />
@@ -125,160 +217,251 @@ export const DailyClosingView: React.FC = () => {
             <h1 className="text-xl font-bold text-slate-900 tracking-tight">
               {isBn ? 'দৈনিক শিফট ক্লোজিং ও ক্যাশ ড্রয়ার হিসাব' : 'Daily Shift Closing & Drawer Reconciliation'}
             </h1>
+            <p className="text-xs text-slate-500 mt-0.5">
+              {isBn
+                ? 'সঠিক তারিখ ও ব্রাঞ্চ অনুযায়ী সিস্টেম আদায়, রিফান্ড ও নগদ ড্রয়ারের হিসাব মিলিয়ে নিন।'
+                : 'Blind cash drawer verification, channel settlement & persistent daily audit lock.'}
+            </p>
           </div>
         </div>
 
-        <button
-          onClick={() => navigate('/billing/counter')}
-          className="inline-flex items-center gap-2 px-4 py-2.5 bg-gradient-to-r from-[#0DA54F] to-[#0b8841] hover:from-[#0b8841] hover:to-[#097337] text-white rounded-xl text-xs font-bold transition-all duration-200 shadow-sm hover:shadow-md hover:-translate-y-0.5 active:scale-95 cursor-pointer shrink-0"
-        >
-          <Receipt className="w-4 h-4" />
-          <span>{isBn ? 'পিওএস বিলিং কাউন্টারে যান' : 'Go to POS Counter'}</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1.5 bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-1.5 text-xs">
+            <Calendar className="w-3.5 h-3.5 text-[#0DA54F]" />
+            <input
+              type="date"
+              value={closingDate}
+              onChange={(e) => setClosingDate(e.target.value || getDhakaDateOffsetISO(0))}
+              className="bg-transparent font-mono font-semibold text-slate-800 focus:outline-none"
+            />
+          </div>
+
+          <div className="flex items-center gap-1.5 bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-1.5 text-xs">
+            <Building2 className="w-3.5 h-3.5 text-[#0DA54F]" />
+            <select
+              value={selectedBranchId}
+              onChange={(e) => setSelectedBranchId(e.target.value)}
+              className="bg-transparent font-semibold text-slate-800 focus:outline-none cursor-pointer"
+            >
+              {branches.map((b) => (
+                <option key={b.id} value={b.id}>
+                  {b.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <button
+            onClick={loadData}
+            className="p-2 border border-slate-200 bg-white hover:bg-slate-50 rounded-xl text-slate-600 cursor-pointer"
+            title="Refresh"
+          >
+            <RefreshCw className={`w-4 h-4 ${isLoading ? 'animate-spin text-[#0DA54F]' : ''}`} />
+          </button>
+
+          <button
+            onClick={() => navigate('/billing/counter')}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#0DA54F] hover:bg-[#0b8841] text-white rounded-xl text-xs font-bold shadow-xs cursor-pointer"
+          >
+            <Receipt className="w-3.5 h-3.5" />
+            <span>{isBn ? 'পিওএস কাউন্টার' : 'POS Counter'}</span>
+          </button>
+        </div>
       </div>
 
-      {/* Metrics Row - Premium Cards */}
+      {/* Metrics Row */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        {/* Metric 1: Total Revenue */}
-        <div className="group p-5 rounded-2xl bg-gradient-to-br from-white via-slate-50/50 to-slate-100/70 border border-slate-200 shadow-2xs hover:shadow-md hover:-translate-y-1 transition-all duration-300 relative overflow-hidden">
+        <div className="p-5 rounded-2xl bg-gradient-to-br from-white via-slate-50/50 to-slate-100/70 border border-slate-200 shadow-2xs">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-bold text-slate-500 uppercase tracking-wider">Total Revenue Today</span>
-            <div className="w-8 h-8 rounded-xl bg-emerald-100/80 text-[#0DA54F] flex items-center justify-center transition-transform group-hover:scale-105 shadow-2xs">
-              <DollarSign className="w-4 h-4" />
+            <span className="text-xs font-bold text-slate-500 uppercase tracking-wider">Net Collection ({closingDate})</span>
+            <div className="w-8 h-8 rounded-xl bg-emerald-100/80 text-[#0DA54F] flex items-center justify-center">
+              <Banknote className="w-4 h-4" />
             </div>
           </div>
-          <p className="text-2xl font-mono font-black text-slate-900 mt-2.5 tracking-tight">{formatBDT(totalCollected)}</p>
+          <p className="text-2xl font-mono font-black text-slate-900 mt-2.5">{formatBDT(summary.totalCollected)}</p>
           <div className="mt-2 pt-2 border-t border-slate-100 flex items-center justify-between text-[11px] text-slate-500">
-            <span>{invoices.length} Invoices Processed</span>
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+            <span>{summary.invoicesCount} Active Invoices</span>
+            {summary.totalRefunds > 0 && <span className="text-purple-700 font-semibold">-{formatBDT(summary.totalRefunds)} Refunded</span>}
           </div>
         </div>
 
-        {/* Metric 2: Cash in Drawer */}
-        <div className="group p-5 rounded-2xl bg-gradient-to-br from-white via-emerald-50/30 to-emerald-50/60 border border-emerald-200/80 shadow-2xs hover:shadow-md hover:-translate-y-1 transition-all duration-300 relative overflow-hidden">
+        <div className="p-5 rounded-2xl bg-gradient-to-br from-white via-emerald-50/30 to-emerald-50/60 border border-emerald-200/80 shadow-2xs">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-bold text-emerald-800 uppercase tracking-wider">Cash in Drawer</span>
+            <span className="text-xs font-bold text-emerald-800 uppercase tracking-wider">Expected Drawer Cash</span>
             <span className="text-[10px] font-bold text-emerald-800 bg-emerald-100/80 border border-emerald-200 px-2 py-0.5 rounded-full">
               Cashier Safe
             </span>
           </div>
-          <p className="text-2xl font-mono font-black text-emerald-800 mt-2.5 tracking-tight">{formatBDT(systemCash)}</p>
+          <p className="text-2xl font-mono font-black text-emerald-800 mt-2.5">{formatBDT(summary.expectedDrawerCash)}</p>
           <div className="mt-2 pt-2 border-t border-emerald-100/60 text-[11px] text-emerald-700">
-            System Recorded Cash
+            Cash In: {formatBDT(summary.cashIn)} • Cash Out: {formatBDT(summary.cashExpensesOut)}
           </div>
         </div>
 
-        {/* Metric 3: Card Terminals */}
-        <div className="group p-5 rounded-2xl bg-gradient-to-br from-white via-blue-50/30 to-blue-50/60 border border-blue-200/80 shadow-2xs hover:shadow-md hover:-translate-y-1 transition-all duration-300 relative overflow-hidden">
+        <div className="p-5 rounded-2xl bg-gradient-to-br from-white via-blue-50/30 to-blue-50/60 border border-blue-200/80 shadow-2xs">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-bold text-blue-800 uppercase tracking-wider">Card Terminals</span>
-            <div className="w-8 h-8 rounded-xl bg-blue-100 text-blue-600 flex items-center justify-center transition-transform group-hover:scale-105 shadow-2xs">
+            <span className="text-xs font-bold text-blue-800 uppercase tracking-wider">Card & Bank EFT</span>
+            <div className="w-8 h-8 rounded-xl bg-blue-100 text-blue-600 flex items-center justify-center">
               <CreditCard className="w-4 h-4" />
             </div>
           </div>
-          <p className="text-2xl font-mono font-black text-blue-900 mt-2.5 tracking-tight">{formatBDT(systemCard)}</p>
+          <p className="text-2xl font-mono font-black text-blue-900 mt-2.5">
+            {formatBDT(summary.systemCard + summary.systemBank)}
+          </p>
           <div className="mt-2 pt-2 border-t border-blue-100/60 text-[11px] text-blue-700">
-            POS Machine Batch
+            Card: {formatBDT(summary.systemCard)} • Bank: {formatBDT(summary.systemBank)}
           </div>
         </div>
 
-        {/* Metric 4: bKash & Nagad MFS */}
-        <div className="group p-5 rounded-2xl bg-gradient-to-br from-white via-rose-50/30 to-rose-50/60 border border-rose-200/80 shadow-2xs hover:shadow-md hover:-translate-y-1 transition-all duration-300 relative overflow-hidden">
+        <div className="p-5 rounded-2xl bg-gradient-to-br from-white via-rose-50/30 to-rose-50/60 border border-rose-200/80 shadow-2xs">
           <div className="flex items-center justify-between">
             <span className="text-xs font-bold text-rose-800 uppercase tracking-wider">bKash & Nagad MFS</span>
-            <div className="w-8 h-8 rounded-xl bg-rose-100 text-rose-600 flex items-center justify-center transition-transform group-hover:scale-105 shadow-2xs">
+            <div className="w-8 h-8 rounded-xl bg-rose-100 text-rose-600 flex items-center justify-center">
               <Smartphone className="w-4 h-4" />
             </div>
           </div>
-          <p className="text-2xl font-mono font-black text-rose-700 mt-2.5 tracking-tight">{formatBDT(systemBkash + systemNagad)}</p>
+          <p className="text-2xl font-mono font-black text-rose-700 mt-2.5">
+            {formatBDT(summary.systemBkash + summary.systemNagad)}
+          </p>
           <div className="mt-2 pt-2 border-t border-rose-100/60 text-[11px] text-rose-600">
-            Merchant Digital Wallets
+            bKash: {formatBDT(summary.systemBkash)} • Nagad: {formatBDT(summary.systemNagad)}
           </div>
         </div>
       </div>
 
-      {/* Reconciliation Form Card */}
+      {/* Blind Cash & Channel Reconciliation Form */}
       <div className="bg-white rounded-xl border border-slate-200 shadow-2xs p-5 space-y-5">
-        <div className="flex items-center justify-between border-b border-slate-200 pb-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-200 pb-3">
           <div>
             <h3 className="font-bold text-sm text-slate-900">
-              {isBn ? 'শিফট ব্যালেন্সিং ও ফিজিক্যাল ক্যাশ কাউন্ট' : 'Shift Physical Cash & Channel Reconciliation'}
+              {isBn ? 'শিফট ব্যালেন্সিং ও ফিজিক্যাল ক্যাশ কাউন্ট' : 'Blind Physical Cash & Channel Reconciliation'}
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              Enter the exact physical cash counted in drawer and batch slips from POS card machine.
+              Count physical notes in drawer and enter terminal batch totals to verify variance before locking the shift.
             </p>
           </div>
 
           <div
             className={`px-3 py-1 rounded-lg text-xs font-bold flex items-center gap-1.5 ${
-              isBalanced
+              countedCashNum === null
+                ? 'bg-slate-100 text-slate-600 border border-slate-200'
+                : isBalanced
                 ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
                 : 'bg-rose-50 text-rose-800 border border-rose-200'
             }`}
           >
-            {isBalanced ? (
+            {countedCashNum === null ? (
+              <span>Awaiting Blind Count</span>
+            ) : isBalanced ? (
               <>
                 <CheckCircle className="w-4 h-4 text-[#0DA54F]" />
-                <span>Balanced (৳ 0 Discrepancy)</span>
+                <span>Balanced (৳ 0 Variance)</span>
               </>
             ) : (
               <>
                 <AlertTriangle className="w-4 h-4 text-rose-600" />
-                <span>Discrepancy: {formatBDT(cashDiscrepancy)}</span>
+                <span>Variance: {formatBDT(cashDiscrepancy)}</span>
               </>
             )}
           </div>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2">
-            <label className="block text-xs font-bold text-slate-800">
-              1. Physical Cash Counted in Safe (৳)
-            </label>
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+          <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 space-y-1.5">
+            <label className="block text-xs font-bold text-slate-800">1. Opening Drawer Float (৳)</label>
             <input
               type="number"
-              value={physicalCashCount || ''}
-              onChange={(e) => setPhysicalCashCount(Number(e.target.value) || 0)}
-              disabled={isShiftLocked}
-              className="w-full p-2.5 bg-white border border-slate-300 rounded-lg font-mono font-bold text-slate-900 focus:ring-2 focus:ring-[#0DA54F]/20"
+              min="0"
+              value={openingCashBDT}
+              onChange={(e) => setOpeningCashBDT(e.target.value)}
+              disabled={Boolean(existingSubmissionForDate)}
+              className="w-full p-2.5 bg-white border border-slate-300 rounded-lg font-mono font-bold text-slate-900"
+            />
+            <p className="text-[11px] text-slate-500">Cash float at start of shift</p>
+          </div>
+
+          <div className="p-3.5 rounded-xl border border-emerald-200 bg-emerald-50/40 space-y-1.5">
+            <label className="block text-xs font-bold text-emerald-950">2. Physical Cash Counted in Safe (৳) *</label>
+            <input
+              type="number"
+              min="0"
+              value={physicalCashCount}
+              onChange={(e) => setPhysicalCashCount(e.target.value)}
+              placeholder="Enter counted notes total"
+              disabled={Boolean(existingSubmissionForDate)}
+              className="w-full p-2.5 bg-white border border-emerald-300 rounded-lg font-mono font-bold text-slate-900 focus:ring-2 focus:ring-[#0DA54F]/20"
             />
             <div className="flex justify-between text-[11px] text-slate-500">
-              <span>Expected Cash:</span>
-              <span className="font-mono font-bold text-slate-700">{formatBDT(systemCash)}</span>
+              <span>Expected Cash in Safe:</span>
+              <span className="font-mono font-bold text-slate-700">{formatBDT(summary.expectedDrawerCash)}</span>
             </div>
           </div>
 
-          <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2">
-            <label className="block text-xs font-bold text-slate-800">
-              2. POS Machine Batch Summary (৳)
-            </label>
+          <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 space-y-1.5">
+            <label className="block text-xs font-bold text-slate-800">3. POS Card Machine Batch (৳)</label>
             <input
               type="number"
-              value={cardBatchTerminalTotal || ''}
-              onChange={(e) => setCardBatchTerminalTotal(Number(e.target.value) || 0)}
-              disabled={isShiftLocked}
-              className="w-full p-2.5 bg-white border border-slate-300 rounded-lg font-mono font-bold text-slate-900 focus:ring-2 focus:ring-[#0DA54F]/20"
+              min="0"
+              value={cardBatchTerminalTotal}
+              onChange={(e) => setCardBatchTerminalTotal(e.target.value)}
+              placeholder={String(Math.round(summary.systemCard))}
+              disabled={Boolean(existingSubmissionForDate)}
+              className="w-full p-2.5 bg-white border border-slate-300 rounded-lg font-mono font-bold text-slate-900"
             />
             <div className="flex justify-between text-[11px] text-slate-500">
-              <span>Expected Card:</span>
-              <span className="font-mono font-bold text-slate-700">{formatBDT(systemCard)}</span>
+              <span>System Card Total:</span>
+              <span className="font-mono font-bold text-slate-700">{formatBDT(summary.systemCard)}</span>
             </div>
           </div>
 
-          <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2">
-            <label className="block text-xs font-bold text-slate-800">
-              3. bKash Merchant Wallet Statement (৳)
-            </label>
+          <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 space-y-1.5">
+            <label className="block text-xs font-bold text-slate-800">4. bKash Merchant Settlement (৳)</label>
             <input
               type="number"
-              value={bkashStatementTotal || ''}
-              onChange={(e) => setBkashStatementTotal(Number(e.target.value) || 0)}
-              disabled={isShiftLocked}
-              className="w-full p-2.5 bg-white border border-slate-300 rounded-lg font-mono font-bold text-slate-900 focus:ring-2 focus:ring-[#0DA54F]/20"
+              min="0"
+              value={bkashStatementTotal}
+              onChange={(e) => setBkashStatementTotal(e.target.value)}
+              placeholder={String(Math.round(summary.systemBkash))}
+              disabled={Boolean(existingSubmissionForDate)}
+              className="w-full p-2.5 bg-white border border-slate-300 rounded-lg font-mono font-bold text-slate-900"
             />
             <div className="flex justify-between text-[11px] text-slate-500">
-              <span>Expected bKash:</span>
-              <span className="font-mono font-bold text-slate-700">{formatBDT(systemBkash)}</span>
+              <span>System bKash Total:</span>
+              <span className="font-mono font-bold text-slate-700">{formatBDT(summary.systemBkash)}</span>
+            </div>
+          </div>
+
+          <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 space-y-1.5">
+            <label className="block text-xs font-bold text-slate-800">5. Nagad Merchant Settlement (৳)</label>
+            <input
+              type="number"
+              min="0"
+              value={nagadStatementTotal}
+              onChange={(e) => setNagadStatementTotal(e.target.value)}
+              placeholder={String(Math.round(summary.systemNagad))}
+              disabled={Boolean(existingSubmissionForDate)}
+              className="w-full p-2.5 bg-white border border-slate-300 rounded-lg font-mono font-bold text-slate-900"
+            />
+            <div className="flex justify-between text-[11px] text-slate-500">
+              <span>System Nagad Total:</span>
+              <span className="font-mono font-bold text-slate-700">{formatBDT(summary.systemNagad)}</span>
+            </div>
+          </div>
+
+          <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 space-y-1.5">
+            <label className="block text-xs font-bold text-slate-800">6. Bank Transfer / EFT (৳)</label>
+            <input
+              type="number"
+              min="0"
+              value={bankTransferTotal}
+              onChange={(e) => setBankTransferTotal(e.target.value)}
+              placeholder={String(Math.round(summary.systemBank))}
+              disabled={Boolean(existingSubmissionForDate)}
+              className="w-full p-2.5 bg-white border border-slate-300 rounded-lg font-mono font-bold text-slate-900"
+            />
+            <div className="flex justify-between text-[11px] text-slate-500">
+              <span>System Bank EFT:</span>
+              <span className="font-mono font-bold text-slate-700">{formatBDT(summary.systemBank)}</span>
             </div>
           </div>
         </div>
@@ -292,8 +475,8 @@ export const DailyClosingView: React.FC = () => {
             rows={2}
             value={handoverNotes}
             onChange={(e) => setHandoverNotes(e.target.value)}
-            disabled={isShiftLocked}
-            placeholder="e.g. All cash verified and bagged in Tamper-Proof Envelope #SX-BAG-9021. Next shift operator: Tania Khan."
+            disabled={Boolean(existingSubmissionForDate)}
+            placeholder="e.g. Cash counted and sealed in safe envelope. Note any variance reason if applicable."
             className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-800"
           />
         </div>
@@ -302,32 +485,95 @@ export const DailyClosingView: React.FC = () => {
         <div className="pt-2 flex flex-col sm:flex-row items-center justify-between gap-3 border-t border-slate-200">
           <div className="flex items-center gap-2 text-xs text-slate-500">
             <ShieldCheck className="w-4 h-4 text-[#0DA54F]" />
-            <span>Shift closure generates tamper-evident audit record under financial compliance.</span>
+            <span>Persisted to database with cashier identity ({currentUser?.name || 'Cashier'}) and immutable audit event.</span>
           </div>
 
           <div className="flex items-center gap-2 w-full sm:w-auto">
             <button
               onClick={() => window.print()}
-              className="px-4 py-2 border border-slate-300 rounded-lg text-xs font-bold text-slate-700 hover:bg-slate-100 flex items-center gap-1.5"
+              className="px-4 py-2 border border-slate-300 rounded-lg text-xs font-bold text-slate-700 hover:bg-slate-100 flex items-center gap-1.5 cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
-              <span>Export Shift PDF</span>
+              <span>Print Shift PDF</span>
             </button>
 
             <button
               onClick={handleSubmitShiftReport}
-              disabled={isShiftLocked}
+              disabled={Boolean(existingSubmissionForDate) || isSubmitting}
               className={`px-5 py-2.5 rounded-lg text-xs font-bold text-white flex items-center gap-2 shadow-xs transition-all ${
-                isShiftLocked
+                existingSubmissionForDate || isSubmitting
                   ? 'bg-slate-400 cursor-not-allowed'
                   : 'bg-[#0DA54F] hover:bg-[#0b8841] cursor-pointer'
               }`}
             >
               <Lock className="w-3.5 h-3.5" />
-              <span>{isShiftLocked ? 'Shift Closed & Locked' : 'Close Shift & Lock Drawer'}</span>
+              <span>
+                {existingSubmissionForDate
+                  ? 'Shift Already Closed for This Date'
+                  : isSubmitting
+                  ? 'Saving Shift Report...'
+                  : 'Close Shift & Submit Report'}
+              </span>
             </button>
           </div>
         </div>
+      </div>
+
+      {/* Persisted Closing History Table */}
+      <div className="bg-white rounded-xl border border-slate-200 shadow-2xs overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50/70 flex items-center justify-between">
+          <h3 className="text-xs font-bold text-slate-800 uppercase tracking-wider">
+            {isBn ? 'পূর্ববর্তী ডেইলি ক্লোজিং ইতিহাস' : 'Submitted Daily Closing History'}
+          </h3>
+          <span className="text-xs font-mono text-slate-500">{closingHistory.length} records</span>
+        </div>
+
+        {isLoading ? (
+          <div className="p-4">
+            <TableSkeleton rows={3} cols={6} />
+          </div>
+        ) : closingHistory.length === 0 ? (
+          <div className="p-8 text-center text-xs text-slate-500">
+            No closing reports submitted yet for this branch.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-50 text-slate-600 font-semibold border-b border-slate-200">
+                <tr>
+                  <th className="py-2.5 px-4">Closing Date</th>
+                  <th className="py-2.5 px-4">Branch</th>
+                  <th className="py-2.5 px-4">Cashier</th>
+                  <th className="py-2.5 px-4 text-right">Expected Cash</th>
+                  <th className="py-2.5 px-4 text-right">Counted Cash</th>
+                  <th className="py-2.5 px-4 text-right">Variance</th>
+                  <th className="py-2.5 px-4 text-right">Total Collected</th>
+                  <th className="py-2.5 px-4 text-center">Invoices</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {closingHistory.map((rep) => (
+                  <tr key={rep.id} className="hover:bg-slate-50/70">
+                    <td className="py-2.5 px-4 font-mono font-semibold text-slate-900">{formatDateDhaka(rep.closingDate)}</td>
+                    <td className="py-2.5 px-4 text-slate-700">{rep.branchName}</td>
+                    <td className="py-2.5 px-4 text-slate-700">{rep.cashierName}</td>
+                    <td className="py-2.5 px-4 text-right font-mono">{formatBDT(rep.expectedCashBDT)}</td>
+                    <td className="py-2.5 px-4 text-right font-mono font-semibold">{formatBDT(rep.actualCashCountedBDT)}</td>
+                    <td
+                      className={`py-2.5 px-4 text-right font-mono font-bold ${
+                        Math.abs(rep.cashDifferenceBDT) < 0.01 ? 'text-[#0DA54F]' : 'text-rose-600'
+                      }`}
+                    >
+                      {formatBDT(rep.cashDifferenceBDT)}
+                    </td>
+                    <td className="py-2.5 px-4 text-right font-mono font-bold text-slate-900">{formatBDT(rep.totalCollectedBDT)}</td>
+                    <td className="py-2.5 px-4 text-center font-mono">{rep.totalInvoicesCount}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
     </div>
   );
