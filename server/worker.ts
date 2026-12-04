@@ -23,6 +23,12 @@ import {
   pgClaimQueuedNotifications,
   pgMarkNotificationResult,
 } from './repositories/pgNotificationsReportsRepo.ts';
+import {
+  dispatchPgSms,
+  getPgSmsGatewayConfig,
+  hasLiveMramApiKey,
+  SYSTEM_SMS_WORKER_ACTOR,
+} from './services/smsDispatchService.ts';
 
 const WORKER_ID = `suoxi-worker-${process.pid}-${crypto.randomBytes(3).toString('hex')}`;
 
@@ -53,8 +59,53 @@ export async function runNotificationDispatchCycle(batchSize = 20): Promise<{
   let sent = 0;
   let failed = 0;
 
+  let hasRealSmsKey = false;
+  const isProduction = process.env.NODE_ENV === 'production';
+  if (claimed.some((item) => item.channel === 'sms')) {
+    try {
+      const cfg = await getPgSmsGatewayConfig({ revealSecrets: true });
+      hasRealSmsKey = hasLiveMramApiKey(cfg.apiKey);
+    } catch {
+      hasRealSmsKey = false;
+    }
+  }
+
   for (const item of claimed) {
     try {
+      if (item.channel === 'sms' && (hasRealSmsKey || isProduction)) {
+        const rawBody = String(item.body || '');
+        const isOtpMessage =
+          String(item.id || '').startsWith('ntf-otp-') ||
+          /verification code|otp/i.test(rawBody);
+        const smsRes = await dispatchPgSms(
+          {
+            recipientPhone: String(item.recipient || ''),
+            messageContent: rawBody,
+            logMessageContent: isOtpMessage ? 'SUOXI Verification OTP: ****** (Redacted)' : rawBody,
+            messageType: /[^\x00-\x7F]/.test(rawBody) ? 'unicode' : 'text',
+            label: 'transactional',
+            triggerEvent: isOtpMessage ? 'portal_otp_worker' : 'queued_notification_worker',
+            requireLiveGateway: isProduction,
+          },
+          SYSTEM_SMS_WORKER_ACTOR,
+          '127.0.0.1'
+        );
+        if (!smsRes.body.success) {
+          failed += 1;
+          await pgMarkNotificationResult(item.id, {
+            ok: false,
+            errorMessage: `${smsRes.body.errorCode || 'GATEWAY_ERROR'}: ${smsRes.body.errorTitle || 'SMS failed'} — ${smsRes.body.errorMessage || ''}`.trim(),
+          });
+          continue;
+        }
+        await pgMarkNotificationResult(item.id, {
+          ok: true,
+          providerMessageId: smsRes.body.shootId || `worker-${WORKER_ID}-${Date.now()}`,
+        });
+        sent += 1;
+        continue;
+      }
+
       await pgMarkNotificationResult(item.id, {
         ok: true,
         providerMessageId: `worker-${WORKER_ID}-${Date.now()}`,

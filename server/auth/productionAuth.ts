@@ -26,6 +26,12 @@ import {
   recordPersistentLoginFailure,
 } from '../repositories/pgSecurityStoreRepo.ts';
 
+import {
+  dispatchPgSms,
+  getPgSmsGatewayConfig,
+  hasLiveMramApiKey,
+  normalizeBdSmsPhone,
+} from '../services/smsDispatchService.ts';
 import { maskPhoneNumber } from '../utils/policyHelpers.ts';
 
 export const SESSION_COOKIE_NAME = 'suoxi_sid';
@@ -425,6 +431,24 @@ export async function loginWithPassword(params: {
   const mustChangePassword = Boolean(row.must_change_password) || isExpired;
 
   if (securityPolicy.twoFactorEnforced) {
+    const phoneCheck = normalizeBdSmsPhone(user.phone || '');
+    if (!phoneCheck.valid) {
+      await pgLogSecurityEvent(
+        user,
+        'LOGIN',
+        `2FA blocked for ${user.employeeId || user.email}: missing or invalid Bangladesh mobile number`,
+        'failed',
+        ipAddress,
+        deviceInfo
+      );
+      const err = new Error(
+        'Two-factor authentication requires a valid Bangladesh mobile number (01XXXXXXXXX or +8801XXXXXXXXX) on your staff profile. Contact your clinic administrator.'
+      ) as Error & { statusCode?: number; code?: string };
+      err.statusCode = 400;
+      err.code = 'TWO_FACTOR_PHONE_REQUIRED';
+      throw err;
+    }
+
     const otpCode = String(crypto.randomInt(100000, 999999));
     const challengeId = `2fa-${Date.now()}-${crypto.randomBytes(12).toString('hex')}`;
     const expiresInMinutes = 5;
@@ -439,26 +463,105 @@ export async function loginWithPassword(params: {
       deviceInfo,
     });
 
-    if (user.phone) {
-      const notifId = `notif-2fa-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
-      await pgQuery(
-        `
-        INSERT INTO notifications (
-          id, branch_id, channel, event_type, recipient_name, recipient_contact,
-          message_body, status, scheduled_at, payload, created_at
-        )
-        VALUES ($1, $2, 'sms', 'staff_2fa_otp', $3, $4, $5, 'queued', NOW(), $6::jsonb, NOW())
-        `,
-        [
-          notifId,
-          user.branchId || null,
-          user.name,
-          user.phone,
-          `SUOXI Clinic Login OTP: ${otpCode}. Valid for ${expiresInMinutes} minutes. Do not share.`,
-          JSON.stringify({ userId: user.id, challengeId }),
-        ]
-      ).catch(() => {});
+    const smsCfg = await getPgSmsGatewayConfig({ revealSecrets: true });
+    const hasRealGatewayKey = hasLiveMramApiKey(smsCfg.apiKey);
+    const isProduction = process.env.NODE_ENV === 'production';
+    const otpMessage = `SUOXI Clinic Login OTP: ${otpCode}. Valid for ${expiresInMinutes} minutes. Do not share.`;
+    const redactedOtpMessage = `SUOXI Clinic Login OTP: ****** (Valid for ${expiresInMinutes} minutes)`;
+
+    let dispatchShootId = `2fa-preview-${challengeId.slice(-8)}`;
+    if (hasRealGatewayKey || isProduction) {
+      try {
+        const smsRes = await dispatchPgSms(
+          {
+            recipientPhone: phoneCheck.normalizedPhone,
+            recipientName: user.name,
+            messageContent: otpMessage,
+            logMessageContent: redactedOtpMessage,
+            messageType: 'text',
+            label: 'transactional',
+            triggerEvent: 'staff_2fa_otp',
+            requireLiveGateway: isProduction,
+          },
+          user,
+          ipAddress
+        );
+        if (!smsRes.body.success) {
+          await deleteTwoFactorChallenge(challengeId);
+          await pgLogSecurityEvent(
+            user,
+            'LOGIN',
+            `2FA OTP SMS dispatch failed for ${user.email}: ${smsRes.body.errorCode || 'GATEWAY_ERROR'}`,
+            'failed',
+            ipAddress,
+            deviceInfo
+          );
+          const detail = [
+            smsRes.body.errorTitle || 'SMS Gateway Error',
+            smsRes.body.errorMessage,
+            smsRes.body.fixInstruction,
+          ]
+            .filter(Boolean)
+            .join(' — ');
+          const err = new Error(
+            `Could not send 2FA OTP SMS (${smsRes.body.errorCode || 'GATEWAY_ERROR'}): ${detail}`
+          ) as Error & { statusCode?: number; code?: string };
+          err.statusCode = 502;
+          err.code = 'OTP_DELIVERY_FAILED';
+          throw err;
+        }
+        if (smsRes.body.shootId) {
+          dispatchShootId = smsRes.body.shootId;
+        }
+      } catch (smsErr: any) {
+        await deleteTwoFactorChallenge(challengeId);
+        if (smsErr?.code === 'OTP_DELIVERY_FAILED') {
+          throw smsErr;
+        }
+        await pgLogSecurityEvent(
+          user,
+          'LOGIN',
+          `2FA OTP SMS blocked for ${user.email}: ${smsErr instanceof Error ? smsErr.message : String(smsErr)}`,
+          'failed',
+          ipAddress,
+          deviceInfo
+        );
+        const err = new Error(
+          smsErr instanceof Error
+            ? `Could not send 2FA OTP SMS: ${smsErr.message}`
+            : 'Could not send 2FA OTP SMS via configured gateway.'
+        ) as Error & { statusCode?: number; code?: string };
+        err.statusCode =
+          typeof smsErr?.statusCode === 'number' && smsErr.statusCode >= 400
+            ? smsErr.statusCode
+            : 502;
+        err.code = typeof smsErr?.code === 'string' ? smsErr.code : 'OTP_DELIVERY_FAILED';
+        throw err;
+      }
     }
+
+    const notifId = `notif-2fa-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+    await pgQuery(
+      `
+      INSERT INTO notifications (
+        id, branch_id, channel, recipient, subject, body, status, provider_message_id, sent_at, scheduled_for
+      )
+      VALUES ($1, $2, 'sms', $3, $4, $5, 'sent', $6, NOW(), NOW())
+      `,
+      [
+        notifId,
+        user.branchId || null,
+        phoneCheck.normalizedPhone,
+        'SUOXI Staff 2FA Login OTP',
+        redactedOtpMessage,
+        dispatchShootId,
+      ]
+    ).catch((notifErr) => {
+      console.error(
+        '[SUOXI Auth] Failed to record 2FA notification audit:',
+        notifErr instanceof Error ? notifErr.message : notifErr
+      );
+    });
 
     await pgLogSecurityEvent(
       user,
@@ -472,9 +575,9 @@ export async function loginWithPassword(params: {
     return {
       requires2FA: true,
       challengeId,
-      maskedPhone: maskPhoneNumber(user.phone) || 'registered mobile',
+      maskedPhone: maskPhoneNumber(phoneCheck.normalizedPhone) || 'registered mobile',
       expiresInMinutes,
-      ...(process.env.NODE_ENV !== 'production' ? { previewOtp: otpCode } : {}),
+      ...(!hasRealGatewayKey && !isProduction ? { previewOtp: otpCode } : {}),
     };
   }
 

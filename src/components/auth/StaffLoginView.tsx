@@ -130,8 +130,13 @@ export const StaffLoginView: React.FC = () => {
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : '';
       const isLockout = /lock|too many|attempt|wait/i.test(rawMsg);
+      const isOtpDelivery = /otp|two-factor|sms|gateway|bangladesh mobile/i.test(rawMsg);
       showWarning(
-        isLockout ? 'Account Temporarily Locked' : 'Incorrect Password or Employee ID',
+        isLockout
+          ? 'Account Temporarily Locked'
+          : isOtpDelivery
+            ? 'Two-Factor OTP Delivery Issue'
+            : 'Incorrect Password or Employee ID',
         rawMsg || 'Invalid Employee ID or password. Please verify your credentials and try again.'
       );
     } finally {

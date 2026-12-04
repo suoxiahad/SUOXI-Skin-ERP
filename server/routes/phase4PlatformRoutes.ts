@@ -59,7 +59,12 @@ export type PreviewAuthResult =
   | { errorCode: string; statusCode: number; message: string };
 
 export interface PreviewAuthAdapter {
-  authenticate: (identifier: string, password: string, ipAddress?: string, deviceInfo?: string) => PreviewAuthResult;
+  authenticate: (
+    identifier: string,
+    password: string,
+    ipAddress?: string,
+    deviceInfo?: string
+  ) => PreviewAuthResult | Promise<PreviewAuthResult>;
   verifyTwoFactor?: (
     challengeId: string,
     otpCode: string,
@@ -341,7 +346,7 @@ export function createPhase4PlatformRouter(deps: Phase4RouterDeps): express.Rout
       if (isPreviewAuthAllowed() && deps.previewAuth) {
         const ipAddress = extractClientIp(req.headers, req.ip || '127.0.0.1');
         const deviceInfo = String(req.headers['user-agent'] || 'Web Browser').slice(0, 180);
-        const result = deps.previewAuth.authenticate(loginIdentifier, parsed.data.password, ipAddress, deviceInfo);
+        const result = await deps.previewAuth.authenticate(loginIdentifier, parsed.data.password, ipAddress, deviceInfo);
         if ('errorCode' in result) {
           return sendPgError(res, result.statusCode, result.errorCode, result.message);
         }

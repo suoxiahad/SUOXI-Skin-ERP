@@ -168,15 +168,21 @@ export const QuickBookModal: React.FC<QuickBookModalProps> = ({
     const q = patientSearch.toLowerCase().trim();
     return patientsList.filter(
       (p) =>
-        p.name.toLowerCase().includes(q) ||
-        p.phone.includes(q) ||
-        p.patientIdCode.toLowerCase().includes(q)
+        (p.name || '').toLowerCase().includes(q) ||
+        (p.phone || '').includes(q) ||
+        (p.patientIdCode || '').toLowerCase().includes(q)
     );
   }, [patientsList, patientSearch]);
 
   const selectedPatient = useMemo(() => {
     return patientsList.find((p) => p.id === selectedPatientId) || null;
   }, [patientsList, selectedPatientId]);
+
+  const selectedSlotUnavailable = useMemo(() => {
+    if (!appointmentTime || slotInfo.length === 0) return null;
+    const exact = slotInfo.find((s) => s.time === appointmentTime);
+    return exact && !exact.available ? exact.reason || 'Doctor already booked or unavailable at this time' : null;
+  }, [appointmentTime, slotInfo]);
 
   const handleSelectPatientOnEnter = () => {
     const q = patientSearch.trim().toLowerCase();
@@ -188,10 +194,10 @@ export const QuickBookModal: React.FC<QuickBookModalProps> = ({
     // 1. Check exact match on phone, clean phone, patient code, or name
     const exactMatch = patientsList.find(
       (p) =>
-        p.phone.trim().toLowerCase() === q ||
-        p.phone.replace(/[\s\-\+]/g, '') === q.replace(/[\s\-\+]/g, '') ||
-        p.patientIdCode.trim().toLowerCase() === q ||
-        p.name.trim().toLowerCase() === q
+        (p.phone || '').trim().toLowerCase() === q ||
+        (p.phone || '').replace(/[\s\-\+]/g, '') === q.replace(/[\s\-\+]/g, '') ||
+        (p.patientIdCode || '').trim().toLowerCase() === q ||
+        (p.name || '').trim().toLowerCase() === q
     );
 
     if (exactMatch) {
@@ -220,12 +226,6 @@ export const QuickBookModal: React.FC<QuickBookModalProps> = ({
   };
 
   if (!isOpen) return null;
-
-  const selectedSlotUnavailable = useMemo(() => {
-    if (!appointmentTime || slotInfo.length === 0) return null;
-    const exact = slotInfo.find((s) => s.time === appointmentTime);
-    return exact && !exact.available ? exact.reason || 'Doctor already booked or unavailable at this time' : null;
-  }, [appointmentTime, slotInfo]);
 
   const bookingMethods = [
     'IP Call',

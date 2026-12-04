@@ -30,7 +30,17 @@ import { checkRedisHealth } from '../cache/redisClient.ts';
 import { decryptSecret, encryptSecret, maskSecret } from '../config/securityConfig.ts';
 import { checkPgHealth, pgQuery, withPgTransaction } from '../db/pgPool.ts';
 import { probeTcpPort, sqlLiteral } from '../utils/policyHelpers.ts';
+import {
+  checkPgSmsBalance,
+  DEFAULT_SMS_CONFIG,
+  dispatchPgSms,
+  getPgSmsGatewayConfig,
+  mapSmsLogRow,
+  updatePgSmsGatewayConfig,
+} from '../services/smsDispatchService.ts';
 import { pgLogAuditEvent, toIsoString, toNumber } from './pgHelpers.ts';
+
+export { DEFAULT_SMS_CONFIG };
 
 function encryptFieldValue(raw: string): string {
   if (!raw) return '';
@@ -98,23 +108,6 @@ export const DEFAULT_SECURITY_SETTINGS: ClinicSecuritySettings = {
   maskPatientMobileInCallCenter: false,
 };
 
-export const DEFAULT_SMS_CONFIG: SmsGatewayConfig = {
-  provider: 'msg_mram',
-  apiUrl: 'https://msg.mram.com.bd/smsapi',
-  apiKey: process.env.SMS_GATEWAY_API_KEY || '',
-  senderId: process.env.SMS_SENDER_ID || 'SUOXI',
-  defaultType: 'text',
-  defaultLabel: 'transactional',
-  isActive: Boolean(process.env.SMS_GATEWAY_API_KEY),
-  balanceBDT: 0,
-  balanceCredits: 0,
-  lastCheckedAt: new Date().toISOString(),
-  autoSendOnBooking: true,
-  autoSendOnPayment: true,
-  autoSendOnPrescription: true,
-  autoSendReminder24h: true,
-};
-
 export const DEFAULT_EMAIL_CONFIG: EmailGatewayConfig = {
   provider: 'cpanel_smtp',
   smtpHost: process.env.SMTP_HOST || 'mail.suoxiclinic.com',
@@ -133,43 +126,6 @@ export const DEFAULT_EMAIL_CONFIG: EmailGatewayConfig = {
   autoEmailDailyReport: false,
 };
 
-const MRAM_ERROR_CODES: Record<string, { title: string; desc: string; fix: string }> = {
-  '1002': {
-    title: 'Sender ID/Masking Not Found',
-    desc: 'The Sender ID configured is not approved or registered under your msg.mram.com.bd account.',
-    fix: 'Enter an approved Masking/Sender ID (e.g. 88096...) in SMS Gateway settings.',
-  },
-  '1003': {
-    title: 'API Not Found / Invalid Key',
-    desc: 'The provided API key is missing, invalid, or deactivated by the provider.',
-    fix: 'Verify and update your live API key from the msg.mram.com.bd dashboard.',
-  },
-  '1007': {
-    title: 'Balance Insufficient',
-    desc: 'Your msg.mram.com.bd SMS wallet does not have enough credits.',
-    fix: 'Recharge your SMS gateway balance and retry.',
-  },
-  '1012': {
-    title: 'Invalid Mobile Number',
-    desc: 'Recipient must be a valid Bangladesh mobile number (8801XXXXXXXXX).',
-    fix: 'Check the recipient mobile number format.',
-  },
-  '1016': {
-    title: 'IP Address Not Whitelisted',
-    desc: 'Your VPS outgoing IP address is blocked by msg.mram.com.bd security policy.',
-    fix: 'Whitelist this VPS IP address inside msg.mram.com.bd API Settings: ',
-  },
-};
-
-function calculateSmsDetails(message: string, type: 'text' | 'unicode') {
-  const charsCount = message.length;
-  const singleLimit = type === 'unicode' ? 70 : 160;
-  const multiLimit = type === 'unicode' ? 67 : 153;
-  const smsCount = charsCount <= singleLimit ? 1 : Math.ceil(charsCount / multiLimit);
-  const costBDT = Number((smsCount * 0.35).toFixed(2));
-  return { charsCount, smsCount, costBDT };
-}
-
 function mapAuditRow(row: Record<string, unknown>): AuditEvent {
   return {
     id: String(row.id),
@@ -183,27 +139,6 @@ function mapAuditRow(row: Record<string, unknown>): AuditEvent {
     details: String(row.details || ''),
     ipAddress: String(row.ip_address || ''),
     branchId: String(row.branch_id || ''),
-  };
-}
-
-function mapSmsLogRow(row: Record<string, unknown>): SmsLogRecord {
-  return {
-    id: String(row.id),
-    recipientPhone: String(row.recipient_phone),
-    recipientName: row.recipient_name ? String(row.recipient_name) : undefined,
-    messageContent: String(row.message_content),
-    messageType: (row.message_type as 'text' | 'unicode') || 'unicode',
-    label: (row.label as 'transactional' | 'promotional') || 'transactional',
-    senderId: String(row.sender_id || 'SUOXI'),
-    shootId: row.shoot_id ? String(row.shoot_id) : undefined,
-    status: (row.status as SmsLogRecord['status']) || 'sent',
-    errorCode: row.error_code ? String(row.error_code) : undefined,
-    errorMessage: row.error_message ? String(row.error_message) : undefined,
-    charsCount: toNumber(row.chars_count),
-    smsCount: toNumber(row.sms_count, 1),
-    costBDT: toNumber(row.cost_bdt),
-    sentAt: toIsoString(row.sent_at),
-    triggerEvent: row.trigger_event ? String(row.trigger_event) : undefined,
   };
 }
 
@@ -482,12 +417,7 @@ export const pgOpsSettingsRepo = {
   // SMS GATEWAY (msg.mram.com.bd + PostgreSQL Persistence)
   // ===========================================================================
   async getSmsConfig(options?: { revealSecrets?: boolean }): Promise<SmsGatewayConfig> {
-    const raw = await getSettingValue('sms_gateway', DEFAULT_SMS_CONFIG);
-    const decrypted = decryptFieldValue(raw.apiKey || '');
-    return {
-      ...raw,
-      apiKey: options?.revealSecrets ? decrypted : maskSecret(decrypted),
-    };
+    return getPgSmsGatewayConfig(options);
   },
 
   async updateSmsConfig(
@@ -495,71 +425,11 @@ export const pgOpsSettingsRepo = {
     actor: User,
     ipAddress: string
   ): Promise<SmsGatewayConfig> {
-    const existingRaw = await getSettingValue('sms_gateway', DEFAULT_SMS_CONFIG);
-    const nextPatch: Partial<SmsGatewayConfig> = {
-      ...patch,
-      lastCheckedAt: new Date().toISOString(),
-    };
-    if (patch.apiKey === undefined || patch.apiKey === '' || isMaskedPlaceholder(patch.apiKey)) {
-      nextPatch.apiKey = existingRaw.apiKey;
-    } else {
-      nextPatch.apiKey = encryptFieldValue(patch.apiKey.trim());
-    }
-    const saved = await upsertSettingValue(
-      'sms_gateway',
-      DEFAULT_SMS_CONFIG,
-      nextPatch,
-      actor
-    );
-    await pgLogAuditEvent(
-      actor,
-      'INTEGRATION_SMS_UPDATED',
-      'integration',
-      'sms-config',
-      `Updated SMS Gateway configuration (Sender ID: ${saved.senderId})`,
-      ipAddress
-    );
-    const decrypted = decryptFieldValue(saved.apiKey || '');
-    return { ...saved, apiKey: maskSecret(decrypted) };
+    return updatePgSmsGatewayConfig(patch, actor, ipAddress);
   },
 
   async checkSmsBalance(actor: User) {
-    let cfg = await this.getSmsConfig({ revealSecrets: true });
-    try {
-      if (cfg.apiKey) {
-        const response = await fetch(
-          `https://msg.mram.com.bd/miscapi/${encodeURIComponent(cfg.apiKey)}/getBalance`
-        );
-        if (response.ok) {
-          const text = (await response.text()).trim();
-          if (!MRAM_ERROR_CODES[text]) {
-            const numeric = parseFloat(text.replace(/[^0-9.]/g, ''));
-            if (!Number.isNaN(numeric)) {
-              cfg = await upsertSettingValue(
-                'sms_gateway',
-                DEFAULT_SMS_CONFIG,
-                {
-                  balanceCredits: Math.round(numeric),
-                  balanceBDT: Number((numeric * 0.35).toFixed(2)),
-                  lastCheckedAt: new Date().toISOString(),
-                },
-                actor
-              );
-            }
-          }
-        }
-      }
-    } catch (err) {
-      console.warn('[PG SMS Gateway] Live balance check warning:', err instanceof Error ? err.message : err);
-    }
-
-    return {
-      balanceBDT: cfg.balanceBDT,
-      balanceCredits: cfg.balanceCredits,
-      lastCheckedAt: cfg.lastCheckedAt,
-      provider: cfg.provider,
-      senderId: cfg.senderId,
-    };
+    return checkPgSmsBalance(actor);
   },
 
   async sendSms(
@@ -576,170 +446,7 @@ export const pgOpsSettingsRepo = {
     ipAddress: string,
     serverIp: string
   ) {
-    const cfg = await this.getSmsConfig({ revealSecrets: true });
-    const messageType = input.messageType || cfg.defaultType || 'text';
-    const label = input.label || cfg.defaultLabel || 'transactional';
-    const senderId = (input.senderId || cfg.senderId || 'SUOXI').trim();
-
-    const cleanPhone = input.recipientPhone.replace(/[\s-]/g, '');
-    const isValidBdPhone = /^(\+?8801[3-9]\d{8}|01[3-9]\d{8})$/.test(cleanPhone);
-    if (!isValidBdPhone) {
-      const err = new Error(
-        'Invalid Number (Code 1012: Recipient must be a valid Bangladesh mobile number: 01XXXXXXXXX or +8801XXXXXXXXX)'
-      ) as Error & { statusCode?: number; code?: string };
-      err.statusCode = 400;
-      err.code = '1012';
-      throw err;
-    }
-
-    const bdContacts = cleanPhone.replace(/^\+/, '').replace(/^01/, '8801');
-    const normalizedPhone = cleanPhone.startsWith('+') ? cleanPhone : `+88${cleanPhone.replace(/^88/, '')}`;
-    const { charsCount, smsCount, costBDT } = calculateSmsDetails(input.messageContent, messageType);
-
-    const hasRealKey = Boolean(cfg.apiKey && cfg.apiKey.trim().length > 0);
-    if (hasRealKey && cfg.balanceCredits > 0 && cfg.balanceCredits < smsCount) {
-      const err = new Error(
-        'Balance Insufficient (Code 1007: Please recharge your msg.mram.com.bd account)'
-      ) as Error & { statusCode?: number; code?: string };
-      err.statusCode = 402;
-      err.code = '1007';
-      throw err;
-    }
-
-    const shootId = `MRAM-${new Date().toISOString().replace(/[-:T]/g, '').slice(0, 8)}-${crypto.randomInt(10000, 99999)}`;
-    let gatewayResponse = 'SMS Submitted Successfully';
-
-    if (hasRealKey) {
-      try {
-        const url = `https://msg.mram.com.bd/smsapi?api_key=${encodeURIComponent(cfg.apiKey.trim())}&type=${encodeURIComponent(messageType)}&contacts=${encodeURIComponent(bdContacts)}&senderid=${encodeURIComponent(senderId)}&msg=${encodeURIComponent(input.messageContent)}&label=${encodeURIComponent(label)}`;
-        const liveRes = await fetch(url);
-        gatewayResponse = (await liveRes.text()).trim();
-      } catch (apiErr) {
-        gatewayResponse = `Connection Error: ${apiErr instanceof Error ? apiErr.message : String(apiErr)}`;
-      }
-    }
-
-    const matchedError = MRAM_ERROR_CODES[gatewayResponse];
-    const logId = `sms-log-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
-
-    if (matchedError) {
-      const insErr = await pgQuery(
-        `
-        INSERT INTO sms_logs (
-          id, recipient_phone, recipient_name, message_content, message_type, label,
-          sender_id, shoot_id, status, error_code, error_message, chars_count, sms_count,
-          cost_bdt, trigger_event, sent_at
-        )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'failed', $9, $10, $11, $12, 0, $13, NOW())
-        RETURNING *
-        `,
-        [
-          logId,
-          normalizedPhone,
-          input.recipientName || 'Direct Recipient',
-          input.messageContent,
-          messageType,
-          label,
-          senderId,
-          shootId,
-          gatewayResponse,
-          `${matchedError.title}: ${matchedError.desc}`,
-          charsCount,
-          smsCount,
-          input.triggerEvent || 'manual_test_dispatch',
-        ]
-      );
-      const errorLog = mapSmsLogRow(insErr.rows[0] as Record<string, unknown>);
-
-      await pgLogAuditEvent(
-        actor,
-        'INTEGRATION_SMS_FAILED',
-        'integration',
-        shootId,
-        `Failed to dispatch SMS via msg.mram.com.bd. Error ${gatewayResponse} (${matchedError.title})`,
-        ipAddress
-      );
-
-      return {
-        statusCode: 200,
-        body: {
-          success: false,
-          errorCode: gatewayResponse,
-          errorTitle: matchedError.title,
-          errorMessage: matchedError.desc,
-          fixInstruction: matchedError.fix + (gatewayResponse === '1016' ? serverIp : ''),
-          serverIp,
-          shootId,
-          smsCount,
-          charsCount,
-          costBDT: 0,
-          remainingCredits: cfg.balanceCredits,
-          remainingBDT: cfg.balanceBDT,
-          gatewayResponse,
-          log: errorLog,
-        },
-      };
-    }
-
-    const remainingCredits = Math.max(0, cfg.balanceCredits - smsCount);
-    const remainingBDT = Number((remainingCredits * 0.35).toFixed(2));
-    await upsertSettingValue(
-      'sms_gateway',
-      DEFAULT_SMS_CONFIG,
-      { balanceCredits: remainingCredits, balanceBDT: remainingBDT },
-      actor
-    );
-
-    const insOk = await pgQuery(
-      `
-      INSERT INTO sms_logs (
-        id, recipient_phone, recipient_name, message_content, message_type, label,
-        sender_id, shoot_id, status, chars_count, sms_count, cost_bdt, trigger_event, sent_at
-      )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'delivered', $9, $10, $11, $12, NOW())
-      RETURNING *
-      `,
-      [
-        logId,
-        normalizedPhone,
-        input.recipientName || 'Direct Recipient',
-        input.messageContent,
-        messageType,
-        label,
-        senderId,
-        shootId,
-        charsCount,
-        smsCount,
-        costBDT,
-        input.triggerEvent || 'manual_test_dispatch',
-      ]
-    );
-    const log = mapSmsLogRow(insOk.rows[0] as Record<string, unknown>);
-
-    await pgLogAuditEvent(
-      actor,
-      'INTEGRATION_SMS_SENT',
-      'integration',
-      shootId,
-      `Dispatched SMS to ${bdContacts} via msg.mram.com.bd (Shoot ID: ${shootId}, Parts: ${smsCount})`,
-      ipAddress
-    );
-
-    return {
-      statusCode: 201,
-      body: {
-        success: true,
-        shootId,
-        smsCount,
-        charsCount,
-        costBDT,
-        remainingCredits,
-        remainingBDT,
-        gatewayResponse,
-        serverIp,
-        log,
-      },
-    };
+    return dispatchPgSms(input, actor, ipAddress, serverIp);
   },
 
   async listSmsLogs(limit = 200): Promise<SmsLogRecord[]> {

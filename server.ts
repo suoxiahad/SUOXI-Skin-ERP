@@ -50,6 +50,11 @@ import {
 } from './server/routes/phase4PlatformRoutes.ts';
 import { getPrivateStorageHealth, savePrivateDataUrl } from './server/storage/localFileStorage.ts';
 import {
+  hasLiveMramApiKey,
+  normalizeBdSmsPhone,
+  resolveSafeMramApiUrl,
+} from './server/services/smsDispatchService.ts';
+import {
   addDaysToIsoDate,
   getDhakaTodayIso,
   isMaskedPhone,
@@ -4008,7 +4013,7 @@ app.use(
     previewAuth:
       (process.env.NODE_ENV !== 'production' || isHostedFallbackWithoutDb()) && !isPostgresConfigured()
         ? {
-            authenticate: (identifier: string, password: string, ipAddress = '127.0.0.1', deviceInfo = 'Web Browser') => {
+            authenticate: async (identifier: string, password: string, ipAddress = '127.0.0.1', deviceInfo = 'Web Browser') => {
               const raw = identifier.trim();
               const upper = raw.toUpperCase();
               const lower = raw.toLowerCase();
@@ -4046,6 +4051,16 @@ app.use(
               const mustChange = Boolean(previewMustChangePassword.get(staff.id)) || isExpired;
 
               if (securitySettings.twoFactorEnforced) {
+                const phoneCheck = normalizeBdSmsPhone(staff.phone || '');
+                if (!phoneCheck.valid) {
+                  return {
+                    statusCode: 400,
+                    errorCode: 'TWO_FACTOR_PHONE_REQUIRED',
+                    message:
+                      'Two-factor authentication requires a valid Bangladesh mobile number (01XXXXXXXXX or +8801XXXXXXXXX) on your staff profile.',
+                  };
+                }
+
                 const otp = String(crypto.randomInt(100000, 999999));
                 const challengeId = `p2fa-${Date.now()}-${crypto.randomBytes(8).toString('hex')}`;
                 previewTwoFactorChallenges.set(challengeId, {
@@ -4055,24 +4070,55 @@ app.use(
                   attempts: 0,
                   expiresAt: Date.now() + 5 * 60_000,
                 });
-                if (staff.phone) {
+
+                const hasRealKey = hasLiveMramApiKey(smsGatewayConfig.apiKey);
+                const otpMessage = `SUOXI Clinic Login OTP: ${otp}. Valid for 5 minutes. Do not share.`;
+                const redactedOtpMessage = `SUOXI Clinic Login OTP: ****** (Valid for 5 minutes)`;
+
+                if (hasRealKey) {
+                  const smsRes = await dispatchPreviewSms({
+                    recipientPhone: phoneCheck.normalizedPhone,
+                    recipientName: staff.name,
+                    messageContent: otpMessage,
+                    logMessageContent: redactedOtpMessage,
+                    messageType: 'text',
+                    label: 'transactional',
+                    triggerEvent: 'staff_2fa_otp',
+                  });
+                  if (!smsRes.body.success) {
+                    previewTwoFactorChallenges.delete(challengeId);
+                    const detail = [
+                      smsRes.body.errorTitle || 'SMS Gateway Error',
+                      smsRes.body.errorMessage,
+                      smsRes.body.fixInstruction,
+                    ]
+                      .filter(Boolean)
+                      .join(' — ');
+                    return {
+                      statusCode: smsRes.statusCode >= 400 ? smsRes.statusCode : 502,
+                      errorCode: 'OTP_DELIVERY_FAILED',
+                      message: `Could not send 2FA OTP SMS (${smsRes.body.errorCode || 'GATEWAY_ERROR'}): ${detail}`,
+                    };
+                  }
+                } else {
                   smsLogs.unshift({
                     id: `sms-2fa-${Date.now()}`,
-                    recipientPhone: staff.phone,
+                    recipientPhone: phoneCheck.normalizedPhone,
                     recipientName: staff.name,
-                    messageContent: `SUOXI Clinic Login OTP: ${otp}. Valid for 5 minutes.`,
+                    messageContent: redactedOtpMessage,
                     messageType: 'text',
                     label: 'transactional',
                     senderId: smsGatewayConfig.senderId || 'SUOXI',
                     shootId: `2FA-${Date.now().toString().slice(-6)}`,
                     status: 'delivered',
-                    charsCount: 54,
+                    charsCount: otpMessage.length,
                     smsCount: 1,
                     costBDT: 0.35,
                     sentAt: new Date().toISOString(),
                     triggerEvent: 'staff_2fa_otp',
                   });
                 }
+
                 logAuditEvent(
                   '2FA_CHALLENGE',
                   'security',
@@ -4082,9 +4128,9 @@ app.use(
                 return {
                   requires2FA: true,
                   challengeId,
-                  maskedPhone: maskPhoneNumber(staff.phone) || 'registered mobile',
+                  maskedPhone: maskPhoneNumber(phoneCheck.normalizedPhone) || 'registered mobile',
                   expiresInMinutes: 5,
-                  ...(process.env.NODE_ENV !== 'production' ? { previewOtp: otp } : {}),
+                  ...(!hasRealKey && process.env.NODE_ENV !== 'production' ? { previewOtp: otp } : {}),
                 };
               }
 
@@ -9838,6 +9884,9 @@ app.put('/api/v1/integration/sms/config', (req, res) => {
   if (typeof nextBody.apiKey === 'string' && (nextBody.apiKey.includes('••••') || nextBody.apiKey === '')) {
     nextBody.apiKey = smsGatewayConfig.apiKey;
   }
+  if (nextBody.apiUrl !== undefined) {
+    nextBody.apiUrl = resolveSafeMramApiUrl(nextBody.apiUrl);
+  }
   smsGatewayConfig = {
     ...smsGatewayConfig,
     ...nextBody,
@@ -9850,12 +9899,14 @@ app.put('/api/v1/integration/sms/config', (req, res) => {
 app.get('/api/v1/integration/sms/balance', async (_req, res) => {
   // If user provided a real msg.mram.com.bd API key, attempt real lookup, or return current balance
   try {
-    if (smsGatewayConfig.apiKey && !smsGatewayConfig.apiKey.startsWith('mram_live_sec_')) {
-      const response = await fetch(`https://msg.mram.com.bd/miscapi/${encodeURIComponent(smsGatewayConfig.apiKey)}/getBalance`);
+    if (hasLiveMramApiKey(smsGatewayConfig.apiKey)) {
+      const response = await fetch(`https://msg.mram.com.bd/miscapi/${encodeURIComponent(smsGatewayConfig.apiKey.trim())}/getBalance`, {
+        signal: AbortSignal.timeout(10000),
+      });
       if (response.ok) {
         const text = (await response.text()).trim();
         // If it returned an error code like 1016 or 1003, do not parse as balance
-        if (!MRAM_ERROR_CODES[text]) {
+        if (!MRAM_ERROR_CODES[text] && !/^10\d{2}$/.test(text)) {
           const numeric = parseFloat(text.replace(/[^0-9.]/g, ''));
           if (!isNaN(numeric)) {
             smsGatewayConfig.balanceCredits = Math.round(numeric);
@@ -9877,6 +9928,201 @@ app.get('/api/v1/integration/sms/balance', async (_req, res) => {
     senderId: smsGatewayConfig.senderId,
   });
 });
+
+async function dispatchPreviewSms(input: {
+  recipientPhone: string;
+  messageContent: string;
+  logMessageContent?: string;
+  messageType?: 'text' | 'unicode';
+  label?: 'transactional' | 'promotional';
+  senderId?: string;
+  recipientName?: string;
+  triggerEvent?: string;
+}): Promise<{ statusCode: number; body: Record<string, any> }> {
+  const messageType = input.messageType || smsGatewayConfig.defaultType || 'text';
+  const label = input.label || smsGatewayConfig.defaultLabel || 'transactional';
+  const senderId = (input.senderId || smsGatewayConfig.senderId || 'SUOXI').trim();
+
+  const phoneNorm = normalizeBdSmsPhone(input.recipientPhone);
+  if (!phoneNorm.valid) {
+    return {
+      statusCode: 400,
+      body: {
+        success: false,
+        errorCode: '1012',
+        errorTitle: MRAM_ERROR_CODES['1012'].title,
+        errorMessage:
+          'Invalid Number (Code 1012: Recipient must be a valid Bangladesh mobile number: 01XXXXXXXXX or +8801XXXXXXXXX)',
+        fixInstruction: MRAM_ERROR_CODES['1012'].fix,
+      },
+    };
+  }
+
+  const { bdContacts, normalizedPhone } = phoneNorm;
+  const { charsCount, smsCount, costBDT } = calculateSmsDetails(input.messageContent, messageType);
+  const storedMessage = input.logMessageContent ?? input.messageContent;
+  const hasRealKey = hasLiveMramApiKey(smsGatewayConfig.apiKey);
+
+  if (hasRealKey && smsGatewayConfig.balanceCredits > 0 && smsGatewayConfig.balanceCredits < smsCount) {
+    return {
+      statusCode: 402,
+      body: {
+        success: false,
+        errorCode: '1007',
+        errorTitle: MRAM_ERROR_CODES['1007'].title,
+        errorMessage: 'Balance Insufficient (Code 1007: Please recharge your msg.mram.com.bd account)',
+        fixInstruction: MRAM_ERROR_CODES['1007'].fix,
+      },
+    };
+  }
+
+  const shootId = `MRAM-${new Date().toISOString().replace(/[-:T]/g, '').slice(0, 8)}-${Math.floor(10000 + Math.random() * 90000)}`;
+  const serverIp = await getServerOutgoingIp();
+
+  let gatewayResponse = 'SMS Submitted Successfully';
+  let liveHttpOk = true;
+  let liveHttpStatus = 200;
+
+  if (hasRealKey) {
+    try {
+      const apiBaseUrl = resolveSafeMramApiUrl(smsGatewayConfig.apiUrl);
+      const url = `${apiBaseUrl}?api_key=${encodeURIComponent(smsGatewayConfig.apiKey.trim())}&type=${encodeURIComponent(messageType)}&contacts=${encodeURIComponent(bdContacts)}&senderid=${encodeURIComponent(senderId)}&msg=${encodeURIComponent(input.messageContent)}&label=${encodeURIComponent(label)}`;
+      const liveRes = await fetch(url, { signal: AbortSignal.timeout(15000) });
+      liveHttpOk = liveRes.ok;
+      liveHttpStatus = liveRes.status;
+      gatewayResponse = (await liveRes.text()).trim();
+    } catch (apiErr: any) {
+      console.warn('[msg.mram.com.bd] API fetch notice:', apiErr?.message || apiErr);
+      liveHttpOk = false;
+      liveHttpStatus = 0;
+      gatewayResponse = `Connection Error: ${apiErr?.message || String(apiErr)}`;
+    }
+  }
+
+  const matchedError = MRAM_ERROR_CODES[gatewayResponse];
+  const isConnectionError = gatewayResponse.startsWith('Connection Error:');
+  const isGenericMramCode = /^10\d{2}$/.test(gatewayResponse);
+  const isUnexpectedFailure = hasRealKey && (!liveHttpOk || gatewayResponse.length === 0);
+
+  if (matchedError || isConnectionError || isGenericMramCode || isUnexpectedFailure) {
+    const errorCode = matchedError
+      ? gatewayResponse
+      : isConnectionError
+        ? 'GATEWAY_CONNECTION_ERROR'
+        : isGenericMramCode
+          ? gatewayResponse
+          : `HTTP_${liveHttpStatus || 'ERR'}`;
+    const errorTitle = matchedError
+      ? matchedError.title
+      : isConnectionError
+        ? 'SMS Gateway Connection Error'
+        : isGenericMramCode
+          ? `Gateway Error ${gatewayResponse}`
+          : 'SMS Gateway Rejected Request';
+    const errorMessage = matchedError
+      ? matchedError.desc
+      : gatewayResponse || `HTTP ${liveHttpStatus} empty response from msg.mram.com.bd`;
+    const fixInstruction = matchedError
+      ? matchedError.fix + (gatewayResponse === '1016' ? serverIp : '')
+      : isConnectionError
+        ? 'Verify outbound HTTPS access to msg.mram.com.bd.'
+        : 'Check your msg.mram.com.bd API key, Sender ID, and IP whitelist settings.';
+
+    const errorLog: SmsLogRecord = {
+      id: `sms-log-${Date.now()}`,
+      recipientPhone: normalizedPhone,
+      recipientName: input.recipientName || 'Direct Recipient',
+      messageContent: storedMessage,
+      messageType,
+      label,
+      senderId,
+      shootId,
+      status: 'failed',
+      errorCode,
+      errorMessage: `${errorTitle}: ${errorMessage}`,
+      charsCount,
+      smsCount,
+      costBDT: 0,
+      sentAt: new Date().toISOString(),
+      triggerEvent: input.triggerEvent || 'manual_test_dispatch',
+    };
+
+    smsLogs.unshift(errorLog);
+    logAuditEvent(
+      'INTEGRATION_SMS_FAILED',
+      'integration',
+      shootId,
+      `Failed to dispatch SMS (${input.triggerEvent || 'manual'}) via msg.mram.com.bd. Error ${errorCode} (${errorTitle})`
+    );
+
+    return {
+      statusCode: 200,
+      body: {
+        success: false,
+        errorCode,
+        errorTitle,
+        errorMessage,
+        fixInstruction,
+        serverIp,
+        shootId,
+        smsCount,
+        charsCount,
+        costBDT: 0,
+        remainingCredits: smsGatewayConfig.balanceCredits,
+        remainingBDT: smsGatewayConfig.balanceBDT,
+        gatewayResponse,
+        log: errorLog,
+      },
+    };
+  }
+
+  if (smsGatewayConfig.balanceCredits > 0) {
+    smsGatewayConfig.balanceCredits = Math.max(0, smsGatewayConfig.balanceCredits - smsCount);
+    smsGatewayConfig.balanceBDT = Number((smsGatewayConfig.balanceCredits * 0.35).toFixed(2));
+  }
+
+  const newLog: SmsLogRecord = {
+    id: `sms-log-${Date.now()}`,
+    recipientPhone: normalizedPhone,
+    recipientName: input.recipientName || 'Direct Recipient',
+    messageContent: storedMessage,
+    messageType,
+    label,
+    senderId,
+    shootId,
+    status: 'delivered',
+    charsCount,
+    smsCount,
+    costBDT,
+    sentAt: new Date().toISOString(),
+    triggerEvent: input.triggerEvent || 'manual_test_dispatch',
+  };
+
+  smsLogs.unshift(newLog);
+
+  logAuditEvent(
+    'INTEGRATION_SMS_SENT',
+    'integration',
+    shootId,
+    `Dispatched SMS (${input.triggerEvent || 'manual'}) to ${bdContacts} via msg.mram.com.bd (Shoot ID: ${shootId}, Parts: ${smsCount})`
+  );
+
+  return {
+    statusCode: 201,
+    body: {
+      success: true,
+      shootId,
+      smsCount,
+      charsCount,
+      costBDT,
+      remainingCredits: smsGatewayConfig.balanceCredits,
+      remainingBDT: smsGatewayConfig.balanceBDT,
+      gatewayResponse,
+      serverIp,
+      log: newLog,
+    },
+  };
+}
 
 app.post('/api/v1/integration/sms/send', async (req, res) => {
   const {
@@ -9905,121 +10151,26 @@ app.post('/api/v1/integration/sms/send', async (req, res) => {
     return sendError(res, 400, 'SMS_VALIDATION_FAILED', 'Valid unmasked recipient phone could not be resolved');
   }
 
-  // Validate Bangladesh Mobile Number format
-  const cleanPhone = effectivePhone.replace(/[\s-]/g, '');
-  const isValidBdPhone = /^(\+?8801[3-9]\d{8}|01[3-9]\d{8})$/.test(cleanPhone);
-  if (!isValidBdPhone) {
-    return sendError(res, 400, '1012', 'Invalid Number (Code 1012: Recipient must be a valid Bangladesh mobile number: 01XXXXXXXXX or +8801XXXXXXXXX)');
-  }
-
-  // Format specifically as 8801XXXXXXXXX as required by msg.mram.com.bd API
-  const bdContacts = cleanPhone.replace(/^\+/, '').replace(/^01/, '8801');
-
-  const { charsCount, smsCount, costBDT } = calculateSmsDetails(messageContent, messageType);
-
-  if (smsGatewayConfig.balanceCredits < smsCount) {
-    return sendError(res, 402, '1007', 'Balance Insufficient (Code 1007: Please recharge your msg.mram.com.bd account)');
-  }
-
-  // Generate shoot ID
-  const shootId = `MRAM-${new Date().toISOString().replace(/[-:T]/g, '').slice(0, 8)}-${Math.floor(10000 + Math.random() * 90000)}`;
-
-  const serverIp = await getServerOutgoingIp();
-
-  // If live API key is provided, execute real GET/POST to msg.mram.com.bd
-  let gatewayResponse = 'SMS Submitted Successfully';
-  if (smsGatewayConfig.apiKey && !smsGatewayConfig.apiKey.startsWith('mram_live_sec_')) {
-    try {
-      const url = `https://msg.mram.com.bd/smsapi?api_key=${encodeURIComponent(smsGatewayConfig.apiKey.trim())}&type=${encodeURIComponent(messageType)}&contacts=${encodeURIComponent(bdContacts)}&senderid=${encodeURIComponent((senderId || '').trim())}&msg=${encodeURIComponent(messageContent)}&label=${encodeURIComponent(label)}`;
-      const liveRes = await fetch(url);
-      gatewayResponse = (await liveRes.text()).trim();
-    } catch (apiErr: any) {
-      console.warn('[msg.mram.com.bd] API fetch notice:', apiErr.message);
-      gatewayResponse = `Connection Error: ${apiErr.message}`;
-    }
-  }
-
-  // Check if gatewayResponse is a recognized msg.mram.com.bd error code
-  const matchedError = MRAM_ERROR_CODES[gatewayResponse];
-  if (matchedError) {
-    // Gateway rejected the request! Do NOT deduct credits.
-    const errorLog: SmsLogRecord = {
-      id: `sms-log-${Date.now()}`,
-      recipientPhone: cleanPhone.startsWith('+') ? cleanPhone : `+88${cleanPhone.replace(/^88/, '')}`,
-      recipientName: recipientName || 'Direct Recipient',
-      messageContent,
-      messageType,
-      label,
-      senderId: (senderId || '').trim(),
-      shootId,
-      status: 'failed',
-      errorCode: gatewayResponse,
-      errorMessage: `${matchedError.title}: ${matchedError.desc}`,
-      charsCount,
-      smsCount,
-      costBDT: 0,
-      sentAt: new Date().toISOString(),
-      triggerEvent,
-    };
-
-    smsLogs.unshift(errorLog);
-    logAuditEvent('INTEGRATION_SMS_FAILED', 'integration', shootId, `Failed to dispatch SMS via msg.mram.com.bd. Error ${gatewayResponse} (${matchedError.title})`);
-
-    return sendSuccess(res, {
-      success: false,
-      errorCode: gatewayResponse,
-      errorTitle: matchedError.title,
-      errorMessage: matchedError.desc,
-      fixInstruction: matchedError.fix + (gatewayResponse === '1016' ? serverIp : ''),
-      serverIp,
-      shootId,
-      smsCount,
-      charsCount,
-      costBDT: 0,
-      remainingCredits: smsGatewayConfig.balanceCredits,
-      remainingBDT: smsGatewayConfig.balanceBDT,
-      gatewayResponse,
-      log: errorLog,
-    }, {}, 200);
-  }
-
-  // Successful submission: Deduct balance
-  smsGatewayConfig.balanceCredits = Math.max(0, smsGatewayConfig.balanceCredits - smsCount);
-  smsGatewayConfig.balanceBDT = Number((smsGatewayConfig.balanceCredits * 0.35).toFixed(2));
-
-  const newLog: SmsLogRecord = {
-    id: `sms-log-${Date.now()}`,
-    recipientPhone: cleanPhone.startsWith('+') ? cleanPhone : `+88${cleanPhone.replace(/^88/, '')}`,
-    recipientName: recipientName || 'Direct Recipient',
+  const dispatched = await dispatchPreviewSms({
+    recipientPhone: effectivePhone,
     messageContent,
     messageType,
     label,
-    senderId: (senderId || '').trim(),
-    shootId,
-    status: 'delivered',
-    charsCount,
-    smsCount,
-    costBDT,
-    sentAt: new Date().toISOString(),
+    senderId,
+    recipientName,
     triggerEvent,
-  };
+  });
 
-  smsLogs.unshift(newLog);
+  if (dispatched.statusCode >= 400) {
+    return sendError(
+      res,
+      dispatched.statusCode,
+      String(dispatched.body.errorCode || 'SMS_DISPATCH_FAILED'),
+      String(dispatched.body.errorMessage || 'Failed to send SMS')
+    );
+  }
 
-  logAuditEvent('INTEGRATION_SMS_SENT', 'integration', shootId, `Dispatched SMS to ${bdContacts} via msg.mram.com.bd (Shoot ID: ${shootId}, Parts: ${smsCount})`);
-
-  return sendSuccess(res, {
-    success: true,
-    shootId,
-    smsCount,
-    charsCount,
-    costBDT,
-    remainingCredits: smsGatewayConfig.balanceCredits,
-    remainingBDT: smsGatewayConfig.balanceBDT,
-    gatewayResponse,
-    serverIp,
-    log: newLog,
-  }, {}, 201);
+  return sendSuccess(res, dispatched.body, {}, dispatched.statusCode);
 });
 
 app.get('/api/v1/integration/sms/logs', (_req, res) => {
