@@ -51,6 +51,7 @@ import type {
   BackupRecord,
   ActiveSessionRecord,
   RxProtocol,
+  ClinicalDeskPresets,
   StoreItem,
   StoreItemCategory,
   StoreItemUnit,
@@ -61,6 +62,8 @@ import type {
   StoreLedgerSummary,
   ReceptionQueueItem,
   ReceptionQueueStatus,
+  ClinicPolicySummary,
+  SystemHealthStatus,
 } from '../types/index.ts';
 import type {
   ReferrerDto,
@@ -253,15 +256,41 @@ export const api = {
       identifier: string,
       password: string
     ): Promise<{
+      requires2FA?: boolean;
+      challengeId?: string;
+      maskedPhone?: string;
+      expiresInMinutes?: number;
+      previewOtp?: string;
+      user?: User;
+      mustChangePassword?: boolean;
+    }> => {
+      const res = await request<{
+        requires2FA?: boolean;
+        challengeId?: string;
+        maskedPhone?: string;
+        expiresInMinutes?: number;
+        previewOtp?: string;
+        user?: User;
+        mustChangePassword?: boolean;
+      }>('/api/v1/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({ identifier, password }),
+      });
+      return res.data;
+    },
+    verify2FA: async (
+      challengeId: string,
+      otpCode: string
+    ): Promise<{
       user: User;
       mustChangePassword?: boolean;
     }> => {
       const res = await request<{
         user: User;
         mustChangePassword?: boolean;
-      }>('/api/v1/auth/login', {
+      }>('/api/v1/auth/verify-2fa', {
         method: 'POST',
-        body: JSON.stringify({ identifier, password }),
+        body: JSON.stringify({ challengeId, otpCode }),
       });
       return res.data;
     },
@@ -281,17 +310,22 @@ export const api = {
   files: {
     uploadMultipart: async (
       file: File,
-      category = 'general'
+      category = 'general',
+      patientId?: string
     ): Promise<{
+      fileAssetId?: string;
       storagePath: string;
       fileUrl: string;
       fileFormat: 'PNG' | 'JPG' | 'PDF';
       fileSize: string;
+      sizeBytes?: number;
+      originalName?: string;
     }> => {
       const csrf = await getCsrfToken();
       const form = new FormData();
       form.append('file', file);
       form.append('category', category);
+      if (patientId) form.append('patientId', patientId);
       const res = await fetch('/api/v1/files/upload', {
         method: 'POST',
         credentials: 'include',
@@ -300,7 +334,10 @@ export const api = {
       });
       const json = await res.json();
       if (!res.ok) {
-        throw new ApiClientError(res.status, json.error || { code: 'UPLOAD_FAILED', message: 'Upload failed', requestId: 'unknown' });
+        throw new ApiClientError(
+          res.status,
+          json.error || { code: 'UPLOAD_FAILED', message: 'Upload failed', requestId: 'unknown' }
+        );
       }
       return json.data;
     },
@@ -470,7 +507,7 @@ export const api = {
         service_category: data.serviceCategory || 'Consultation',
         appointment_date: data.appointmentDate,
         start_time: data.appointmentTime,
-        duration_minutes: data.durationMinutes || 30,
+        ...(data.durationMinutes ? { duration_minutes: data.durationMinutes } : {}),
         appointment_type: 'consultation',
         notes: data.notes || null,
         call_reference: data.callReference || data.bookingMethod || null,
@@ -492,18 +529,21 @@ export const api = {
     getAvailability: async (
       providerId: string,
       date: string,
-      duration = 30
+      duration?: number
     ): Promise<{
       providerId: string;
       providerName: string;
       date: string;
+      blockedByPolicy?: boolean;
+      blockReason?: string;
+      schedulingRules?: ClinicSchedulingSettings;
       slots: Array<{ time: string; endTime?: string; available: boolean; reason?: string }>;
     }> => {
       const query = new URLSearchParams({
         providerId,
         date,
-        duration: String(duration),
       });
+      if (duration && duration > 0) query.set('duration', String(duration));
       const res = await request<any>(`/api/v1/appointments/availability?${query.toString()}`);
       return res.data || res;
     },
@@ -679,20 +719,65 @@ export const api = {
     },
   },
 
+  clinicalPresets: {
+    get: async (): Promise<ClinicalDeskPresets> => {
+      const res = await request<ClinicalDeskPresets>('/api/v1/clinical-presets');
+      return res.data;
+    },
+    update: async (data: Partial<ClinicalDeskPresets>): Promise<ClinicalDeskPresets> => {
+      const res = await request<ClinicalDeskPresets>('/api/v1/clinical-presets', {
+        method: 'PUT',
+        body: JSON.stringify(data),
+      });
+      return res.data;
+    },
+  },
+
   medicalDocuments: {
-    list: async (params?: { patientId?: string; type?: string }): Promise<MedicalAttachment[]> => {
+    list: async (params?: {
+      patientId?: string;
+      type?: string;
+      category?: string;
+      branchId?: string;
+    }): Promise<MedicalAttachment[]> => {
       const query = new URLSearchParams();
       if (params?.patientId) query.set('patientId', params.patientId);
       if (params?.type) query.set('type', params.type);
+      if (params?.category) query.set('category', params.category);
+      if (params?.branchId) query.set('branchId', params.branchId);
       const url = `/api/v1/medical-documents${query.toString() ? `?${query.toString()}` : ''}`;
       const res = await request<MedicalAttachment[]>(url);
       return res.data;
     },
-    create: async (data: Partial<MedicalAttachment>): Promise<MedicalAttachment> => {
+    create: async (
+      data: Partial<MedicalAttachment> & { signatureDataUrl?: string }
+    ): Promise<MedicalAttachment> => {
       const res = await request<MedicalAttachment>('/api/v1/medical-documents', {
         method: 'POST',
         body: JSON.stringify(data),
       });
+      return res.data;
+    },
+    update: async (
+      id: string,
+      data: Omit<Partial<MedicalAttachment>, 'sessionNumber' | 'photoType' | 'clinicalNotes'> & {
+        sessionNumber?: number | null;
+        photoType?: MedicalAttachment['photoType'] | null;
+        clinicalNotes?: string | null;
+        signatureDataUrl?: string;
+      }
+    ): Promise<MedicalAttachment> => {
+      const res = await request<MedicalAttachment>(`/api/v1/medical-documents/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify(data),
+      });
+      return res.data;
+    },
+    remove: async (id: string): Promise<{ deleted: boolean; id: string }> => {
+      const res = await request<{ deleted: boolean; id: string }>(
+        `/api/v1/medical-documents/${encodeURIComponent(id)}`,
+        { method: 'DELETE' }
+      );
       return res.data;
     },
   },
@@ -1157,6 +1242,15 @@ export const api = {
       });
       return res.data;
     },
+    deleteSupplier: async (id: string): Promise<{ deleted: boolean; id: string }> => {
+      const res = await request<{ deleted: boolean; id: string }>(
+        `/api/v1/inventory/suppliers/${encodeURIComponent(id)}`,
+        {
+          method: 'DELETE',
+        }
+      );
+      return res.data;
+    },
     listSupplierPayments: async (supplierId?: string): Promise<SupplierPayment[]> => {
       const url = supplierId
         ? `/api/v1/inventory/supplier-payments?supplierId=${encodeURIComponent(supplierId)}`
@@ -1468,6 +1562,7 @@ export const api = {
         senderId?: string;
         recipientName?: string;
         triggerEvent?: string;
+        callTaskId?: string;
       }): Promise<{
         success: boolean;
         shootId: string;
@@ -1694,6 +1789,14 @@ export const api = {
     },
     getSecurity: async (): Promise<ClinicSecuritySettings> => {
       const res = await request<ClinicSecuritySettings>('/api/v1/settings/security');
+      return res.data;
+    },
+    getPolicySummary: async (): Promise<ClinicPolicySummary> => {
+      const res = await request<ClinicPolicySummary>('/api/v1/settings/policy-summary');
+      return res.data;
+    },
+    getSystemHealth: async (): Promise<SystemHealthStatus> => {
+      const res = await request<SystemHealthStatus>('/api/v1/settings/system-health');
       return res.data;
     },
     updateSecurity: async (data: Partial<ClinicSecuritySettings>): Promise<ClinicSecuritySettings> => {

@@ -62,7 +62,8 @@ export const PatientHistoryDrawer: React.FC<PatientHistoryDrawerProps> = ({
   const [photoTitle, setPhotoTitle] = useState('');
   const [photoProcedure, setPhotoProcedure] = useState('HydraFacial MD with GlySal Peel');
   const [photoType, setPhotoType] = useState<'before' | 'after' | 'during'>('before');
-  const [photoDataUrl, setPhotoDataUrl] = useState('');
+  const [photoFile, setPhotoFile] = useState<File | null>(null);
+  const [photoPreviewUrl, setPhotoPreviewUrl] = useState('');
   const [photoNotes, setPhotoNotes] = useState('');
   const [isUploading, setIsUploading] = useState(false);
 
@@ -81,6 +82,12 @@ export const PatientHistoryDrawer: React.FC<PatientHistoryDrawerProps> = ({
     }
   }, [documents, selectedPhotoDoc]);
 
+  useEffect(() => {
+    return () => {
+      if (photoPreviewUrl.startsWith('blob:')) URL.revokeObjectURL(photoPreviewUrl);
+    };
+  }, [photoPreviewUrl]);
+
   if (!isOpen || !patient) return null;
 
   const photoDocs = documents.filter(
@@ -93,23 +100,43 @@ export const PatientHistoryDrawer: React.FC<PatientHistoryDrawerProps> = ({
   const handleFilePick = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (file.size > 15 * 1024 * 1024) {
+      addToast({
+        type: 'warning',
+        title: 'File Too Large',
+        description: 'Maximum clinical photo size is 15 MB.',
+      });
+      return;
+    }
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
+      addToast({
+        type: 'warning',
+        title: 'Unsupported Format',
+        description: 'Please select a PNG, JPG, or WEBP image.',
+      });
+      return;
+    }
     if (!photoTitle.trim()) {
       setPhotoTitle(`${photoProcedure} — ${photoType.toUpperCase()} Photo`);
     }
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setPhotoDataUrl(reader.result);
-      }
-    };
-    reader.readAsDataURL(file);
+    setPhotoFile(file);
+    setPhotoPreviewUrl(URL.createObjectURL(file));
   };
 
   const handleUploadPhoto = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!photoTitle.trim()) return;
+    if (!photoFile) {
+      addToast({
+        type: 'warning',
+        title: 'Image File Required',
+        description: 'Please choose a PNG, JPG, or WEBP clinical photo before saving.',
+      });
+      return;
+    }
     setIsUploading(true);
     try {
+      const uploaded = await api.files.uploadMultipart(photoFile, 'Before-After Photos', patient.id);
       const created = await api.medicalDocuments.create({
         patientId: patient.id,
         title: photoTitle.trim(),
@@ -117,19 +144,20 @@ export const PatientHistoryDrawer: React.FC<PatientHistoryDrawerProps> = ({
         category: 'Before-After Photos',
         procedureName: photoProcedure,
         photoType,
-        fileUrl: photoDataUrl || `/assets/clinical/${photoType}_${Date.now()}.png`,
-        thumbnailUrl: photoDataUrl || undefined,
-        fileFormat: 'PNG',
-        fileSize: '1.8 MB',
+        storagePath: uploaded.storagePath,
+        fileFormat: uploaded.fileFormat,
+        fileSize: uploaded.fileSize,
         clinicalNotes: photoNotes.trim() || undefined,
         signedByPatient: true,
+        isConfidential: true,
       });
       onDocumentAdded(created);
       setSelectedPhotoDoc(created);
       setIsUploadOpen(false);
       setPhotoTitle('');
       setPhotoNotes('');
-      setPhotoDataUrl('');
+      setPhotoFile(null);
+      setPhotoPreviewUrl('');
       addToast({
         type: 'success',
         title: 'Clinical Photo Saved',
@@ -431,14 +459,22 @@ export const PatientHistoryDrawer: React.FC<PatientHistoryDrawerProps> = ({
 
                   <div>
                     <label className="block font-semibold text-slate-700 mb-1">
-                      Attach Image File (Optional)
+                      Attach Image File (PNG / JPG / WEBP) *
                     </label>
                     <input
                       type="file"
-                      accept="image/*"
+                      required
+                      accept="image/png,image/jpeg,image/webp"
                       onChange={handleFilePick}
                       className="w-full text-xs text-slate-600 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-white file:text-slate-700 hover:file:bg-slate-100"
                     />
+                    {photoPreviewUrl && (
+                      <img
+                        src={photoPreviewUrl}
+                        alt="Selected clinical photo preview"
+                        className="mt-2 h-20 rounded-lg object-cover border border-slate-200"
+                      />
+                    )}
                   </div>
 
                   <div>
@@ -499,10 +535,16 @@ export const PatientHistoryDrawer: React.FC<PatientHistoryDrawerProps> = ({
                           className="absolute inset-y-0 left-0 overflow-hidden border-r-2 border-white/90"
                         >
                           <img
-                            src={selectedPhotoDoc.thumbnailUrl || selectedPhotoDoc.fileUrl}
+                            src={
+                              selectedPhotoDoc.beforeFileUrl ||
+                              photoDocs.find((p) => p.photoType === 'before' && p.id !== selectedPhotoDoc.id)
+                                ?.fileUrl ||
+                              selectedPhotoDoc.thumbnailUrl ||
+                              selectedPhotoDoc.fileUrl
+                            }
                             alt={`${selectedPhotoDoc.title} baseline comparison`}
                             referrerPolicy="no-referrer"
-                            className="w-full h-full object-cover brightness-90 contrast-110 saturate-75"
+                            className="w-full h-full object-cover"
                             style={{ maxWidth: 'none', width: '600px' }}
                           />
                         </div>

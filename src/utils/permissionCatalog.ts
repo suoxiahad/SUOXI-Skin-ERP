@@ -72,6 +72,7 @@ export const PERMISSION_CATALOG: PermissionModuleGroup[] = [
       { key: 'rx_protocols:create', label: 'Create, Edit & Delete Rx Protocols' },
       { key: 'files:read', label: 'View Medical Photos & Consent Forms' },
       { key: 'files:upload', label: 'Upload Clinical Photos & Documents' },
+      { key: 'files:delete', label: 'Archive / Delete Clinical Photos & Documents' },
     ],
   },
   {

@@ -41,6 +41,8 @@ import type {
   ClinicSecuritySettings,
   BackupRecord,
   ActiveSessionRecord,
+  SystemHealthStatus,
+  User,
 } from '../../../types/index.ts';
 
 export const SecuritySettingsView: React.FC = () => {
@@ -84,10 +86,15 @@ export const SecuritySettingsView: React.FC = () => {
   const [security, setSecurity] = useState<ClinicSecuritySettings | null>(null);
   const [backups, setBackups] = useState<BackupRecord[]>([]);
   const [sessions, setSessions] = useState<ActiveSessionRecord[]>([]);
+  const [systemHealth, setSystemHealth] = useState<SystemHealthStatus | null>(null);
+  const [isCheckingHealth, setIsCheckingHealth] = useState(false);
+  const [doctorBmdcStats, setDoctorBmdcStats] = useState<{ total: number; verified: number } | null>(null);
 
   // Modals & form state
   const [isBranchModalOpen, setIsBranchModalOpen] = useState(false);
   const [editingBranch, setEditingBranch] = useState<Branch | null>(null);
+  const [restoreTarget, setRestoreTarget] = useState<BackupRecord | null>(null);
+  const [isRestoringBackup, setIsRestoringBackup] = useState(false);
   const [branchFormData, setBranchFormData] = useState({
     id: '',
     name: '',
@@ -112,13 +119,15 @@ export const SecuritySettingsView: React.FC = () => {
   const fetchAllSettings = async () => {
     setIsLoading(true);
     try {
-      const [brList, gen, sched, sec, bkpList, sessList] = await Promise.all([
+      const [brList, gen, sched, sec, bkpList, sessList, healthRes, doctorsList] = await Promise.all([
         api.branches.list(),
         api.settings.getGeneral(),
         api.settings.getScheduling(),
         api.settings.getSecurity(),
         api.settings.listBackups(),
         api.settings.listSessions(),
+        api.settings.getSystemHealth().catch(() => null),
+        api.users.list({ role: 'doctor' }).catch(() => [] as User[]),
       ]);
       setBranches(brList);
       setGeneral(gen);
@@ -126,6 +135,11 @@ export const SecuritySettingsView: React.FC = () => {
       setSecurity(sec);
       setBackups(bkpList);
       setSessions(sessList);
+      setSystemHealth(healthRes);
+      setDoctorBmdcStats({
+        total: doctorsList.length,
+        verified: doctorsList.filter((d) => Boolean(d.bmdcRegNo && d.bmdcRegNo.trim())).length,
+      });
     } catch (err: any) {
       console.error('Failed to load system settings:', err);
       addToast({
@@ -138,9 +152,41 @@ export const SecuritySettingsView: React.FC = () => {
     }
   };
 
+  const handleRefreshHealth = async () => {
+    setIsCheckingHealth(true);
+    try {
+      const health = await api.settings.getSystemHealth();
+      setSystemHealth(health);
+      addToast({
+        type: 'success',
+        title: isBn ? 'হেলথ চেক সম্পন্ন' : 'Operational Health Updated',
+        description: `Checked at ${new Date(health.checkedAt).toLocaleTimeString()}`,
+      });
+    } catch (err: any) {
+      addToast({
+        type: 'error',
+        title: 'Health Check Failed',
+        description: err?.message || 'Unable to reach diagnostics endpoint',
+      });
+    } finally {
+      setIsCheckingHealth(false);
+    }
+  };
+
   useEffect(() => {
     fetchAllSettings();
   }, []);
+
+  useEffect(() => {
+    if (!restoreTarget) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !isRestoringBackup) {
+        setRestoreTarget(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [restoreTarget, isRestoringBackup]);
 
   // Handle Save General Settings
   const handleSaveGeneral = async (e: React.FormEvent) => {
@@ -357,26 +403,31 @@ export const SecuritySettingsView: React.FC = () => {
     }
   };
 
-  // Restore Backup Simulation
-  const handleRestoreBackup = async (b: BackupRecord) => {
-    const confirm = window.confirm(
-      `Are you sure you want to simulate restoring from snapshot: ${b.filename}?`
-    );
-    if (!confirm) return;
+  // Open Restore Confirmation Modal
+  const handleRestoreBackup = (b: BackupRecord) => {
+    setRestoreTarget(b);
+  };
 
+  const confirmRestoreBackup = async () => {
+    if (!restoreTarget) return;
+    setIsRestoringBackup(true);
     try {
-      const res = await api.settings.restoreBackup(b.id);
+      const res = await api.settings.restoreBackup(restoreTarget.id);
       addToast({
         type: 'success',
-        title: isBn ? 'রিস্টোর সফল' : 'Database Restored',
+        title: isBn ? 'রিস্টোর সফল' : 'Snapshot Restored',
         description: res.message,
       });
+      setRestoreTarget(null);
+      await fetchAllSettings();
     } catch (err: any) {
       addToast({
         type: 'error',
         title: isBn ? 'রিস্টোর ব্যর্থ' : 'Restore Failed',
         description: err.message,
       });
+    } finally {
+      setIsRestoringBackup(false);
     }
   };
 
@@ -941,8 +992,20 @@ export const SecuritySettingsView: React.FC = () => {
                     Enforces that clinical prescriptions cannot be finalized or exported without an authenticated BMDC Registration number assigned to the active doctor.
                   </p>
                 </div>
-                <span className="text-[10px] font-bold px-2 py-1 rounded-md bg-emerald-100 text-emerald-800 uppercase">
-                  Always Active
+                <span
+                  className={`text-[10px] font-bold px-2.5 py-1 rounded-md uppercase shrink-0 ${
+                    !doctorBmdcStats
+                      ? 'bg-slate-100 text-slate-600'
+                      : doctorBmdcStats.total > 0 && doctorBmdcStats.verified === doctorBmdcStats.total
+                      ? 'bg-emerald-100 text-emerald-800'
+                      : doctorBmdcStats.verified > 0
+                      ? 'bg-amber-100 text-amber-800'
+                      : 'bg-rose-100 text-rose-800'
+                  }`}
+                >
+                  {!doctorBmdcStats
+                    ? 'Checking BMDC...'
+                    : `${doctorBmdcStats.verified}/${doctorBmdcStats.total} Doctors BMDC Verified`}
                 </span>
               </div>
             </div>
@@ -1419,40 +1482,129 @@ export const SecuritySettingsView: React.FC = () => {
 
           {/* System Environment Diagnostic Snapshot */}
           <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-2xs space-y-3">
-            <h3 className="text-sm font-bold text-slate-900 tracking-tight flex items-center gap-2">
-              <Server className="w-4 h-4 text-emerald-600" />
-              <span>System & Gateway Operational Health</span>
-            </h3>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900 tracking-tight flex items-center gap-2">
+                  <Server className="w-4 h-4 text-emerald-600" />
+                  <span>System & Gateway Operational Health</span>
+                </h3>
+                {systemHealth?.checkedAt && (
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    Live probe ({systemHealth.mode === 'postgresql' ? 'PostgreSQL Production' : 'Preview Runtime'}) • Last checked{' '}
+                    {new Date(systemHealth.checkedAt).toLocaleTimeString()}
+                  </p>
+                )}
+              </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+              <button
+                type="button"
+                onClick={handleRefreshHealth}
+                disabled={isCheckingHealth}
+                className="px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-semibold flex items-center gap-1.5 cursor-pointer self-start sm:self-auto"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isCheckingHealth ? 'animate-spin' : ''}`} />
+                <span>{isCheckingHealth ? 'Checking...' : 'Re-check Health'}</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
               <div className="p-3 bg-slate-50 rounded-lg border border-slate-200">
                 <span className="text-slate-400 block text-[11px]">CSRF Protection</span>
                 <span className="font-bold text-emerald-700 flex items-center gap-1 mt-0.5">
-                  <CheckCircle2 className="w-3.5 h-3.5" />
-                  <span>ACTIVE (Double-Token)</span>
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>{systemHealth?.csrfProtection.label || 'ACTIVE (Double-Token)'}</span>
                 </span>
               </div>
 
               <div className="p-3 bg-slate-50 rounded-lg border border-slate-200">
-                <span className="text-slate-400 block text-[11px]">SMS Gateway (msg.mram.bd)</span>
-                <span className="font-bold text-emerald-700 flex items-center gap-1 mt-0.5">
-                  <CheckCircle2 className="w-3.5 h-3.5" />
-                  <span>CONNECTED</span>
+                <span className="text-slate-400 block text-[11px]">Primary Database</span>
+                <span
+                  className={`font-bold flex items-center gap-1 mt-0.5 ${
+                    systemHealth?.database.status === 'error'
+                      ? 'text-rose-700'
+                      : systemHealth?.database.status === 'preview_memory'
+                      ? 'text-amber-700'
+                      : 'text-emerald-700'
+                  }`}
+                >
+                  {systemHealth?.database.status === 'error' ? (
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span>
+                    {systemHealth?.database.label || 'Checking...'}
+                    {typeof systemHealth?.database.latencyMs === 'number'
+                      ? ` (${systemHealth.database.latencyMs} ms)`
+                      : ''}
+                  </span>
                 </span>
               </div>
 
               <div className="p-3 bg-slate-50 rounded-lg border border-slate-200">
-                <span className="text-slate-400 block text-[11px]">cPanel SMTP Mailer</span>
-                <span className="font-bold text-emerald-700 flex items-center gap-1 mt-0.5">
-                  <CheckCircle2 className="w-3.5 h-3.5" />
-                  <span>SSL PORT 465 READY</span>
+                <span className="text-slate-400 block text-[11px]">Redis Cache & Sessions</span>
+                <span
+                  className={`font-bold flex items-center gap-1 mt-0.5 ${
+                    systemHealth?.redis.status === 'connected'
+                      ? 'text-emerald-700'
+                      : systemHealth?.redis.status === 'error'
+                      ? 'text-rose-700'
+                      : 'text-slate-600'
+                  }`}
+                >
+                  {systemHealth?.redis.status === 'error' ? (
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span>{systemHealth?.redis.label || 'Checking...'}</span>
+                </span>
+              </div>
+
+              <div className="p-3 bg-slate-50 rounded-lg border border-slate-200">
+                <span className="text-slate-400 block text-[11px]">
+                  SMS Gateway ({systemHealth?.smsGateway.provider || 'msg.mram.bd'})
+                </span>
+                <span
+                  className={`font-bold flex items-center gap-1 mt-0.5 ${
+                    systemHealth?.smsGateway.status === 'configured' ? 'text-emerald-700' : 'text-amber-700'
+                  }`}
+                >
+                  {systemHealth?.smsGateway.status === 'configured' ? (
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span>{systemHealth?.smsGateway.label || 'Checking...'}</span>
+                </span>
+              </div>
+
+              <div className="p-3 bg-slate-50 rounded-lg border border-slate-200">
+                <span className="text-slate-400 block text-[11px]">
+                  SMTP Mailer ({systemHealth?.smtpMailer.host || 'Not Configured'})
+                </span>
+                <span
+                  className={`font-bold flex items-center gap-1 mt-0.5 ${
+                    systemHealth?.smtpMailer.status === 'reachable'
+                      ? 'text-emerald-700'
+                      : systemHealth?.smtpMailer.status === 'unreachable'
+                      ? 'text-rose-700'
+                      : 'text-amber-700'
+                  }`}
+                >
+                  {systemHealth?.smtpMailer.status === 'reachable' ? (
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span>{systemHealth?.smtpMailer.label || 'Checking...'}</span>
                 </span>
               </div>
 
               <div className="p-3 bg-slate-50 rounded-lg border border-slate-200">
                 <span className="text-slate-400 block text-[11px]">Server Outbound IP</span>
                 <span className="font-bold text-slate-800 font-mono mt-0.5 block">
-                  34.34.254.57
+                  {systemHealth?.serverOutboundIp || 'Checking...'}
                 </span>
               </div>
             </div>
@@ -1645,6 +1797,91 @@ export const SecuritySettingsView: React.FC = () => {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+      {/* ========================================================================= */}
+      {/* MODAL: CONFIRM SNAPSHOT RESTORE                                           */}
+      {/* ========================================================================= */}
+      {restoreTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4"
+          onClick={() => !isRestoringBackup && setRestoreTarget(null)}
+        >
+          <div
+            className="bg-white rounded-2xl max-w-md w-full shadow-2xl border border-slate-200 overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between p-5 border-b border-slate-100 bg-amber-50/70">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-lg bg-amber-100 text-amber-700 flex items-center justify-center">
+                  <AlertTriangle className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-sm text-slate-900">Confirm Snapshot Restore</h3>
+                  <p className="text-[11px] text-slate-500">Disaster recovery rollback confirmation</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={isRestoringBackup}
+                onClick={() => setRestoreTarget(null)}
+                className="text-slate-400 hover:text-slate-600 cursor-pointer disabled:opacity-50"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="p-5 space-y-3 text-xs text-slate-700">
+              <p>
+                You are about to restore clinic records from snapshot{' '}
+                <span className="font-mono font-bold text-slate-900">{restoreTarget.filename}</span>.
+              </p>
+              <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 space-y-1 font-mono text-[11px]">
+                <div className="flex justify-between">
+                  <span className="text-slate-500">Records in snapshot:</span>
+                  <span className="font-bold text-slate-900">{restoreTarget.totalRecords.toLocaleString()}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-500">Created at:</span>
+                  <span className="text-slate-800">
+                    {new Date(restoreTarget.createdAt).toLocaleString('en-GB', {
+                      day: '2-digit',
+                      month: 'short',
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })}
+                  </span>
+                </div>
+              </div>
+              <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                Any changes recorded after this snapshot may be overwritten in preview mode or verified against the backup archive in PostgreSQL mode.
+              </p>
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 px-5 py-4 border-t border-slate-100 bg-slate-50/50">
+              <button
+                type="button"
+                disabled={isRestoringBackup}
+                onClick={() => setRestoreTarget(null)}
+                className="px-4 py-2 border border-slate-200 text-slate-600 rounded-xl hover:bg-slate-50 text-xs font-semibold cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isRestoringBackup}
+                onClick={confirmRestoreBackup}
+                className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold rounded-xl shadow-xs cursor-pointer flex items-center gap-1.5 disabled:opacity-60"
+              >
+                {isRestoringBackup ? (
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <RotateCcw className="w-3.5 h-3.5" />
+                )}
+                <span>{isRestoringBackup ? 'Restoring...' : 'Confirm Restore'}</span>
+              </button>
+            </div>
           </div>
         </div>
       )}

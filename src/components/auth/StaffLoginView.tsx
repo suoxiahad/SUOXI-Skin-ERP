@@ -36,6 +36,7 @@ const CLINIC_MODULES = [
 export const StaffLoginView: React.FC = () => {
   const {
     login,
+    verifyTwoFactor,
     mustChangePassword,
     clearMustChangePassword,
     currentUser,
@@ -46,6 +47,16 @@ export const StaffLoginView: React.FC = () => {
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [warningPopup, setWarningPopup] = useState<WarningPopupState | null>(null);
+
+  // Two-factor verification state
+  const [twoFactorChallenge, setTwoFactorChallenge] = useState<{
+    challengeId: string;
+    maskedPhone: string;
+    expiresInMinutes: number;
+    previewOtp?: string;
+  } | null>(null);
+  const [otpCode, setOtpCode] = useState('');
+  const [verifyingOtp, setVerifyingOtp] = useState(false);
 
   // First-login mandatory password rotation state
   const [newPassword, setNewPassword] = useState('');
@@ -103,6 +114,16 @@ export const StaffLoginView: React.FC = () => {
     setSubmitting(true);
     try {
       const res = await login(cleanId, password);
+      if (res?.requires2FA && res.challengeId) {
+        setTwoFactorChallenge({
+          challengeId: res.challengeId,
+          maskedPhone: res.maskedPhone || 'registered mobile',
+          expiresInMinutes: res.expiresInMinutes || 5,
+          previewOtp: res.previewOtp,
+        });
+        setOtpCode('');
+        return;
+      }
       if (!res?.mustChangePassword) {
         setPassword('');
       }
@@ -115,6 +136,32 @@ export const StaffLoginView: React.FC = () => {
       );
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleVerifyOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!twoFactorChallenge) return;
+    setWarningPopup(null);
+    const cleanedOtp = otpCode.replace(/\D/g, '').slice(0, 6);
+    if (cleanedOtp.length !== 6) {
+      showWarning('Invalid Code Format', 'Please enter the 6-digit verification code sent to your mobile.');
+      return;
+    }
+
+    setVerifyingOtp(true);
+    try {
+      const res = await verifyTwoFactor(twoFactorChallenge.challengeId, cleanedOtp);
+      setTwoFactorChallenge(null);
+      setOtpCode('');
+      if (!res?.mustChangePassword) {
+        setPassword('');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Verification failed.';
+      showWarning('2FA Verification Failed', msg);
+    } finally {
+      setVerifyingOtp(false);
     }
   };
 
@@ -497,6 +544,80 @@ export const StaffLoginView: React.FC = () => {
                   <span className="whitespace-nowrap shrink-0">
                     {updatingPwd ? 'Updating password...' : 'Save Password & Continue'}
                   </span>
+                </button>
+              </form>
+            </div>
+          ) : twoFactorChallenge ? (
+            /* -----------------------------------------------------------------
+               2FA SMS OTP VERIFICATION STEP
+               ----------------------------------------------------------------- */
+            <div>
+              <div className="mb-6">
+                <p className="text-[11px] font-bold uppercase tracking-wider text-[#0DA54F] mb-1.5">
+                  Two-Factor Security Verification
+                </p>
+                <h2 className="text-2xl font-bold tracking-tight text-slate-900">
+                  Enter 6-digit OTP
+                </h2>
+                <p className="mt-1.5 text-xs sm:text-sm text-slate-500 leading-relaxed">
+                  A one-time verification code was dispatched to <span className="font-semibold text-slate-700">{twoFactorChallenge.maskedPhone}</span>. Expires in {twoFactorChallenge.expiresInMinutes} min.
+                </p>
+                {twoFactorChallenge.previewOtp && (
+                  <div className="mt-3 px-3 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 flex items-center justify-between gap-2">
+                    <span>Preview Verification Code:</span>
+                    <span className="font-mono font-bold tracking-widest text-sm">{twoFactorChallenge.previewOtp}</span>
+                  </div>
+                )}
+              </div>
+
+              <form onSubmit={handleVerifyOtp} className="space-y-4">
+                <div>
+                  <label
+                    htmlFor="staff-2fa-otp"
+                    className="block text-xs font-semibold text-slate-700 mb-1.5"
+                  >
+                    6-Digit Verification Code
+                  </label>
+                  <div className="relative group">
+                    <ShieldCheck className="w-4 h-4 text-slate-400 group-focus-within:text-[#0DA54F] transition-colors duration-150 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      id="staff-2fa-otp"
+                      type="text"
+                      inputMode="numeric"
+                      autoComplete="one-time-code"
+                      maxLength={6}
+                      required
+                      autoFocus
+                      value={otpCode}
+                      onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                      placeholder="123456"
+                      className="w-full h-11 pl-10 pr-4 text-base font-mono font-bold tracking-[0.35em] bg-slate-50/60 focus:bg-white border border-slate-200 rounded-xl text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-4 focus:ring-[#0DA54F]/12 focus:border-[#0DA54F] transition-all duration-150"
+                    />
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={verifyingOtp}
+                  className="w-full h-11 px-5 rounded-xl bg-gradient-to-r from-[#0DA54F] to-[#087A3B] hover:from-[#0b9446] hover:to-[#076631] active:scale-[0.99] disabled:opacity-60 text-white text-sm font-semibold flex items-center justify-center gap-2 transition-all duration-150 shadow-md shadow-emerald-600/20 cursor-pointer"
+                >
+                  {verifyingOtp ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <CheckCircle2 className="w-4 h-4" />
+                  )}
+                  <span>{verifyingOtp ? 'Verifying OTP...' : 'Verify & Enter Workspace'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTwoFactorChallenge(null);
+                    setOtpCode('');
+                  }}
+                  className="w-full h-10 px-4 rounded-xl border border-slate-200 text-slate-600 hover:bg-slate-50 text-xs font-semibold transition-colors cursor-pointer"
+                >
+                  Back to Sign In
                 </button>
               </form>
             </div>

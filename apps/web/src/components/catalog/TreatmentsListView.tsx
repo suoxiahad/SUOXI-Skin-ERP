@@ -197,10 +197,16 @@ export const TreatmentsListView: React.FC<TreatmentsListViewProps> = ({
     onCloseAddTreatment?.();
   };
 
+  useEffect(() => {
+    if (isDrawerOpen && !editingTreatment && !formCategoryId && categories.length > 0) {
+      setFormCategoryId(categories[0].id);
+    }
+  }, [isDrawerOpen, editingTreatment, formCategoryId, categories]);
+
   const openAddDrawer = () => {
     setEditingTreatment(null);
     setFormCode('');
-    setFormCategoryId(categories[0]?.id || 'cat-facial');
+    setFormCategoryId(categories[0]?.id || '');
     setFormNameEn('');
     setFormNameBn('');
     setFormDescription('');
@@ -252,7 +258,7 @@ export const TreatmentsListView: React.FC<TreatmentsListViewProps> = ({
           return [...prev, newCat];
         });
 
-        setSelectedCategory(newCat.code);
+        setSelectedCategory(newCat.id);
         showToast('success', `Category "${newCat.name}" created successfully`);
         closeCategoryModal();
       }
@@ -347,6 +353,7 @@ export const TreatmentsListView: React.FC<TreatmentsListViewProps> = ({
         await catalogApi.createTreatment(createData);
         showToast('success', `Treatment "${formNameEn}" created successfully`);
       }
+      window.dispatchEvent(new CustomEvent('treatments-updated'));
       closeTreatmentDrawer();
       loadData();
     } catch (err: any) {
@@ -410,6 +417,7 @@ export const TreatmentsListView: React.FC<TreatmentsListViewProps> = ({
   const handleToggleTreatmentStatus = async (t: TreatmentServiceDto) => {
     try {
       await catalogApi.updateTreatment(t.id, { is_active: !t.is_active });
+      window.dispatchEvent(new CustomEvent('treatments-updated'));
       showToast('success', `"${t.name}" marked ${!t.is_active ? 'Active' : 'Inactive'}`);
       loadData();
     } catch (err: any) {
@@ -420,6 +428,7 @@ export const TreatmentsListView: React.FC<TreatmentsListViewProps> = ({
   const handleDeleteTreatment = async (id: string) => {
     try {
       await catalogApi.deleteTreatment(id);
+      window.dispatchEvent(new CustomEvent('treatments-updated'));
       setTreatments((prev) => prev.filter((t) => t.id !== id));
       setConfirmDeleteTreatmentId(null);
       showToast('success', 'Treatment service deleted');
@@ -1283,9 +1292,9 @@ export const TreatmentsListView: React.FC<TreatmentsListViewProps> = ({
           {categories.map((cat) => (
             <button
               key={cat.id}
-              onClick={() => setSelectedCategory(cat.code)}
+              onClick={() => setSelectedCategory(cat.id)}
               className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-all cursor-pointer ${
-                selectedCategory === cat.code
+                selectedCategory === cat.id
                   ? 'bg-[#0DA54F] text-white shadow-2xs'
                   : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
               }`}

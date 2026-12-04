@@ -41,6 +41,7 @@ export const StockOverviewView: React.FC = () => {
   const [adjustments, setAdjustments] = useState<StockAdjustment[]>([]);
   const [purchases, setPurchases] = useState<PurchaseOrder[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [allowDataExport, setAllowDataExport] = useState(true);
 
   // Filtering States
   const [dateFilter, setDateFilter] = useState<'today' | 'yesterday' | 'week' | 'month' | 'all' | 'custom'>('all');
@@ -86,6 +87,13 @@ export const StockOverviewView: React.FC = () => {
   useEffect(() => {
     void fetchStockData();
   }, [activeBranchId]);
+
+  useEffect(() => {
+    api.settings
+      .getPolicySummary()
+      .then((p) => setAllowDataExport(p.allowDataExport))
+      .catch(() => undefined);
+  }, []);
 
   const todayDhaka = getDhakaDateOffsetISO(0);
   const yesterdayDhaka = getDhakaDateOffsetISO(-1);
@@ -240,6 +248,14 @@ export const StockOverviewView: React.FC = () => {
   const formatNumber = (num: number) => Number(num).toLocaleString('en-US');
 
   const handleExportCSV = () => {
+    if (!allowDataExport) {
+      addToast({
+        type: 'error',
+        title: isBn ? 'এক্সপোর্ট নিষ্ক্রিয়' : 'Export Restricted',
+        description: 'Data export is disabled by clinic security policy.',
+      });
+      return;
+    }
     const headers = [
       'Product ID',
       'Product Name',
@@ -406,7 +422,13 @@ export const StockOverviewView: React.FC = () => {
 
           <button
             onClick={handleExportCSV}
-            className="px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold rounded-xl flex items-center gap-1.5 transition-colors cursor-pointer"
+            disabled={!allowDataExport}
+            className={`px-3.5 py-2 text-xs font-semibold rounded-xl flex items-center gap-1.5 transition-colors ${
+              allowDataExport
+                ? 'bg-slate-100 hover:bg-slate-200 text-slate-700 cursor-pointer'
+                : 'bg-slate-100 text-slate-400 cursor-not-allowed opacity-70'
+            }`}
+            title={allowDataExport ? 'Export CSV' : 'CSV export disabled by Clinic Security Policy'}
           >
             <Download className="w-4 h-4 text-slate-600" />
             <span>{isBn ? 'এক্সপোর্ট CSV' : 'Export CSV'}</span>

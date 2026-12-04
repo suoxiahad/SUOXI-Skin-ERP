@@ -26,8 +26,120 @@ import {
   recordPersistentLoginFailure,
 } from '../repositories/pgSecurityStoreRepo.ts';
 
+import { maskPhoneNumber } from '../utils/policyHelpers.ts';
+
 export const SESSION_COOKIE_NAME = 'suoxi_sid';
 const REDIS_SESSION_PREFIX = 'suoxi:sess:';
+const REDIS_2FA_PREFIX = 'suoxi:2fa:';
+
+let passwordChangedColEnsured = false;
+
+export async function ensureUsersPasswordChangedAtColumn(): Promise<void> {
+  if (passwordChangedColEnsured || !isPostgresConfigured()) return;
+  try {
+    await pgQuery(`ALTER TABLE users ADD COLUMN IF NOT EXISTS password_changed_at TIMESTAMPTZ DEFAULT NOW()`);
+    passwordChangedColEnsured = true;
+  } catch (err) {
+    console.warn('[SUOXI Auth] ensureUsersPasswordChangedAtColumn notice:', err instanceof Error ? err.message : err);
+  }
+}
+
+interface SecurityPolicySnapshot {
+  sessionTimeoutMinutes: number;
+  twoFactorEnforced: boolean;
+  passwordExpiryDays: number;
+  minPasswordLength: number;
+  requireSpecialCharacter: boolean;
+}
+
+async function getSecurityPolicySnapshot(): Promise<SecurityPolicySnapshot> {
+  try {
+    const res = await pgQuery<{ value: Partial<SecurityPolicySnapshot> }>(
+      `SELECT value FROM clinic_settings WHERE setting_key = 'security'`
+    );
+    const val = res.rows[0]?.value || {};
+    return {
+      sessionTimeoutMinutes: Math.min(Math.max(Number(val.sessionTimeoutMinutes || 60), 15), 24 * 60),
+      twoFactorEnforced: Boolean(val.twoFactorEnforced),
+      passwordExpiryDays: Math.max(0, Number(val.passwordExpiryDays ?? 90)),
+      minPasswordLength: Math.max(6, Number(val.minPasswordLength ?? 8)),
+      requireSpecialCharacter: val.requireSpecialCharacter !== undefined ? Boolean(val.requireSpecialCharacter) : true,
+    };
+  } catch {
+    return {
+      sessionTimeoutMinutes: 60,
+      twoFactorEnforced: false,
+      passwordExpiryDays: 90,
+      minPasswordLength: 8,
+      requireSpecialCharacter: true,
+    };
+  }
+}
+
+interface StoredTwoFactorChallenge {
+  challengeId: string;
+  userId: string;
+  otpHash: string;
+  mustChangePassword: boolean;
+  attempts: number;
+  expiresAt: number;
+  ipAddress: string;
+  deviceInfo: string;
+}
+
+const inMemory2FAChallenges = new Map<string, StoredTwoFactorChallenge>();
+
+function hashOtp(otp: string): string {
+  return crypto.createHash('sha256').update(otp).digest('hex');
+}
+
+function timingSafeHexEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+async function saveTwoFactorChallenge(challenge: StoredTwoFactorChallenge): Promise<void> {
+  const ttlSeconds = Math.max(30, Math.ceil((challenge.expiresAt - Date.now()) / 1000));
+  const redis = getRedisClient();
+  if (redis) {
+    try {
+      await redis.set(`${REDIS_2FA_PREFIX}${challenge.challengeId}`, JSON.stringify(challenge), 'EX', ttlSeconds);
+      return;
+    } catch {
+      // Fallback to in-memory store
+    }
+  }
+  inMemory2FAChallenges.set(challenge.challengeId, challenge);
+}
+
+async function loadTwoFactorChallenge(challengeId: string): Promise<StoredTwoFactorChallenge | null> {
+  const redis = getRedisClient();
+  if (redis) {
+    try {
+      const raw = await redis.get(`${REDIS_2FA_PREFIX}${challengeId}`);
+      if (raw) {
+        return JSON.parse(raw) as StoredTwoFactorChallenge;
+      }
+    } catch {
+      // Fallback
+    }
+  }
+  return inMemory2FAChallenges.get(challengeId) || null;
+}
+
+async function deleteTwoFactorChallenge(challengeId: string): Promise<void> {
+  inMemory2FAChallenges.delete(challengeId);
+  const redis = getRedisClient();
+  if (redis) {
+    try {
+      await redis.del(`${REDIS_2FA_PREFIX}${challengeId}`);
+    } catch {
+      // ignore
+    }
+  }
+}
 
 export interface AuthenticatedSession {
   sessionId: string;
@@ -35,6 +147,18 @@ export interface AuthenticatedSession {
   mustChangePassword: boolean;
   expiresAt: string;
 }
+
+export interface TwoFactorChallengeResponse {
+  requires2FA: true;
+  challengeId: string;
+  maskedPhone: string;
+  expiresInMinutes: number;
+  previewOtp?: string;
+}
+
+export type LoginFlowResult =
+  | ({ requires2FA: false } & AuthenticatedSession)
+  | TwoFactorChallengeResponse;
 
 export interface AuthedRequest extends Request {
   authUser?: User;
@@ -110,15 +234,8 @@ export function clearSessionCookie(res: Response): void {
 }
 
 async function getSessionTimeoutSeconds(): Promise<number> {
-  try {
-    const res = await pgQuery<{ value: { sessionTimeoutMinutes?: number } }>(
-      `SELECT value FROM clinic_settings WHERE setting_key = 'security'`
-    );
-    const mins = Number(res.rows[0]?.value?.sessionTimeoutMinutes || 60);
-    return Math.min(Math.max(mins, 15), 24 * 60) * 60;
-  } catch {
-    return 60 * 60;
-  }
+  const policy = await getSecurityPolicySnapshot();
+  return policy.sessionTimeoutMinutes * 60;
 }
 
 function mapPgUserToSessionUser(row: Record<string, unknown>): User {
@@ -155,13 +272,75 @@ async function clearLoginFailures(key: string): Promise<void> {
   await clearPersistentLoginFailures(key);
 }
 
+async function establishAuthenticatedSession(params: {
+  user: User;
+  mustChangePassword: boolean;
+  ipAddress: string;
+  deviceInfo: string;
+  req: Request;
+  res: Response;
+}): Promise<AuthenticatedSession> {
+  const ttlSeconds = await getSessionTimeoutSeconds();
+  const sessionId = crypto.randomBytes(32).toString('hex');
+  const expiresAt = new Date(Date.now() + ttlSeconds * 1000).toISOString();
+
+  const sessionPayload: AuthenticatedSession = {
+    sessionId,
+    user: params.user,
+    mustChangePassword: params.mustChangePassword,
+    expiresAt,
+  };
+
+  await pgQuery(
+    `
+    INSERT INTO active_sessions (
+      id, user_id, user_name, role, ip_address, device_info,
+      login_time, last_active_time, expires_at, revoked_at
+    )
+    VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW(), $7::timestamptz, NULL)
+    `,
+    [sessionId, params.user.id, params.user.name, params.user.role, params.ipAddress, params.deviceInfo, expiresAt]
+  );
+
+  await pgQuery('UPDATE users SET last_login_at = NOW(), updated_at = NOW() WHERE id = $1', [params.user.id]);
+
+  const redis = getRedisClient();
+  if (redis) {
+    try {
+      await redis.set(
+        `${REDIS_SESSION_PREFIX}${sessionId}`,
+        JSON.stringify(sessionPayload),
+        'EX',
+        ttlSeconds
+      );
+    } catch (err) {
+      console.warn('[SUOXI Auth] Redis session write fallback:', err instanceof Error ? err.message : err);
+    }
+  }
+
+  setSessionCookie(params.res, sessionId, ttlSeconds, params.req);
+
+  await pgLogSecurityEvent(
+    params.user,
+    'LOGIN',
+    `Authenticated session established for ${params.user.email} (${params.user.role})`,
+    'success',
+    params.ipAddress,
+    params.deviceInfo
+  );
+
+  return sessionPayload;
+}
+
 export async function loginWithPassword(params: {
   identifier?: string;
   email?: string;
   password: string;
   req: Request;
   res: Response;
-}): Promise<AuthenticatedSession> {
+}): Promise<LoginFlowResult> {
+  await ensureUsersPasswordChangedAtColumn();
+
   const rawIdentifier = (params.identifier ?? params.email ?? '').trim();
   const normalizedUpper = rawIdentifier.toUpperCase();
   const normalizedLower = rawIdentifier.toLowerCase();
@@ -238,58 +417,146 @@ export async function loginWithPassword(params: {
 
   await clearLoginFailures(rateKey);
 
-  const ttlSeconds = await getSessionTimeoutSeconds();
-  const sessionId = crypto.randomBytes(32).toString('hex');
-  const expiresAt = new Date(Date.now() + ttlSeconds * 1000).toISOString();
+  const securityPolicy = await getSecurityPolicySnapshot();
+  const pwdDays = Number(securityPolicy.passwordExpiryDays || 0);
+  const changedAtRaw = row.password_changed_at || row.created_at;
+  const changedAtMs = changedAtRaw ? new Date(String(changedAtRaw)).getTime() : Date.now();
+  const isExpired = pwdDays > 0 && Number.isFinite(changedAtMs) && Date.now() - changedAtMs > pwdDays * 86_400_000;
+  const mustChangePassword = Boolean(row.must_change_password) || isExpired;
 
-  const sessionPayload: AuthenticatedSession = {
-    sessionId,
-    user,
-    mustChangePassword: Boolean(row.must_change_password),
-    expiresAt,
-  };
+  if (securityPolicy.twoFactorEnforced) {
+    const otpCode = String(crypto.randomInt(100000, 999999));
+    const challengeId = `2fa-${Date.now()}-${crypto.randomBytes(12).toString('hex')}`;
+    const expiresInMinutes = 5;
+    await saveTwoFactorChallenge({
+      challengeId,
+      userId: user.id,
+      otpHash: hashOtp(otpCode),
+      mustChangePassword,
+      attempts: 0,
+      expiresAt: Date.now() + expiresInMinutes * 60_000,
+      ipAddress,
+      deviceInfo,
+    });
 
-  // 1. Persist in PostgreSQL active_sessions
-  await pgQuery(
-    `
-    INSERT INTO active_sessions (
-      id, user_id, user_name, role, ip_address, device_info,
-      login_time, last_active_time, expires_at, revoked_at
-    )
-    VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW(), $7::timestamptz, NULL)
-    `,
-    [sessionId, user.id, user.name, user.role, ipAddress, deviceInfo, expiresAt]
-  );
-
-  await pgQuery('UPDATE users SET last_login_at = NOW(), updated_at = NOW() WHERE id = $1', [user.id]);
-
-  // 2. Store in Redis for sub-millisecond verification & instant revocation
-  const redis = getRedisClient();
-  if (redis) {
-    try {
-      await redis.set(
-        `${REDIS_SESSION_PREFIX}${sessionId}`,
-        JSON.stringify(sessionPayload),
-        'EX',
-        ttlSeconds
-      );
-    } catch (err) {
-      console.warn('[SUOXI Auth] Redis session write fallback:', err instanceof Error ? err.message : err);
+    if (user.phone) {
+      const notifId = `notif-2fa-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+      await pgQuery(
+        `
+        INSERT INTO notifications (
+          id, branch_id, channel, event_type, recipient_name, recipient_contact,
+          message_body, status, scheduled_at, payload, created_at
+        )
+        VALUES ($1, $2, 'sms', 'staff_2fa_otp', $3, $4, $5, 'queued', NOW(), $6::jsonb, NOW())
+        `,
+        [
+          notifId,
+          user.branchId || null,
+          user.name,
+          user.phone,
+          `SUOXI Clinic Login OTP: ${otpCode}. Valid for ${expiresInMinutes} minutes. Do not share.`,
+          JSON.stringify({ userId: user.id, challengeId }),
+        ]
+      ).catch(() => {});
     }
+
+    await pgLogSecurityEvent(
+      user,
+      'LOGIN',
+      `Issued 2FA OTP challenge for ${user.email}`,
+      'success',
+      ipAddress,
+      deviceInfo
+    );
+
+    return {
+      requires2FA: true,
+      challengeId,
+      maskedPhone: maskPhoneNumber(user.phone) || 'registered mobile',
+      expiresInMinutes,
+      ...(process.env.NODE_ENV !== 'production' ? { previewOtp: otpCode } : {}),
+    };
   }
 
-  setSessionCookie(params.res, sessionId, ttlSeconds, params.req);
-
-  await pgLogSecurityEvent(
+  const session = await establishAuthenticatedSession({
     user,
-    'LOGIN',
-    `Authenticated session established for ${user.email} (${user.role})`,
-    'success',
+    mustChangePassword,
     ipAddress,
-    deviceInfo
-  );
+    deviceInfo,
+    req: params.req,
+    res: params.res,
+  });
 
-  return sessionPayload;
+  return {
+    requires2FA: false,
+    ...session,
+  };
+}
+
+export async function verifyTwoFactorLogin(params: {
+  challengeId: string;
+  otpCode: string;
+  req: Request;
+  res: Response;
+}): Promise<AuthenticatedSession> {
+  const challenge = await loadTwoFactorChallenge(params.challengeId);
+  if (!challenge || challenge.expiresAt <= Date.now()) {
+    if (challenge) await deleteTwoFactorChallenge(params.challengeId);
+    const err = new Error('Verification code expired or invalid. Please sign in again.') as Error & {
+      statusCode?: number;
+      code?: string;
+    };
+    err.statusCode = 401;
+    err.code = '2FA_EXPIRED';
+    throw err;
+  }
+
+  if (challenge.attempts >= 5) {
+    await deleteTwoFactorChallenge(params.challengeId);
+    const err = new Error('Too many invalid verification attempts. Please sign in again.') as Error & {
+      statusCode?: number;
+      code?: string;
+    };
+    err.statusCode = 429;
+    err.code = 'TOO_MANY_REQUESTS';
+    throw err;
+  }
+
+  const suppliedHash = hashOtp(params.otpCode.trim());
+  if (!timingSafeHexEqual(suppliedHash, challenge.otpHash)) {
+    challenge.attempts += 1;
+    await saveTwoFactorChallenge(challenge);
+    const err = new Error('Invalid 6-digit verification code.') as Error & {
+      statusCode?: number;
+      code?: string;
+    };
+    err.statusCode = 401;
+    err.code = 'INVALID_2FA_CODE';
+    throw err;
+  }
+
+  await deleteTwoFactorChallenge(params.challengeId);
+
+  const userRes = await pgQuery('SELECT * FROM users WHERE id = $1 LIMIT 1', [challenge.userId]);
+  if (userRes.rowCount === 0 || userRes.rows[0].status !== 'active') {
+    const err = new Error('Staff account is unavailable or inactive.') as Error & {
+      statusCode?: number;
+      code?: string;
+    };
+    err.statusCode = 403;
+    err.code = 'ACCOUNT_INACTIVE';
+    throw err;
+  }
+
+  const user = mapPgUserToSessionUser(userRes.rows[0] as Record<string, unknown>);
+  return establishAuthenticatedSession({
+    user,
+    mustChangePassword: challenge.mustChangePassword,
+    ipAddress: challenge.ipAddress,
+    deviceInfo: challenge.deviceInfo,
+    req: params.req,
+    res: params.res,
+  });
 }
 
 export async function resolveSessionFromRequest(req: Request): Promise<AuthenticatedSession | null> {
@@ -342,10 +609,16 @@ export async function resolveSessionFromRequest(req: Request): Promise<Authentic
     ? new Date(String(row.expires_at)).toISOString()
     : new Date(Date.now() + 3600 * 1000).toISOString();
 
+  const securityPolicy = await getSecurityPolicySnapshot();
+  const pwdDays = Number(securityPolicy.passwordExpiryDays || 0);
+  const changedAtRaw = row.password_changed_at || row.created_at;
+  const changedAtMs = changedAtRaw ? new Date(String(changedAtRaw)).getTime() : Date.now();
+  const isExpired = pwdDays > 0 && Number.isFinite(changedAtMs) && Date.now() - changedAtMs > pwdDays * 86_400_000;
+
   const payload: AuthenticatedSession = {
     sessionId,
     user,
-    mustChangePassword: Boolean(row.must_change_password),
+    mustChangePassword: Boolean(row.must_change_password) || isExpired,
     expiresAt,
   };
 
@@ -416,8 +689,22 @@ export async function changeOwnPassword(params: {
   ipAddress: string;
   deviceInfo: string;
 }): Promise<void> {
-  if (params.newPassword.length < 8) {
-    const err = new Error('New password must be at least 8 characters long') as Error & {
+  await ensureUsersPasswordChangedAtColumn();
+  const securityPolicy = await getSecurityPolicySnapshot();
+  const minLen = Math.max(6, Number(securityPolicy.minPasswordLength || 8));
+
+  if (params.newPassword.length < minLen) {
+    const err = new Error(`New password must be at least ${minLen} characters long`) as Error & {
+      statusCode?: number;
+      code?: string;
+    };
+    err.statusCode = 400;
+    err.code = 'WEAK_PASSWORD';
+    throw err;
+  }
+
+  if (securityPolicy.requireSpecialCharacter && !/[^A-Za-z0-9]/.test(params.newPassword)) {
+    const err = new Error('New password must contain at least one special character (e.g., !@#$%^&*)') as Error & {
       statusCode?: number;
       code?: string;
     };
@@ -448,7 +735,7 @@ export async function changeOwnPassword(params: {
 
   const newHash = await argon2.hash(params.newPassword);
   await pgQuery(
-    'UPDATE users SET password_hash = $2, must_change_password = FALSE, updated_at = NOW() WHERE id = $1',
+    'UPDATE users SET password_hash = $2, must_change_password = FALSE, password_changed_at = NOW(), updated_at = NOW() WHERE id = $1',
     [params.user.id, newHash]
   );
 

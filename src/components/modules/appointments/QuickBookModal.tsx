@@ -15,7 +15,16 @@ import {
 } from 'lucide-react';
 import { useApp } from '../../../context/AppContext.tsx';
 import { api } from '../../../api/client.ts';
-import type { Patient } from '../../../types/index.ts';
+import type { ClinicSchedulingSettings, Patient } from '../../../types/index.ts';
+
+function getDhakaTodayIsoClient(): string {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dhaka' }).format(new Date());
+}
+
+function addDaysIsoClient(isoDate: string, days: number): string {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  return new Date(Date.UTC(y, (m || 1) - 1, (d || 1) + days)).toISOString().slice(0, 10);
+}
 
 interface QuickBookModalProps {
   isOpen: boolean;
@@ -55,6 +64,8 @@ export const QuickBookModal: React.FC<QuickBookModalProps> = ({
   const [catalogTreatments, setCatalogTreatments] = useState<Array<{ id: string; name: string; categoryName: string; basePriceBDT: number }>>([]);
   const [slotInfo, setSlotInfo] = useState<Array<{ time: string; available: boolean; reason?: string }>>([]);
   const [isLoadingSlots, setIsLoadingSlots] = useState(false);
+  const [schedulingRules, setSchedulingRules] = useState<ClinicSchedulingSettings | null>(null);
+  const [policyBlockReason, setPolicyBlockReason] = useState('');
 
   // 60-second stopwatch for speed measurement
   const [timerSeconds, setTimerSeconds] = useState(0);
@@ -64,6 +75,7 @@ export const QuickBookModal: React.FC<QuickBookModalProps> = ({
       setTimerSeconds(0);
       setPatientSearch('');
       setError('');
+      setPolicyBlockReason('');
       if (!initialPatientId) {
         setSelectedPatientId('');
       }
@@ -87,7 +99,7 @@ export const QuickBookModal: React.FC<QuickBookModalProps> = ({
       setTimerSeconds((prev) => prev + 1);
     }, 1000);
 
-    // Fetch patients list, active doctors/therapists, and active catalog treatments
+    // Fetch patients list, active doctors/therapists, active catalog treatments, and clinic scheduling rules
     api.patients.list().then((list) => {
       setPatientsList(list);
       if (initialPatientId) {
@@ -113,6 +125,10 @@ export const QuickBookModal: React.FC<QuickBookModalProps> = ({
       setCatalogTreatments(treatments || []);
     }).catch(() => {});
 
+    api.settings.getScheduling().then((rules) => {
+      if (rules) setSchedulingRules(rules);
+    }).catch(() => {});
+
     return () => clearInterval(interval);
   }, [isOpen, initialPatientId, activeBranchId]);
 
@@ -120,17 +136,24 @@ export const QuickBookModal: React.FC<QuickBookModalProps> = ({
   useEffect(() => {
     if (!isOpen || !doctorId || doctorId === 'usr-duty' || !appointmentDate) {
       setSlotInfo([]);
+      setPolicyBlockReason('');
       return;
     }
     let active = true;
     setIsLoadingSlots(true);
     api.appointments
-      .getAvailability(doctorId, appointmentDate, 30)
+      .getAvailability(doctorId, appointmentDate, schedulingRules?.defaultSlotDurationMinutes)
       .then((res) => {
-        if (active) setSlotInfo(res?.slots || []);
+        if (!active) return;
+        setSlotInfo(res?.slots || []);
+        setPolicyBlockReason(res?.blockedByPolicy ? res.blockReason || 'Selected date is outside clinic advance booking limit.' : '');
+        if (res?.schedulingRules) setSchedulingRules(res.schedulingRules);
       })
       .catch(() => {
-        if (active) setSlotInfo([]);
+        if (active) {
+          setSlotInfo([]);
+          setPolicyBlockReason('');
+        }
       })
       .finally(() => {
         if (active) setIsLoadingSlots(false);
@@ -138,7 +161,7 @@ export const QuickBookModal: React.FC<QuickBookModalProps> = ({
     return () => {
       active = false;
     };
-  }, [isOpen, doctorId, appointmentDate]);
+  }, [isOpen, doctorId, appointmentDate, schedulingRules?.defaultSlotDurationMinutes]);
 
   const filteredPatients = useMemo(() => {
     if (!patientSearch.trim()) return patientsList;
@@ -279,6 +302,25 @@ export const QuickBookModal: React.FC<QuickBookModalProps> = ({
       return;
     }
 
+    const slotDur = schedulingRules?.defaultSlotDurationMinutes || 30;
+    if (schedulingRules) {
+      const maxDate = addDaysIsoClient(getDhakaTodayIsoClient(), Math.max(1, schedulingRules.maxAdvanceBookingDays || 30));
+      if (appointmentDate > maxDate) {
+        setError(`Cannot book appointments beyond ${schedulingRules.maxAdvanceBookingDays} days ahead (Max: ${maxDate}).`);
+        return;
+      }
+      const [oh, om] = (schedulingRules.operatingStartTime || '09:00').split(':').map(Number);
+      const [ch, cm] = (schedulingRules.operatingEndTime || '20:30').split(':').map(Number);
+      const [ah, am] = appointmentTime.split(':').map(Number);
+      const startM = ah * 60 + am;
+      const openM = oh * 60 + om;
+      const closeM = ch * 60 + cm;
+      if (closeM > openM && (startM < openM || startM + slotDur > closeM)) {
+        setError(`Selected time is outside clinic hours (${schedulingRules.operatingStartTime}–${schedulingRules.operatingEndTime}).`);
+        return;
+      }
+    }
+
     try {
       setIsSubmitting(true);
 
@@ -295,7 +337,7 @@ export const QuickBookModal: React.FC<QuickBookModalProps> = ({
         serviceName: `Consultation: ${diseaseName.trim()}`,
         appointmentDate,
         appointmentTime,
-        durationMinutes: 30,
+        durationMinutes: slotDur,
         callReference: bookingMethod,
         notes: notes.trim() || undefined,
       });
@@ -583,6 +625,12 @@ export const QuickBookModal: React.FC<QuickBookModalProps> = ({
               <input
                 type="date"
                 required
+                min={getDhakaTodayIsoClient()}
+                max={
+                  schedulingRules
+                    ? addDaysIsoClient(getDhakaTodayIsoClient(), Math.max(1, schedulingRules.maxAdvanceBookingDays || 30))
+                    : undefined
+                }
                 value={appointmentDate}
                 onChange={(e) => setAppointmentDate(e.target.value)}
                 className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs focus:outline-none focus:ring-2 focus:ring-[#0DA54F]/20 focus:border-[#0DA54F]"
@@ -598,6 +646,8 @@ export const QuickBookModal: React.FC<QuickBookModalProps> = ({
               <input
                 type="time"
                 required
+                min={schedulingRules?.operatingStartTime || undefined}
+                max={schedulingRules?.operatingEndTime || undefined}
                 value={appointmentTime}
                 onChange={(e) => setAppointmentTime(e.target.value)}
                 className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs focus:outline-none focus:ring-2 focus:ring-[#0DA54F]/20 focus:border-[#0DA54F]"
@@ -626,6 +676,17 @@ export const QuickBookModal: React.FC<QuickBookModalProps> = ({
             </div>
           </div>
 
+          {schedulingRules && (
+            <div className="px-3 py-1.5 rounded-lg bg-slate-50 border border-slate-200 text-[10px] text-slate-600 flex flex-wrap items-center justify-between gap-2">
+              <span>
+                Clinic Hours: <strong className="font-mono text-slate-800">{schedulingRules.operatingStartTime}–{schedulingRules.operatingEndTime}</strong> · Slot: <strong className="font-mono text-slate-800">{schedulingRules.defaultSlotDurationMinutes}m</strong> · Buffer: <strong className="font-mono text-slate-800">{schedulingRules.patientBufferMinutes}m</strong>
+              </span>
+              <span>
+                Max Advance: <strong className="font-mono text-slate-800">{schedulingRules.maxAdvanceBookingDays}d</strong>
+              </span>
+            </div>
+          )}
+
           {/* Live Doctor Availability Strip */}
           {doctorId !== 'usr-duty' && appointmentDate && (
             <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5">
@@ -635,6 +696,12 @@ export const QuickBookModal: React.FC<QuickBookModalProps> = ({
                 </span>
                 {isLoadingSlots && <span className="text-slate-400">Checking...</span>}
               </div>
+              {policyBlockReason && (
+                <p className="text-[11px] font-semibold text-rose-700 flex items-center gap-1">
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                  <span>{policyBlockReason}</span>
+                </p>
+              )}
               {selectedSlotUnavailable && (
                 <p className="text-[11px] font-semibold text-rose-700 flex items-center gap-1">
                   <AlertCircle className="w-3.5 h-3.5 shrink-0" />

@@ -333,6 +333,24 @@ export interface RxProtocol {
   updatedAt: string;
 }
 
+export interface PastHistoryPresetItem {
+  label: string;
+  critical: boolean;
+}
+
+export interface ClinicalDeskPresets {
+  complaintChips: string[];
+  pastHistoryChips: PastHistoryPresetItem[];
+  operationHistoryChips: string[];
+  investigationChips: string[];
+  diagnosisPresets: string[];
+  targetZones: string[];
+  examFindingChips: string[];
+  adviceChips: string[];
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
 export interface MasterPackage {
   id: string;
   code: string;
@@ -685,8 +703,10 @@ export interface MedicalAttachment {
   id: string;
   documentCode: string;
   patientId: string;
+  patientCode?: string;
   patientName: string;
   patientPhone: string;
+  branchId?: string;
   type: MedicalDocumentType;
   title: string;
   titleBn?: string;
@@ -694,8 +714,13 @@ export interface MedicalAttachment {
   procedureName?: string;
   sessionNumber?: number;
   photoType?: 'before' | 'after' | 'during';
+  storagePath?: string;
   fileUrl: string;
   thumbnailUrl?: string;
+  beforeStoragePath?: string;
+  beforeFileUrl?: string;
+  signatureStoragePath?: string;
+  signatureUrl?: string;
   fileSize: string;
   fileFormat: 'PNG' | 'JPG' | 'PDF';
   doctorName: string;
@@ -704,6 +729,8 @@ export interface MedicalAttachment {
   clinicalNotes?: string;
   isConfidential: boolean;
   createdAt: string;
+  updatedAt?: string;
+  deletedAt?: string;
 }
 
 export interface DailyClosingReport {
@@ -937,6 +964,24 @@ export interface ActiveSessionRecord {
   loginTime: string;
   lastActiveTime: string;
   isCurrentSession: boolean;
+}
+
+export interface ClinicPolicySummary {
+  allowDataExport: boolean;
+  maxDiscountPercentWithoutApproval: number;
+  maskPatientMobileInCallCenter: boolean;
+  sessionTimeoutMinutes: number;
+}
+
+export interface SystemHealthStatus {
+  checkedAt: string;
+  mode: 'postgresql' | 'preview';
+  csrfProtection: { status: 'active'; label: string };
+  database: { status: 'connected' | 'preview_memory' | 'error'; label: string; latencyMs?: number };
+  redis: { status: 'connected' | 'not_configured' | 'error'; label: string };
+  smsGateway: { status: 'configured' | 'not_configured'; label: string; provider: string; senderId: string };
+  smtpMailer: { status: 'reachable' | 'unreachable' | 'not_configured'; label: string; host: string; port: number };
+  serverOutboundIp: string;
 }
 
 // =========================================================================

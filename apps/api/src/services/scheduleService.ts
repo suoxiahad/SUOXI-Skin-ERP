@@ -136,6 +136,14 @@ export function minutesToTime(minutes: number): string {
   return `${h.toString().padStart(2, '0')}:${m.toString().padStart(2, '0')}`;
 }
 
+export interface SchedulingPolicyInput {
+  defaultSlotDurationMinutes: number;
+  patientBufferMinutes: number;
+  operatingStartTime: string;
+  operatingEndTime: string;
+  maxAdvanceBookingDays: number;
+}
+
 /**
  * Computes available slots for a provider on a specific date.
  */
@@ -144,10 +152,34 @@ export function computeAvailability(
   providerName: string,
   dateStr: string,
   bookedRanges: Array<{ start_time: string; end_time: string; patient_name?: string }>,
-  customDurationMinutes = 30
-): SlotAvailabilityDto {
+  customDurationMinutes?: number,
+  schedulingSettings?: SchedulingPolicyInput
+): SlotAvailabilityDto & { blockedByPolicy?: boolean; blockReason?: string; schedulingRules?: SchedulingPolicyInput } {
   const dateObj = new Date(`${dateStr}T12:00:00Z`);
   const dayOfWeek = dateObj.getUTCDay(); // 0 = Sun, 1 = Mon ... 6 = Sat
+
+  if (schedulingSettings?.maxAdvanceBookingDays) {
+    const todayIso = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dhaka' }).format(new Date());
+    const [ty, tm, td] = todayIso.split('-').map(Number);
+    const [ay, am, ad] = String(dateStr || todayIso).split('-').map(Number);
+    const maxDays = Math.max(1, Number(schedulingSettings.maxAdvanceBookingDays || 30));
+    if (Number.isFinite(ay) && Number.isFinite(am) && Number.isFinite(ad)) {
+      const diffDays = Math.round((Date.UTC(ay, am - 1, ad) - Date.UTC(ty, tm - 1, td)) / 86_400_000);
+      if (diffDays > maxDays) {
+        return {
+          provider_id: providerId,
+          provider_name: providerName,
+          date: dateStr,
+          day_of_week: dayOfWeek,
+          is_working_day: false,
+          blockedByPolicy: true,
+          blockReason: `Advance bookings are limited to ${maxDays} days ahead per clinic scheduling rules.`,
+          schedulingRules: schedulingSettings,
+          slots: [],
+        };
+      }
+    }
+  }
 
   const schedules = scheduleRepository.getSchedulesByProvider(providerId);
   const daySchedule = schedules.find((s) => s.day_of_week === dayOfWeek && s.is_active);
@@ -159,19 +191,29 @@ export function computeAvailability(
       date: dateStr,
       day_of_week: dayOfWeek,
       is_working_day: false,
+      schedulingRules: schedulingSettings,
       slots: [],
     };
   }
 
   const timeOffs = scheduleRepository.getTimeOffsByProvider(providerId, dateStr);
-  const stepMinutes = daySchedule.slot_duration_minutes || 30;
-  const slotDuration = customDurationMinutes > 0 ? customDurationMinutes : stepMinutes;
-  const startMins = timeToMinutes(daySchedule.start_time);
-  const endMins = timeToMinutes(daySchedule.end_time);
+  const slotDuration =
+    customDurationMinutes && customDurationMinutes > 0
+      ? customDurationMinutes
+      : schedulingSettings?.defaultSlotDurationMinutes || daySchedule.slot_duration_minutes || 30;
+  const bufferMinutes = Math.max(0, Number(schedulingSettings?.patientBufferMinutes ?? 0));
+  const stepMinutes = slotDuration + bufferMinutes;
+
+  const schedStart = timeToMinutes(daySchedule.start_time);
+  const schedEnd = timeToMinutes(daySchedule.end_time);
+  const openMins = schedulingSettings?.operatingStartTime ? timeToMinutes(schedulingSettings.operatingStartTime) : schedStart;
+  const closeMins = schedulingSettings?.operatingEndTime ? timeToMinutes(schedulingSettings.operatingEndTime) : schedEnd;
+  const startMins = closeMins > openMins ? Math.max(schedStart, openMins) : schedStart;
+  const endMins = closeMins > openMins ? Math.min(schedEnd, closeMins) : schedEnd;
 
   const slots: TimeSlotDto[] = [];
 
-  for (let current = startMins; current + stepMinutes <= endMins; current += stepMinutes) {
+  for (let current = startMins; current + slotDuration <= endMins; current += stepMinutes) {
     const slotStartStr = minutesToTime(current);
     const slotEndStr = minutesToTime(current + slotDuration);
 
@@ -192,11 +234,11 @@ export function computeAvailability(
       continue;
     }
 
-    // Check collision with existing booked appointments
+    // Check collision with existing booked appointments + patient buffer
     const conflictingBooking = bookedRanges.find((b) => {
       const bStartMins = timeToMinutes(b.start_time);
       const bEndMins = timeToMinutes(b.end_time);
-      return current < bEndMins && current + slotDuration > bStartMins;
+      return current < bEndMins + bufferMinutes && current + slotDuration + bufferMinutes > bStartMins;
     });
 
     if (conflictingBooking) {
@@ -204,7 +246,7 @@ export function computeAvailability(
         start_time: slotStartStr,
         end_time: slotEndStr,
         is_available: false,
-        conflict_reason: `Booked for ${conflictingBooking.patient_name || 'Patient'}`,
+        conflict_reason: `Booked or within ${bufferMinutes}m turnover buffer (${conflictingBooking.patient_name || 'Patient'})`,
       });
     } else {
       slots.push({
@@ -221,6 +263,7 @@ export function computeAvailability(
     date: dateStr,
     day_of_week: dayOfWeek,
     is_working_day: true,
+    schedulingRules: schedulingSettings,
     slots,
   };
 }

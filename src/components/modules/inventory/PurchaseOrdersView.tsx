@@ -84,6 +84,7 @@ export const PurchaseOrdersView: React.FC = () => {
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [inventoryList, setInventoryList] = useState<InventoryItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [allowDataExport, setAllowDataExport] = useState(true);
 
   // Date Filter State
   const [datePreset, setDatePreset] = useState<DateFilterPreset>('all');
@@ -156,8 +157,10 @@ export const PurchaseOrdersView: React.FC = () => {
       setSuppliers(sups);
       setInventoryList(invs.filter((it) => it.isActive !== false));
       setGrns(grnList);
-      if (sups.length > 0 && !selectedSupplierId) {
-        setSelectedSupplierId(sups[0].id);
+      const activeSups = sups.filter((s) => s.isActive !== false);
+      const isCurrentActive = activeSups.some((s) => s.id === selectedSupplierId);
+      if (!isCurrentActive) {
+        setSelectedSupplierId(activeSups[0]?.id || '');
       }
     } catch (err: unknown) {
       addToast({
@@ -170,9 +173,18 @@ export const PurchaseOrdersView: React.FC = () => {
     }
   };
 
+  const activeSuppliers = useMemo(() => suppliers.filter((s) => s.isActive !== false), [suppliers]);
+
   useEffect(() => {
     fetchData();
   }, [activeBranchId]);
+
+  useEffect(() => {
+    api.settings
+      .getPolicySummary()
+      .then((p) => setAllowDataExport(p.allowDataExport))
+      .catch(() => undefined);
+  }, []);
 
   // Date calculation helpers (Dhaka Asia timezone aware)
   const now = new Date();
@@ -388,6 +400,14 @@ export const PurchaseOrdersView: React.FC = () => {
 
   // Export report to CSV
   const handleExportCSV = () => {
+    if (!allowDataExport) {
+      addToast({
+        type: 'error',
+        title: isBn ? 'এক্সপোর্ট নিষ্ক্রিয়' : 'Export Restricted',
+        description: 'Data export is disabled by clinic security policy.',
+      });
+      return;
+    }
     if (displayedRows.length === 0) {
       addToast({ type: 'warning', title: 'No Data', description: 'No records available to export.' });
       return;
@@ -693,8 +713,13 @@ export const PurchaseOrdersView: React.FC = () => {
 
           <button
             onClick={handleExportCSV}
-            className="px-3.5 py-2 bg-emerald-50 hover:bg-emerald-100 text-[#0DA54F] border border-emerald-200 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer"
-            title="Download Excel / CSV"
+            disabled={!allowDataExport}
+            className={`px-3.5 py-2 border rounded-xl text-xs font-bold flex items-center gap-1.5 transition-colors ${
+              allowDataExport
+                ? 'bg-emerald-50 hover:bg-emerald-100 text-[#0DA54F] border-emerald-200 cursor-pointer'
+                : 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed opacity-70'
+            }`}
+            title={allowDataExport ? 'Download Excel / CSV' : 'CSV export disabled by Clinic Security Policy'}
           >
             <Download className="w-4 h-4" />
             <span>{isBn ? 'এক্সপোর্ট CSV' : 'Export CSV'}</span>
@@ -916,7 +941,7 @@ export const PurchaseOrdersView: React.FC = () => {
                   <option value="all">{isBn ? 'সকল সাপ্লায়ার' : 'All Suppliers'}</option>
                   {suppliers.map((s) => (
                     <option key={s.id} value={s.id}>
-                      {s.name}
+                      {s.name}{s.isActive === false ? (isBn ? ' (নিষ্ক্রিয়)' : ' (Inactive)') : ''}
                     </option>
                   ))}
                 </select>
@@ -1405,15 +1430,20 @@ export const PurchaseOrdersView: React.FC = () => {
                     {isBn ? 'সাপ্লায়ার / ভেন্ডর *' : 'Supplier / Vendor *'}
                   </label>
                   <select
+                    required
                     value={selectedSupplierId}
                     onChange={(e) => setSelectedSupplierId(e.target.value)}
                     className="w-full p-2 border border-slate-200 rounded-lg bg-white font-medium"
                   >
-                    {suppliers.map((s) => (
-                      <option key={s.id} value={s.id}>
-                        {s.name} ({s.paymentTerms})
-                      </option>
-                    ))}
+                    {activeSuppliers.length === 0 ? (
+                      <option value="">{isBn ? 'কোনো সক্রিয় সাপ্লায়ার নেই' : 'No active suppliers available'}</option>
+                    ) : (
+                      activeSuppliers.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.name} ({s.paymentTerms})
+                        </option>
+                      ))
+                    )}
                   </select>
                 </div>
 

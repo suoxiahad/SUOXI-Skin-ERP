@@ -12,18 +12,24 @@ import type {
   ClinicGeneralSettings,
   ClinicSchedulingSettings,
   ClinicSecuritySettings,
+  ClinicalDeskPresets,
   EmailGatewayConfig,
   EmailLogRecord,
   EmailTemplate,
+  PastHistoryPresetItem,
   SmsGatewayConfig,
   SmsLogRecord,
   SmsTemplate,
+  SystemHealthStatus,
   User,
   UserRole,
 } from '../../src/types/index.ts';
+import { DEFAULT_CLINICAL_PRESETS } from '../../src/constants/clinicalPresetsDefaults.ts';
 import { revokeAllRedisSessionsExcept, revokeRedisSession } from '../auth/productionAuth.ts';
+import { checkRedisHealth } from '../cache/redisClient.ts';
 import { decryptSecret, encryptSecret, maskSecret } from '../config/securityConfig.ts';
-import { pgQuery, withPgTransaction } from '../db/pgPool.ts';
+import { checkPgHealth, pgQuery, withPgTransaction } from '../db/pgPool.ts';
+import { probeTcpPort, sqlLiteral } from '../utils/policyHelpers.ts';
 import { pgLogAuditEvent, toIsoString, toNumber } from './pgHelpers.ts';
 
 function encryptFieldValue(raw: string): string {
@@ -301,6 +307,49 @@ async function upsertSettingValue<T extends object>(
   return merged;
 }
 
+export function normalizeClinicalPresets(raw: unknown): ClinicalDeskPresets {
+  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const cleanStrList = (val: unknown, fallback: string[]): string[] =>
+    Array.isArray(val)
+      ? Array.from(new Set(val.map((item) => String(item || '').trim()).filter(Boolean)))
+      : [...fallback];
+  const cleanPastHistory = (val: unknown, fallback: PastHistoryPresetItem[]): PastHistoryPresetItem[] => {
+    if (!Array.isArray(val)) return fallback.map((x) => ({ ...x }));
+    const seen = new Set<string>();
+    const out: PastHistoryPresetItem[] = [];
+    for (const item of val) {
+      let label = '';
+      let critical = false;
+      if (typeof item === 'string') {
+        label = item.trim();
+      } else if (item && typeof item === 'object') {
+        const rec = item as Record<string, unknown>;
+        label = String(rec.label || '').trim();
+        critical = Boolean(rec.critical);
+      }
+      if (!label) continue;
+      const key = label.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ label, critical });
+    }
+    return out;
+  };
+
+  return {
+    complaintChips: cleanStrList(obj.complaintChips, DEFAULT_CLINICAL_PRESETS.complaintChips),
+    pastHistoryChips: cleanPastHistory(obj.pastHistoryChips, DEFAULT_CLINICAL_PRESETS.pastHistoryChips),
+    operationHistoryChips: cleanStrList(obj.operationHistoryChips, DEFAULT_CLINICAL_PRESETS.operationHistoryChips),
+    investigationChips: cleanStrList(obj.investigationChips, DEFAULT_CLINICAL_PRESETS.investigationChips),
+    diagnosisPresets: cleanStrList(obj.diagnosisPresets, DEFAULT_CLINICAL_PRESETS.diagnosisPresets),
+    targetZones: cleanStrList(obj.targetZones, DEFAULT_CLINICAL_PRESETS.targetZones),
+    examFindingChips: cleanStrList(obj.examFindingChips, DEFAULT_CLINICAL_PRESETS.examFindingChips),
+    adviceChips: cleanStrList(obj.adviceChips, DEFAULT_CLINICAL_PRESETS.adviceChips),
+    updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : undefined,
+    updatedBy: typeof obj.updatedBy === 'string' ? obj.updatedBy : undefined,
+  };
+}
+
 export const pgOpsSettingsRepo = {
   // ===========================================================================
   // AUDIT EVENTS
@@ -377,6 +426,56 @@ export const pgOpsSettingsRepo = {
       ipAddress
     );
     return saved;
+  },
+
+  async getClinicalPresets(): Promise<ClinicalDeskPresets> {
+    const res = await pgQuery<{ value: unknown; updated_by: string | null; updated_at: unknown }>(
+      'SELECT value, updated_by, updated_at FROM clinic_settings WHERE setting_key = $1',
+      ['clinical_presets']
+    );
+    if (res.rowCount === 0 || !res.rows[0]?.value || typeof res.rows[0].value !== 'object') {
+      return normalizeClinicalPresets({});
+    }
+    const row = res.rows[0];
+    const normalized = normalizeClinicalPresets(row.value);
+    return {
+      ...normalized,
+      updatedBy: row.updated_by || normalized.updatedBy,
+      updatedAt: row.updated_at ? toIsoString(row.updated_at) : normalized.updatedAt,
+    };
+  },
+
+  async updateClinicalPresets(
+    patch: Partial<ClinicalDeskPresets>,
+    actor: User,
+    ipAddress: string
+  ): Promise<ClinicalDeskPresets> {
+    const current = await this.getClinicalPresets();
+    const nowIso = new Date().toISOString();
+    const merged = normalizeClinicalPresets({
+      ...current,
+      ...patch,
+      updatedAt: nowIso,
+      updatedBy: actor.name,
+    });
+    await pgQuery(
+      `
+      INSERT INTO clinic_settings (setting_key, value, updated_by, updated_at)
+      VALUES ($1, $2::jsonb, $3, NOW())
+      ON CONFLICT (setting_key)
+      DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = NOW()
+      `,
+      ['clinical_presets', JSON.stringify(merged), actor.name]
+    );
+    await pgLogAuditEvent(
+      actor,
+      'CLINICAL_PRESETS_UPDATED',
+      'clinical_presets',
+      'clinical_presets',
+      `${actor.name} updated consultation quick presets & advice chips`,
+      ipAddress
+    );
+    return merged;
   },
 
   // ===========================================================================
@@ -1002,6 +1101,132 @@ export const pgOpsSettingsRepo = {
       message: `Restore audit recorded for ${bkp.filename}. For full VPS PostgreSQL restoration, execute scripts/restore-from-r2.sh on the server.`,
       recordsRestored: bkp.totalRecords,
       restoredAt: new Date().toISOString(),
+    };
+  },
+
+  async getSystemHealth(getServerOutgoingIp?: () => Promise<string>): Promise<SystemHealthStatus> {
+    const [pgHealth, redisHealth, smsCfg, emailCfg, outboundIp] = await Promise.all([
+      checkPgHealth(),
+      checkRedisHealth(),
+      this.getSmsConfig({ revealSecrets: true }),
+      this.getEmailConfig({ revealSecrets: false }),
+      getServerOutgoingIp ? getServerOutgoingIp().catch(() => 'Unavailable') : Promise.resolve('Unavailable'),
+    ]);
+
+    let smtpStatus: SystemHealthStatus['smtpMailer'] = {
+      status: 'not_configured',
+      label: 'SMTP NOT CONFIGURED',
+      host: emailCfg.smtpHost || '',
+      port: Number(emailCfg.smtpPort || 465),
+    };
+
+    if (emailCfg.smtpHost && emailCfg.smtpUser) {
+      const probe = await probeTcpPort(emailCfg.smtpHost, Number(emailCfg.smtpPort || 465), 2000);
+      smtpStatus = {
+        status: probe.reachable ? 'reachable' : 'unreachable',
+        label: probe.reachable
+          ? `PORT ${emailCfg.smtpPort} REACHABLE (${probe.latencyMs ?? 0}ms)`
+          : `UNREACHABLE (${probe.error || 'Timeout'})`,
+        host: emailCfg.smtpHost,
+        port: Number(emailCfg.smtpPort || 465),
+      };
+    }
+
+    const smsConfigured = Boolean(smsCfg.apiKey && smsCfg.apiKey.trim().length > 0 && smsCfg.isActive);
+
+    return {
+      checkedAt: new Date().toISOString(),
+      mode: 'postgresql',
+      csrfProtection: { status: 'active', label: 'ACTIVE (HMAC TOKEN)' },
+      database: {
+        status: pgHealth.ok ? 'connected' : 'error',
+        label: pgHealth.ok ? `CONNECTED (${pgHealth.latencyMs}ms)` : pgHealth.error || 'DISCONNECTED',
+        latencyMs: pgHealth.latencyMs,
+      },
+      redis: {
+        status: redisHealth.ok ? 'connected' : redisHealth.mode !== 'disabled' ? 'error' : 'not_configured',
+        label: redisHealth.ok
+          ? `CONNECTED (${redisHealth.latencyMs ?? 0}ms)`
+          : redisHealth.mode !== 'disabled'
+          ? redisHealth.error || 'ERROR'
+          : 'NOT CONFIGURED',
+      },
+      smsGateway: {
+        status: smsConfigured ? 'configured' : 'not_configured',
+        label: smsConfigured ? `CONFIGURED (${smsCfg.senderId})` : 'API KEY MISSING / INACTIVE',
+        provider: 'msg.mram.com.bd',
+        senderId: smsCfg.senderId || 'SUOXI',
+      },
+      smtpMailer: smtpStatus,
+      serverOutboundIp: outboundIp || 'Unavailable',
+    };
+  },
+
+  async generateBackupSqlDump(backupId: string): Promise<{ filename: string; sql: string } | null> {
+    const bkp = await this.getBackupById(backupId);
+    if (!bkp) return null;
+
+    const counts = await this.getDatabaseTableCounts();
+    const lines: string[] = [
+      `-- SUOXI Skin Care & Aesthetic Center CRM — PostgreSQL Logical SQL Dump`,
+      `-- Snapshot: ${bkp.filename}`,
+      `-- Created At: ${bkp.createdAt}`,
+      `-- Generated By: ${bkp.createdBy}`,
+      `-- Exported At: ${new Date().toISOString()}`,
+      `-- Engine: PostgreSQL (password_hash excluded for security)`,
+      `-- Live Table Counts: branches=${counts.branches}, users=${counts.users}, patients=${counts.patients}, appointments=${counts.appointments}, invoices=${counts.invoices}, prescriptions=${counts.prescriptions}, inventory=${counts.inventory}, packages=${counts.packages}`,
+      ``,
+      `BEGIN;`,
+      ``,
+    ];
+
+    const exportTables: Array<{ table: string; jsonCols: Set<string>; orderBy?: string; limit?: number }> = [
+      { table: 'branches', jsonCols: new Set() },
+      { table: 'clinic_settings', jsonCols: new Set(['value']) },
+      { table: 'users', jsonCols: new Set(['certifications', 'permissions', 'permission_overrides']) },
+      { table: 'patients', jsonCols: new Set(['allergies', 'skin_profile', 'medical_alerts', 'tags']) },
+      { table: 'suppliers', jsonCols: new Set() },
+      { table: 'inventory_items', jsonCols: new Set() },
+      { table: 'treatment_packages', jsonCols: new Set(['included_services']) },
+      { table: 'appointments', jsonCols: new Set() },
+      { table: 'consultations', jsonCols: new Set(['assessment', 'skin_profile', 'vitals']) },
+      { table: 'prescriptions', jsonCols: new Set(['items', 'advice', 'procedures', 'routine']) },
+      { table: 'invoices', jsonCols: new Set(['items', 'payments']) },
+      { table: 'referrers', jsonCols: new Set() },
+      { table: 'audit_events', jsonCols: new Set(), orderBy: 'occurred_at DESC', limit: 500 },
+    ];
+
+    for (const spec of exportTables) {
+      try {
+        const orderClause = spec.orderBy ? ` ORDER BY ${spec.orderBy}` : '';
+        const limitClause = spec.limit ? ` LIMIT ${spec.limit}` : ' LIMIT 2000';
+        const res = await pgQuery(`SELECT * FROM ${spec.table}${orderClause}${limitClause}`);
+        lines.push(`-- Table: ${spec.table} (${res.rows.length} rows)`);
+        for (const rawRow of res.rows) {
+          const row = rawRow as Record<string, unknown>;
+          const cols = Object.keys(row).filter(
+            (col) => !(spec.table === 'users' && col === 'password_hash')
+          );
+          if (cols.length === 0) continue;
+          const values = cols.map((col) => {
+            const v = row[col];
+            const isJson = spec.jsonCols.has(col);
+            return sqlLiteral(v, isJson);
+          });
+          const colList = cols.map((c) => `"${c.replace(/"/g, '')}"`).join(', ');
+          lines.push(`INSERT INTO "${spec.table}" (${colList}) VALUES (${values.join(', ')}) ON CONFLICT DO NOTHING;`);
+        }
+        lines.push('');
+      } catch (err) {
+        lines.push(`-- Skipped ${spec.table}: ${err instanceof Error ? err.message : 'unavailable'}`);
+        lines.push('');
+      }
+    }
+
+    lines.push('COMMIT;', '');
+    return {
+      filename: bkp.filename.replace(/\.gz$/i, '').replace(/\.sql$/i, '') + '.sql',
+      sql: lines.join('\n'),
     };
   },
 

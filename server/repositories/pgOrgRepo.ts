@@ -14,6 +14,7 @@ import type {
   UserRole,
   UserSecurityLog,
 } from '../../src/types/index.ts';
+import { ensureUsersPasswordChangedAtColumn } from '../auth/productionAuth.ts';
 import { resolveEffectivePermissions } from '../auth/rbacMiddleware.ts';
 import { pgQuery, withPgTransaction } from '../db/pgPool.ts';
 import {
@@ -384,6 +385,7 @@ export const pgOrgRepo = {
     actor: User,
     ipAddress: string
   ): Promise<User> {
+    await ensureUsersPasswordChangedAtColumn();
     return withPgTransaction(async (client) => {
       const branch = await pgRequireBranch(input.branchId || actor.branchId, client);
 
@@ -415,13 +417,13 @@ export const pgOrgRepo = {
       const res = await client.query(
         `
         INSERT INTO users (
-          id, employee_id, name, name_bn, email, password_hash, must_change_password, role, phone,
+          id, employee_id, name, name_bn, email, password_hash, must_change_password, password_changed_at, role, phone,
           branch_id, branch_name, specialization, bmdc_reg_no, consultation_fee_bdt,
           follow_up_fee_bdt, room_number, certifications, shift, status, designation,
           created_at, updated_at
         )
         VALUES (
-          $1, $2, $3, $4, $5, $6, $7, $8, $9,
+          $1, $2, $3, $4, $5, $6, $7, NOW(), $8, $9,
           $10, $11, $12, $13, $14,
           $15, $16, $17::jsonb, $18, 'active', $19,
           NOW(), NOW()
@@ -678,13 +680,14 @@ export const pgOrgRepo = {
     actor: User,
     ipAddress: string
   ): Promise<{ user: User; tempPassword: string } | null> {
+    await ensureUsersPasswordChangedAtColumn();
     return withPgTransaction(async (client) => {
       const tempPassword = requestedTempPassword || `Suoxi@${crypto.randomInt(1000, 9999)}`;
       const hash = await argon2.hash(tempPassword);
       const res = await client.query(
         `
         UPDATE users
-        SET password_hash = $2, must_change_password = TRUE, updated_at = NOW()
+        SET password_hash = $2, must_change_password = TRUE, password_changed_at = NOW(), updated_at = NOW()
         WHERE id = $1
         RETURNING *
         `,

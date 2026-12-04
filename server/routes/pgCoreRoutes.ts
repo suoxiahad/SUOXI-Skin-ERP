@@ -21,6 +21,7 @@ import {
   canUserAccessBranch,
   hasPermissionCode,
   requireAnyPermission,
+  requirePermission,
   resolveAuthorizedBranchScope,
   resolveEffectivePermissions,
 } from '../auth/rbacMiddleware.ts';
@@ -32,6 +33,8 @@ import {
   sendPgSuccess,
 } from '../repositories/pgHelpers.ts';
 import { pgOrgRepo } from '../repositories/pgOrgRepo.ts';
+import { pgOpsSettingsRepo } from '../repositories/pgOpsSettingsRepo.ts';
+import { validateDiscountPolicy } from '../utils/policyHelpers.ts';
 import { pgPatientClinicalRepo } from '../repositories/pgPatientClinicalRepo.ts';
 import { pgCallCenterReferralsRepo } from '../repositories/pgCallCenterReferralsRepo.ts';
 
@@ -555,7 +558,10 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
         pgBillingPackageRepo.listPackageDeductionsByPatient(patient.id),
         pgBillingPackageRepo.listInvoices({ patientId: patient.id }),
         pgCallCenterReferralsRepo.listCallTasksByPatient(patient.id),
-        pgPatientClinicalRepo.listMedicalDocuments({ patientId: patient.id }),
+        pgPatientClinicalRepo.listMedicalDocuments({
+          patientId: patient.id,
+          includeConfidential: ['super_admin', 'admin_manager', 'doctor', 'therapist'].includes(actor.role),
+        }),
       ]);
 
       return sendPgSuccess(res, {
@@ -989,34 +995,135 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
     }
   });
 
-  router.get('/api/v1/medical-documents', async (req, res) => {
-    try {
-      const list = await pgPatientClinicalRepo.listMedicalDocuments({
-        patientId: req.query.patientId as string,
-        type: req.query.type as string,
-      });
-      return sendPgSuccess(res, list, { total: list.length });
-    } catch (err) {
-      return handlePgRouteError(res, err, 'Failed to load medical documents');
-    }
+  const medicalDocCreateSchema = z.object({
+    patientId: z.string().min(1),
+    title: z.string().min(1).max(255),
+    titleBn: z.string().max(255).optional(),
+    type: z.enum(['clinical_photo', 'consent_form', 'lab_biopsy_report', 'patch_test', 'allergy_card']).optional(),
+    category: z.enum(['Before-After Photos', 'Informed Consent', 'Lab & Biopsy', 'Patch Test']).optional(),
+    procedureName: z.string().max(255).optional(),
+    sessionNumber: z.number().int().positive().max(100).optional(),
+    photoType: z.enum(['before', 'after', 'during']).optional(),
+    fileUrl: z.string().optional(),
+    storagePath: z.string().optional(),
+    beforeFileUrl: z.string().optional(),
+    beforeStoragePath: z.string().optional(),
+    signatureDataUrl: z.string().optional(),
+    signatureStoragePath: z.string().optional(),
+    fileSize: z.string().max(40).optional(),
+    fileFormat: z.enum(['PNG', 'JPG', 'PDF']).optional(),
+    clinicalNotes: z.string().max(2000).optional(),
+    signedByPatient: z.boolean().optional(),
+    isConfidential: z.boolean().optional(),
   });
 
-  router.post('/api/v1/medical-documents', async (req, res) => {
-    try {
-      const body = req.body || {};
-      if (!body.patientId || !body.title) {
-        return sendPgError(res, 400, 'BAD_REQUEST', 'Patient ID and Title are required');
-      }
-      const created = await pgPatientClinicalRepo.createMedicalDocument(
-        body,
-        deps.getCurrentUser(),
-        extractClientIp(req.headers)
-      );
-      return sendPgSuccess(res, created, {}, 201);
-    } catch (err) {
-      return handlePgRouteError(res, err, 'Failed to create medical document');
-    }
+  const medicalDocUpdateSchema = z.object({
+    title: z.string().min(1).max(255).optional(),
+    category: z.enum(['Before-After Photos', 'Informed Consent', 'Lab & Biopsy', 'Patch Test']).optional(),
+    procedureName: z.string().max(255).optional(),
+    sessionNumber: z.number().int().positive().max(100).nullable().optional(),
+    photoType: z.enum(['before', 'after', 'during']).nullable().optional(),
+    clinicalNotes: z.string().max(2000).nullable().optional(),
+    signedByPatient: z.boolean().optional(),
+    isConfidential: z.boolean().optional(),
+    storagePath: z.string().optional(),
+    fileSize: z.string().max(40).optional(),
+    fileFormat: z.enum(['PNG', 'JPG', 'PDF']).optional(),
+    beforeStoragePath: z.string().optional(),
+    signatureDataUrl: z.string().optional(),
   });
+
+  router.get(
+    '/api/v1/medical-documents',
+    requirePermission('files:read', deps.getCurrentUser),
+    async (req, res) => {
+      try {
+        const actor = deps.getCurrentUser();
+        const scope = await resolveAuthorizedBranchScope(
+          actor,
+          req.query.branchId as string | undefined
+        );
+        if (!scope.allowed) {
+          return sendPgError(res, 403, 'FORBIDDEN', 'Cross-branch clinical documents access denied');
+        }
+        const canViewConfidential = ['super_admin', 'admin_manager', 'doctor', 'therapist'].includes(
+          actor.role
+        );
+        const list = await pgPatientClinicalRepo.listMedicalDocuments({
+          patientId: req.query.patientId as string,
+          type: req.query.type as string,
+          category: req.query.category as string,
+          branchId: scope.branchId,
+          includeConfidential: canViewConfidential,
+        });
+        return sendPgSuccess(res, list, { total: list.length });
+      } catch (err) {
+        return handlePgRouteError(res, err, 'Failed to load medical documents');
+      }
+    }
+  );
+
+  router.post(
+    '/api/v1/medical-documents',
+    requirePermission('files:upload', deps.getCurrentUser),
+    async (req, res) => {
+      try {
+        const parsed = medicalDocCreateSchema.safeParse(req.body || {});
+        if (!parsed.success) {
+          return sendPgError(res, 400, 'VALIDATION_ERROR', 'Invalid medical document payload', parsed.error.format());
+        }
+        const created = await pgPatientClinicalRepo.createMedicalDocument(
+          parsed.data,
+          deps.getCurrentUser(),
+          extractClientIp(req.headers)
+        );
+        return sendPgSuccess(res, created, {}, 201);
+      } catch (err) {
+        return handlePgRouteError(res, err, 'Failed to create medical document');
+      }
+    }
+  );
+
+  router.patch(
+    '/api/v1/medical-documents/:id',
+    requirePermission('files:upload', deps.getCurrentUser),
+    async (req, res) => {
+      try {
+        const parsed = medicalDocUpdateSchema.safeParse(req.body || {});
+        if (!parsed.success) {
+          return sendPgError(res, 400, 'VALIDATION_ERROR', 'Invalid medical document update payload', parsed.error.format());
+        }
+        const updated = await pgPatientClinicalRepo.updateMedicalDocument(
+          String(req.params.id),
+          parsed.data,
+          deps.getCurrentUser(),
+          extractClientIp(req.headers)
+        );
+        if (!updated) return sendPgError(res, 404, 'NOT_FOUND', 'Medical document not found');
+        return sendPgSuccess(res, updated);
+      } catch (err) {
+        return handlePgRouteError(res, err, 'Failed to update medical document');
+      }
+    }
+  );
+
+  router.delete(
+    '/api/v1/medical-documents/:id',
+    requirePermission('files:delete', deps.getCurrentUser),
+    async (req, res) => {
+      try {
+        const deleted = await pgPatientClinicalRepo.deleteMedicalDocument(
+          String(req.params.id),
+          deps.getCurrentUser(),
+          extractClientIp(req.headers)
+        );
+        if (!deleted) return sendPgError(res, 404, 'NOT_FOUND', 'Medical document not found');
+        return sendPgSuccess(res, { deleted: true, id: req.params.id });
+      } catch (err) {
+        return handlePgRouteError(res, err, 'Failed to delete medical document');
+      }
+    }
+  );
 
   // ---------------------------------------------------------------------------
   // 6. Packages & Non-Duplicate Session Deductions (ACID)
@@ -1201,6 +1308,32 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
       if (targetBranchId && !(await canUserAccessBranch(actor, targetBranchId))) {
         return sendPgError(res, 403, 'FORBIDDEN', 'Cannot issue invoice in unauthorized branch');
       }
+
+      const secSettings = await pgOpsSettingsRepo.getSecuritySettings();
+      const grossSubtotal = parsed.data.items.reduce(
+        (sum, it) => sum + Math.max(0, Number(it.quantity || 1)) * Math.max(0, Number(it.unitPriceBDT || 0)),
+        0
+      );
+      const totalLineDiscount = parsed.data.items.reduce(
+        (sum, it) =>
+          sum +
+          Math.min(
+            Math.max(0, Number(it.quantity || 1)) * Math.max(0, Number(it.unitPriceBDT || 0)),
+            Math.max(0, Number(it.discountBDT || 0))
+          ),
+        0
+      );
+      const discountCheck = validateDiscountPolicy({
+        grossSubtotal,
+        totalLineDiscount,
+        invoiceDiscount: parsed.data.discountBDT,
+        maxDiscountPercentWithoutApproval: secSettings.maxDiscountPercentWithoutApproval,
+        actorRole: actor.role,
+      });
+      if (!discountCheck.allowed) {
+        return sendPgError(res, 403, discountCheck.code, discountCheck.message);
+      }
+
       const created = await pgBillingPackageRepo.createInvoice(
         { ...parsed.data, branchId: targetBranchId },
         actor,

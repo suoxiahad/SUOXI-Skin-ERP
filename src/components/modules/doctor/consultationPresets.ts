@@ -1,4 +1,7 @@
-import type { PrescriptionMedicine, RxProtocolCategory } from '../../../types/index.ts';
+import type { ClinicalDeskPresets, InventoryItem, PrescriptionMedicine, RxProtocolCategory } from '../../../types/index.ts';
+import { DEFAULT_CLINICAL_PRESETS } from '../../../constants/clinicalPresetsDefaults.ts';
+
+export { DEFAULT_CLINICAL_PRESETS };
 
 export type RxMedicineDraft = Omit<PrescriptionMedicine, 'id'>;
 
@@ -44,61 +47,15 @@ export const PROTOCOL_CATEGORIES: RxProtocolCategory[] = [
   'General Dermatology',
 ];
 
-export const DIAGNOSIS_PRESETS = [
-  'Acne Vulgaris (Grade II)',
-  'Epidermal Melasma',
-  'Post-Inflammatory Hyperpigmentation (PIH)',
-  'Atrophic Acne Scars',
-  'Androgenetic Alopecia',
-  'Rosacea / Facial Erythema',
-  'Photoaging & Fine Lines',
-  'Seborrheic Dermatitis',
-];
+export const DIAGNOSIS_PRESETS: string[] = DEFAULT_CLINICAL_PRESETS.diagnosisPresets;
 
-export const COMPLAINT_CHIPS = [
-  'Active breakouts & comedones',
-  'Dark patches on cheeks',
-  'Uneven skin tone & dullness',
-  'Post-acne marks & scarring',
-  'Hair thinning & shedding',
-  'Open pores & excess oil',
-  'Dryness & barrier sensitivity',
-];
+export const COMPLAINT_CHIPS: string[] = DEFAULT_CLINICAL_PRESETS.complaintChips;
 
-export const PAST_HISTORY_CHIPS = [
-  { label: 'No significant past history', critical: false },
-  { label: 'Pregnancy / Lactation', critical: true },
-  { label: 'Recent Isotretinoin (<6 mo)', critical: true },
-  { label: 'Keloid Tendency', critical: true },
-  { label: 'Active Herpes / Infection', critical: true },
-  { label: 'Drug / Cosmetic Allergy', critical: true },
-  { label: 'Topical Steroid Cream Use', critical: false },
-  { label: 'PCOS / Hormonal Imbalance', critical: false },
-  { label: 'Thyroid Disorder', critical: false },
-  { label: 'Diabetes / HTN', critical: false },
-];
+export const PAST_HISTORY_CHIPS = DEFAULT_CLINICAL_PRESETS.pastHistoryChips;
 
-export const OPERATION_HISTORY_CHIPS = [
-  'No H/O Operation',
-  'C-Section',
-  'Appendectomy / General Surgery',
-  'Previous Facial / Rhinoplasty Surgery',
-  'Previous Laser / Chemical Peel',
-  'Hair Transplant',
-  'Post-op Keloid Scar',
-];
+export const OPERATION_HISTORY_CHIPS: string[] = DEFAULT_CLINICAL_PRESETS.operationHistoryChips;
 
-export const INVESTIGATION_CHIPS = [
-  'CBC',
-  'TSH / Thyroid Profile',
-  'Serum Ferritin',
-  'Vitamin D3',
-  'HbA1c / FBS',
-  'LH / FSH / Testosterone (PCOS Panel)',
-  'Serum IgE',
-  'KOH / Skin Scraping',
-  "Wood's Lamp / Dermoscopy",
-];
+export const INVESTIGATION_CHIPS: string[] = DEFAULT_CLINICAL_PRESETS.investigationChips;
 
 export const FITZPATRICK_TYPES = [
   'Type I (Pale White / Highly Sensitive)',
@@ -117,27 +74,9 @@ export const SKIN_TYPES: Array<{ id: 'oily' | 'dry' | 'combination' | 'sensitive
   { id: 'normal', label: 'Normal' },
 ];
 
-export const TARGET_ZONES = [
-  'Forehead & Glabella',
-  'Periorbital',
-  'Malar Cheeks',
-  'Nose & T-Zone',
-  'Perioral & Chin',
-  'Jawline & Submental',
-  'Neck & Décolletage',
-  'Scalp',
-];
+export const TARGET_ZONES: string[] = DEFAULT_CLINICAL_PRESETS.targetZones;
 
-export const EXAM_FINDING_CHIPS = [
-  'Skin barrier intact',
-  'No active erythema',
-  'Open & closed comedones',
-  'Inflammatory papules',
-  'Epidermal melanin patch',
-  'Boxcar / Ice-pick scars',
-  'Diffuse scalp thinning',
-  'Mild barrier dehydration',
-];
+export const EXAM_FINDING_CHIPS: string[] = DEFAULT_CLINICAL_PRESETS.examFindingChips;
 
 export const PROCEDURE_OPTIONS: AestheticProcedureOption[] = [
   { name: 'HydraFacial MD with GlySal Peel', priceBDT: 4500, category: 'Skin Care' },
@@ -177,16 +116,7 @@ export const DURATION_QUICK_CHIPS = [
   'Continuous',
 ];
 
-export const QUICK_ADVICE_CHIPS = [
-  'বাইরে বের হওয়ার ২০ মিনিট আগে সানস্ক্রিন SPF 50+ ব্যবহার করুন (প্রতি ৩ ঘণ্টা পর পর)',
-  'দৈনিক কমপক্ষে ২.৫–৩ লিটার বিশুদ্ধ পানি পান করুন',
-  'লেজার/পিলের পর ৪৮ ঘণ্টা সরাসরি রোদ, গরম ভাপ ও চুলার তাপ এড়িয়ে চলুন',
-  'মুখ ঘষে মুছবেন না; নরম তোয়ালে দিয়ে হালকাভাবে মুছুন',
-  'অতিরিক্ত চিনি, দুধের মিষ্টি ও ভাজাপোড়া খাবার এড়িয়ে চলুন',
-  'চিকিৎসকের পরামর্শ ছাড়া কোনো স্টেরয়েড বা ফার্মেসি ক্রিম ব্যবহার করবেন না',
-  'Reapply broad-spectrum SPF 50+ every 3 hours during daytime',
-  'Minimum 7–8 hours restful sleep nightly for dermal repair',
-];
+export const QUICK_ADVICE_CHIPS: string[] = DEFAULT_CLINICAL_PRESETS.adviceChips;
 
 export const DEFAULT_MORNING_ROUTINE = [
   '1. Gentle pH-balanced Cleanser',
@@ -496,4 +426,37 @@ export function getContextualSuggestionsForDiagnosis(diagnosis: string): RxMedic
     group.keywords.some((kw) => d.includes(kw))
   );
   return matched ? matched.items : CONTEXTUAL_MEDICINE_SUGGESTIONS[0].items;
+}
+
+export function inferMedicineFormFromProduct(
+  name: string,
+  category?: string
+): RxMedicineDraft['form'] {
+  const hay = `${name} ${category || ''}`.toLowerCase();
+  if (hay.includes('sunscreen') || hay.includes('spf') || hay.includes('uv')) return 'Sunscreen';
+  if (hay.includes('serum') || hay.includes('ampoule') || hay.includes('drops')) return 'Serum';
+  if (hay.includes('cleanser') || hay.includes('facewash') || hay.includes('wash')) return 'Facewash';
+  if (hay.includes('gel')) return 'Gel';
+  if (hay.includes('lotion') || hay.includes('solution') || hay.includes('toner')) return 'Lotion';
+  if (hay.includes('capsule') || hay.includes('cap.')) return 'Capsule';
+  if (hay.includes('tablet') || hay.includes('tab.')) return 'Tablet';
+  return 'Cream';
+}
+
+export function sortCatalogProductsForDiagnosis(
+  products: InventoryItem[],
+  diagnosis: string
+): InventoryItem[] {
+  const tokens = diagnosis
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length >= 3);
+  if (tokens.length === 0) return products;
+  return [...products].sort((a, b) => {
+    const hayA = `${a.name} ${a.brand || ''} ${a.category || ''} ${a.usageProtocol || ''} ${a.description || ''}`.toLowerCase();
+    const hayB = `${b.name} ${b.brand || ''} ${b.category || ''} ${b.usageProtocol || ''} ${b.description || ''}`.toLowerCase();
+    const scoreA = tokens.reduce((acc, t) => acc + (hayA.includes(t) ? 1 : 0), 0);
+    const scoreB = tokens.reduce((acc, t) => acc + (hayB.includes(t) ? 1 : 0), 0);
+    return scoreB - scoreA;
+  });
 }

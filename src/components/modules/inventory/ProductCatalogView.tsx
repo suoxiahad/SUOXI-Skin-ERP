@@ -139,6 +139,7 @@ export const ProductCatalogView: React.FC = () => {
     try {
       const updated = await api.inventory.update(p.id, { isActive: nextActive });
       setProducts((prev) => prev.map((it) => (it.id === p.id ? updated : it)));
+      window.dispatchEvent(new CustomEvent('inventory-updated'));
       addToast({
         type: 'success',
         title: nextActive ? 'Product Restored' : 'Product Archived',
@@ -201,6 +202,7 @@ export const ProductCatalogView: React.FC = () => {
         });
       }
 
+      window.dispatchEvent(new CustomEvent('inventory-updated'));
       setShowAddForm(false);
       setEditingProduct(null);
       setFormData(emptyFormState);

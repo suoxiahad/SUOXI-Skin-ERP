@@ -10,7 +10,7 @@ import type {
 } from '@suoxi/shared-types';
 
 export const authApi = {
-  getCsrf: () => api.get<CsrfTokenResponse>('/auth/csrf', { skipCsrf: true }),
+  getCsrf: () => api.get<CsrfTokenResponse>('/csrf-token', { skipCsrf: true }),
   
   getMe: () => api.get<SessionUserDto>('/auth/me'),
 

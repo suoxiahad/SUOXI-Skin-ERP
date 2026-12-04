@@ -21,10 +21,12 @@ import {
   loginWithPassword,
   logoutSession,
   resolveSessionFromRequest,
+  verifyTwoFactorLogin,
 } from '../auth/productionAuth.ts';
 import { runWithAuthContext } from '../auth/requestContext.ts';
 import {
   canUserAccessBranch,
+  hasPermissionCode,
   ROLE_DEFAULT_PERMISSIONS,
   resolveEffectivePermissions,
 } from '../auth/rbacMiddleware.ts';
@@ -46,19 +48,51 @@ import {
 export const PREVIEW_SESSION_COOKIE_NAME = 'suoxi_preview_sid';
 
 export type PreviewAuthResult =
-  | { user: User }
+  | { user: User; mustChangePassword?: boolean; requires2FA?: false }
+  | {
+      requires2FA: true;
+      challengeId: string;
+      maskedPhone: string;
+      expiresInMinutes: number;
+      previewOtp?: string;
+    }
   | { errorCode: string; statusCode: number; message: string };
 
 export interface PreviewAuthAdapter {
-  authenticate: (identifier: string, password: string) => PreviewAuthResult;
+  authenticate: (identifier: string, password: string, ipAddress?: string, deviceInfo?: string) => PreviewAuthResult;
+  verifyTwoFactor?: (
+    challengeId: string,
+    otpCode: string,
+    ipAddress: string,
+    deviceInfo: string
+  ) =>
+    | { user: User; mustChangePassword?: boolean; sessionId: string; expiresAt: string }
+    | { errorCode: string; statusCode: number; message: string };
+  changePassword?: (
+    userId: string,
+    currentPassword: string,
+    newPassword: string,
+    ipAddress: string
+  ) => { ok: true } | { errorCode: string; statusCode: number; message: string };
+  getSessionTtlSeconds?: () => number;
   getSessionUser: (sessionId: string) => User | undefined;
   createSession: (user: User, ipAddress: string, deviceInfo: string) => string;
   revokeSession: (sessionId: string) => void;
 }
 
+export interface PreviewMedicalDocFileLookup {
+  storagePath?: string | null;
+  beforeStoragePath?: string | null;
+  signatureStoragePath?: string | null;
+  title: string;
+  branchId?: string | null;
+  isConfidential: boolean;
+}
+
 export interface Phase4RouterDeps {
   getFallbackUser: () => User;
   previewAuth?: PreviewAuthAdapter;
+  findPreviewMedicalDocument?: (docId: string) => PreviewMedicalDocFileLookup | undefined;
 }
 
 const uploadMiddleware = multer({
@@ -72,6 +106,7 @@ const PUBLIC_API_PREFIXES = [
   '/api/v1/csrf-token',
   '/api/v1/auth/status',
   '/api/v1/auth/login',
+  '/api/v1/auth/verify-2fa',
   '/api/v1/auth/logout',
   '/api/v1/portal/',
   '/api/v1/webhooks/',
@@ -304,25 +339,40 @@ export function createPhase4PlatformRouter(deps: Phase4RouterDeps): express.Rout
 
     if (!isPostgresConfigured()) {
       if (isPreviewAuthAllowed() && deps.previewAuth) {
-        const result = deps.previewAuth.authenticate(loginIdentifier, parsed.data.password);
+        const ipAddress = extractClientIp(req.headers, req.ip || '127.0.0.1');
+        const deviceInfo = String(req.headers['user-agent'] || 'Web Browser').slice(0, 180);
+        const result = deps.previewAuth.authenticate(loginIdentifier, parsed.data.password, ipAddress, deviceInfo);
         if ('errorCode' in result) {
           return sendPgError(res, result.statusCode, result.errorCode, result.message);
         }
+        if ('requires2FA' in result && result.requires2FA) {
+          return sendPgSuccess(res, {
+            requires2FA: true,
+            challengeId: result.challengeId,
+            maskedPhone: result.maskedPhone,
+            expiresInMinutes: result.expiresInMinutes,
+            ...(result.previewOtp ? { previewOtp: result.previewOtp } : {}),
+            authMode: 'preview_demo',
+          });
+        }
+        if (!('user' in result)) {
+          return sendPgError(res, 500, 'AUTH_STATE_ERROR', 'Unexpected authentication result');
+        }
 
-        const ipAddress = extractClientIp(req.headers, req.ip || '127.0.0.1');
-        const deviceInfo = String(req.headers['user-agent'] || 'Web Browser').slice(0, 180);
+        const ttlSeconds = deps.previewAuth.getSessionTtlSeconds ? deps.previewAuth.getSessionTtlSeconds() : 8 * 60 * 60;
         const previewSid = deps.previewAuth.createSession(result.user, ipAddress, deviceInfo);
-        const expiresAt = new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString();
+        const expiresAt = new Date(Date.now() + ttlSeconds * 1000).toISOString();
 
         res.append(
           'Set-Cookie',
-          `${PREVIEW_SESSION_COOKIE_NAME}=${encodeURIComponent(previewSid)}; ${buildPreviewCookieAttributes(req, 8 * 60 * 60)}`
+          `${PREVIEW_SESSION_COOKIE_NAME}=${encodeURIComponent(previewSid)}; ${buildPreviewCookieAttributes(req, ttlSeconds)}`
         );
 
         const hydratedUser = await attachEffectivePermissions(result.user);
         return sendPgSuccess(res, {
+          requires2FA: false,
           user: hydratedUser,
-          mustChangePassword: false,
+          mustChangePassword: Boolean(result.mustChangePassword),
           expiresAt,
           authMode: 'preview_demo',
           allowRoleSwitcher: isDemoRoleSwitcherAllowed(),
@@ -338,9 +388,81 @@ export function createPhase4PlatformRouter(deps: Phase4RouterDeps): express.Rout
     }
 
     try {
-      const session = await loginWithPassword({
+      const result = await loginWithPassword({
         identifier: loginIdentifier,
         password: parsed.data.password,
+        req,
+        res,
+      });
+      if (result.requires2FA) {
+        return sendPgSuccess(res, {
+          requires2FA: true,
+          challengeId: result.challengeId,
+          maskedPhone: result.maskedPhone,
+          expiresInMinutes: result.expiresInMinutes,
+          ...(result.previewOtp ? { previewOtp: result.previewOtp } : {}),
+          authMode: 'production_session',
+        });
+      }
+      const hydratedUser = await attachEffectivePermissions(result.user);
+      return sendPgSuccess(res, {
+        requires2FA: false,
+        user: hydratedUser,
+        mustChangePassword: result.mustChangePassword,
+        expiresAt: result.expiresAt,
+        authMode: 'production_session',
+        allowRoleSwitcher: isDemoRoleSwitcherAllowed(),
+      });
+    } catch (err) {
+      const e = err as Error & { statusCode?: number; code?: string };
+      return sendPgError(res, e.statusCode || 401, e.code || 'LOGIN_FAILED', e.message || 'Login failed');
+    }
+  });
+
+  router.post('/api/v1/auth/verify-2fa', async (req, res) => {
+    const schema = z.object({
+      challengeId: z.string().trim().min(6),
+      otpCode: z.string().trim().regex(/^\d{6}$/, 'Enter the 6-digit verification code'),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      return sendPgError(res, 400, 'VALIDATION_ERROR', 'Valid challenge ID and 6-digit OTP are required', parsed.error.format());
+    }
+
+    if (!isPostgresConfigured()) {
+      if (isPreviewAuthAllowed() && deps.previewAuth?.verifyTwoFactor) {
+        const ipAddress = extractClientIp(req.headers, req.ip || '127.0.0.1');
+        const deviceInfo = String(req.headers['user-agent'] || 'Web Browser').slice(0, 180);
+        const verified = deps.previewAuth.verifyTwoFactor(
+          parsed.data.challengeId,
+          parsed.data.otpCode,
+          ipAddress,
+          deviceInfo
+        );
+        if ('errorCode' in verified) {
+          return sendPgError(res, verified.statusCode, verified.errorCode, verified.message);
+        }
+        const ttlSeconds = deps.previewAuth.getSessionTtlSeconds ? deps.previewAuth.getSessionTtlSeconds() : 8 * 60 * 60;
+        res.append(
+          'Set-Cookie',
+          `${PREVIEW_SESSION_COOKIE_NAME}=${encodeURIComponent(verified.sessionId)}; ${buildPreviewCookieAttributes(req, ttlSeconds)}`
+        );
+        const hydratedUser = await attachEffectivePermissions(verified.user);
+        return sendPgSuccess(res, {
+          user: hydratedUser,
+          mustChangePassword: Boolean(verified.mustChangePassword),
+          expiresAt: verified.expiresAt,
+          authMode: 'preview_demo',
+          allowRoleSwitcher: isDemoRoleSwitcherAllowed(),
+        });
+      }
+      return sendPgError(res, 400, 'AUTH_NOT_ENABLED_IN_PREVIEW', '2FA verification unavailable in current mode.');
+    }
+
+    try {
+      const session = await verifyTwoFactorLogin({
+        challengeId: parsed.data.challengeId,
+        otpCode: parsed.data.otpCode,
         req,
         res,
       });
@@ -354,7 +476,7 @@ export function createPhase4PlatformRouter(deps: Phase4RouterDeps): express.Rout
       });
     } catch (err) {
       const e = err as Error & { statusCode?: number; code?: string };
-      return sendPgError(res, e.statusCode || 401, e.code || 'LOGIN_FAILED', e.message || 'Login failed');
+      return sendPgError(res, e.statusCode || 401, e.code || '2FA_VERIFICATION_FAILED', e.message || '2FA verification failed');
     }
   });
 
@@ -381,22 +503,39 @@ export function createPhase4PlatformRouter(deps: Phase4RouterDeps): express.Rout
   });
 
   router.post('/api/v1/auth/change-password', async (req, res) => {
+    const schema = z.object({
+      currentPassword: z.string().min(1),
+      newPassword: z.string().min(6),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return sendPgError(res, 400, 'VALIDATION_ERROR', 'Valid current and new password are required', parsed.error.format());
+    }
+
     if (!isPostgresConfigured()) {
+      if (isPreviewAuthAllowed() && deps.previewAuth?.changePassword) {
+        const previewSid = getPreviewSessionId(req);
+        const previewUser = previewSid ? deps.previewAuth.getSessionUser(previewSid) : undefined;
+        if (!previewUser) {
+          return sendPgError(res, 401, 'AUTH_REQUIRED', 'Authentication required');
+        }
+        const changed = deps.previewAuth.changePassword(
+          previewUser.id,
+          parsed.data.currentPassword,
+          parsed.data.newPassword,
+          extractClientIp(req.headers, req.ip || '127.0.0.1')
+        );
+        if ('errorCode' in changed) {
+          return sendPgError(res, changed.statusCode, changed.errorCode, changed.message);
+        }
+        return sendPgSuccess(res, { updated: true });
+      }
       return sendPgError(res, 400, 'NOT_AVAILABLE', 'Password management requires PostgreSQL.');
     }
 
     const authed = req as AuthedRequest;
     if (!authed.authUser) {
       return sendPgError(res, 401, 'AUTH_REQUIRED', 'Authentication required');
-    }
-
-    const schema = z.object({
-      currentPassword: z.string().min(1),
-      newPassword: z.string().min(8),
-    });
-    const parsed = schema.safeParse(req.body);
-    if (!parsed.success) {
-      return sendPgError(res, 400, 'VALIDATION_ERROR', 'Password must be at least 8 characters', parsed.error.format());
     }
 
     try {
@@ -428,9 +567,13 @@ export function createPhase4PlatformRouter(deps: Phase4RouterDeps): express.Rout
   // 2. PRIVATE VPS LOCAL FILE STORAGE (UPLOAD + AUTHENTICATED STREAMING)
   // ===========================================================================
 
-  router.post('/api/v1/files/upload', (req, res) => {
+  router.post('/api/v1/files/upload', async (req, res) => {
     const contentType = req.headers['content-type'] || '';
     const actor = resolveActor(req);
+    const granted = Array.from(await resolveEffectivePermissions(actor));
+    if (!hasPermissionCode(granted, 'files:upload')) {
+      return sendPgError(res, 403, 'FORBIDDEN', 'Missing files:upload permission');
+    }
 
     // Mode A: JSON base64 upload ({ dataUrl, category, patientId, originalFilename })
     if (contentType.includes('application/json')) {
@@ -546,6 +689,11 @@ export function createPhase4PlatformRouter(deps: Phase4RouterDeps): express.Rout
   // Stream private file safely by relative storagePath (authenticated + branch-authorized + traversal-proof)
   router.get('/api/v1/files/view', async (req, res) => {
     const actor = resolveActor(req);
+    const granted = Array.from(await resolveEffectivePermissions(actor));
+    if (!hasPermissionCode(granted, 'files:read')) {
+      return sendPgError(res, 403, 'FORBIDDEN', 'Missing files:read permission');
+    }
+
     const relPath = String(req.query.path || '');
     const resolved = resolveSafePrivateFilePath(relPath);
     if (!resolved) {
@@ -575,53 +723,94 @@ export function createPhase4PlatformRouter(deps: Phase4RouterDeps): express.Rout
     return fs.createReadStream(resolved.absolutePath).pipe(res);
   });
 
-  // Stream private file by medical_attachments.id (verifies PostgreSQL record & branch ownership)
+  // Stream private file by medical_attachments.id (verifies PostgreSQL or preview record & branch ownership)
   router.get('/api/v1/files/by-doc/:docId', async (req, res) => {
-    if (!isPostgresConfigured()) {
-      return sendPgError(res, 404, 'FILE_NOT_FOUND', 'Document file lookup requires PostgreSQL');
-    }
-
     try {
       const actor = resolveActor(req);
-      const result = await pgQuery<{
-        storage_path: string | null;
-        title: string;
-        branch_id: string | null;
-        is_confidential: boolean;
-      }>(
-        `
-        SELECT m.storage_path, m.title, p.branch_id, m.is_confidential
-        FROM medical_attachments m
-        JOIN patients p ON p.id = m.patient_id
-        WHERE m.id = $1
-        LIMIT 1
-        `,
-        [req.params.docId]
-      );
-      if (result.rowCount === 0 || !result.rows[0].storage_path) {
+      const granted = Array.from(await resolveEffectivePermissions(actor));
+      if (!hasPermissionCode(granted, 'files:read')) {
+        return sendPgError(res, 403, 'FORBIDDEN', 'Missing files:read permission');
+      }
+
+      const variant = String(req.query.variant || 'main');
+      let storagePath: string | null = null;
+      let docTitle = 'clinical-document';
+      let branchId: string | null = null;
+      let isConfidential = true;
+
+      if (isPostgresConfigured()) {
+        const result = await pgQuery<{
+          storage_path: string | null;
+          before_storage_path: string | null;
+          signature_storage_path: string | null;
+          title: string;
+          branch_id: string | null;
+          is_confidential: boolean;
+        }>(
+          `
+          SELECT m.storage_path, m.before_storage_path, m.signature_storage_path, m.title,
+                 COALESCE(m.branch_id, p.branch_id) AS branch_id, m.is_confidential
+          FROM medical_attachments m
+          LEFT JOIN patients p ON p.id = m.patient_id
+          WHERE m.id = $1 AND m.deleted_at IS NULL
+          LIMIT 1
+          `,
+          [req.params.docId]
+        );
+        if (result.rowCount === 0) {
+          return sendPgError(res, 404, 'FILE_NOT_FOUND', 'Document file not found');
+        }
+        const row = result.rows[0];
+        storagePath =
+          variant === 'before'
+            ? row.before_storage_path
+            : variant === 'signature'
+            ? row.signature_storage_path
+            : row.storage_path;
+        docTitle = row.title;
+        branchId = row.branch_id;
+        isConfidential = row.is_confidential;
+      } else if (deps.findPreviewMedicalDocument) {
+        const doc = deps.findPreviewMedicalDocument(String(req.params.docId));
+        if (!doc) {
+          return sendPgError(res, 404, 'FILE_NOT_FOUND', 'Document file not found');
+        }
+        storagePath =
+          variant === 'before'
+            ? doc.beforeStoragePath || null
+            : variant === 'signature'
+            ? doc.signatureStoragePath || null
+            : doc.storagePath || null;
+        docTitle = doc.title;
+        branchId = doc.branchId || null;
+        isConfidential = doc.isConfidential;
+      }
+
+      if (!storagePath) {
         return sendPgError(res, 404, 'FILE_NOT_FOUND', 'Document file not found');
       }
 
-      if (result.rows[0].branch_id) {
-        const allowed = await canUserAccessBranch(actor, result.rows[0].branch_id);
+      if (branchId) {
+        const allowed = await canUserAccessBranch(actor, branchId);
         if (!allowed) {
           return sendPgError(res, 403, 'FORBIDDEN', 'Cross-branch medical attachment access denied');
         }
       }
       if (
-        result.rows[0].is_confidential &&
+        isConfidential &&
         !['super_admin', 'admin_manager', 'doctor', 'therapist'].includes(actor.role)
       ) {
         return sendPgError(res, 403, 'FORBIDDEN', 'Confidential medical attachment requires clinical authorization');
       }
 
-      const resolved = resolveSafePrivateFilePath(result.rows[0].storage_path);
+      const resolved = resolveSafePrivateFilePath(storagePath);
       if (!resolved) {
         return sendPgError(res, 404, 'FILE_NOT_FOUND', 'File missing on storage disk');
       }
 
       const download = req.query.download === '1' || req.query.download === 'true';
-      const safeName = `${result.rows[0].title.replace(/[^a-zA-Z0-9._-]/g, '_')}${path.extname(resolved.absolutePath)}`;
+      const suffix = variant === 'before' ? '_before' : variant === 'signature' ? '_signature' : '';
+      const safeName = `${docTitle.replace(/[^a-zA-Z0-9._-]/g, '_')}${suffix}${path.extname(resolved.absolutePath)}`;
       res.setHeader('Content-Type', resolved.mimeType);
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Cache-Control', 'private, no-store');

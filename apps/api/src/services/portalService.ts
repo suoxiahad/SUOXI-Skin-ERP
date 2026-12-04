@@ -85,6 +85,26 @@ export class PortalService {
   private sessions = new Map<string, PortalSessionRecord>();
   private tokens = new Map<string, PatientTokenRecord>();
   private otps = new Map<string, ContactOtpRecord>();
+  private securityPolicyProvider?: () => {
+    patientPortalLinkExpiryHours?: number;
+    patientPortalOtpExpiryMinutes?: number;
+  };
+
+  public setSecurityPolicyProvider(
+    provider: () => { patientPortalLinkExpiryHours?: number; patientPortalOtpExpiryMinutes?: number }
+  ) {
+    this.securityPolicyProvider = provider;
+  }
+
+  private getLinkExpiryHours(defaultHours = 24): number {
+    const val = Number(this.securityPolicyProvider?.()?.patientPortalLinkExpiryHours || defaultHours);
+    return Math.min(168, Math.max(1, Number.isFinite(val) ? val : defaultHours));
+  }
+
+  private getOtpExpiryMinutes(defaultMinutes = 5): number {
+    const val = Number(this.securityPolicyProvider?.()?.patientPortalOtpExpiryMinutes || defaultMinutes);
+    return Math.min(60, Math.max(1, Number.isFinite(val) ? val : defaultMinutes));
+  }
 
   constructor() {
     this.seedInitialData();
@@ -174,11 +194,12 @@ export class PortalService {
 
     this.accounts.set(accountId, account);
 
-    // Generate initial setup token (expiring in 24 hours per A-05)
+    // Generate initial setup token using clinic security policy
     const rawToken = crypto.randomBytes(32).toString('hex');
     const tokenHash = this.hashToken(rawToken);
     const tokenId = `tok-${crypto.randomUUID()}`;
-    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+    const linkExpiryHours = this.getLinkExpiryHours(24);
+    const expiresAt = new Date(Date.now() + linkExpiryHours * 60 * 60 * 1000).toISOString();
 
     this.tokens.set(tokenId, {
       id: tokenId,
@@ -234,7 +255,8 @@ export class PortalService {
     const rawToken = crypto.randomBytes(32).toString('hex');
     const tokenHash = this.hashToken(rawToken);
     const tokenId = `tok-${crypto.randomUUID()}`;
-    const ttlMs = tokenType === 'setup' ? 24 * 60 * 60 * 1000 : 2 * 60 * 60 * 1000;
+    const configuredHours = this.getLinkExpiryHours(24);
+    const ttlMs = (tokenType === 'setup' ? configuredHours : Math.min(configuredHours, 2)) * 60 * 60 * 1000;
     const expiresAt = new Date(Date.now() + ttlMs).toISOString();
 
     this.tokens.set(tokenId, {
@@ -833,7 +855,8 @@ export class PortalService {
     const rawOtp = crypto.randomInt(100000, 999999).toString();
     const otpHash = this.hashToken(rawOtp);
     const otpId = `otp-${crypto.randomUUID()}`;
-    const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString(); // 10 minutes
+    const otpExpiryMins = this.getOtpExpiryMinutes(5);
+    const expiresAt = new Date(Date.now() + otpExpiryMins * 60 * 1000).toISOString();
 
     this.otps.set(otpId, {
       id: otpId,

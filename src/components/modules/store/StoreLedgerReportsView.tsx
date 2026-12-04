@@ -35,6 +35,7 @@ export const StoreLedgerReportsView: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [movementType, setMovementType] = useState<string>('all');
   const [search, setSearch] = useState('');
+  const [allowDataExport, setAllowDataExport] = useState(true);
 
   const loadLedger = useCallback(async () => {
     setLoading(true);
@@ -58,6 +59,13 @@ export const StoreLedgerReportsView: React.FC = () => {
     void loadLedger();
   }, [loadLedger]);
 
+  useEffect(() => {
+    api.settings
+      .getPolicySummary()
+      .then((p) => setAllowDataExport(p.allowDataExport))
+      .catch(() => undefined);
+  }, []);
+
   const escapeCsvCell = (val: unknown): string => {
     const raw = String(val ?? '');
     const safe = /^[=+\-@]/.test(raw) ? `'${raw}` : raw;
@@ -65,6 +73,14 @@ export const StoreLedgerReportsView: React.FC = () => {
   };
 
   const handleExportCsv = () => {
+    if (!allowDataExport) {
+      addToast({
+        type: 'error',
+        title: 'Export Restricted',
+        description: 'Data export is disabled by clinic security policy.',
+      });
+      return;
+    }
     const headers = [
       'Date',
       'Movement Type',
@@ -166,8 +182,9 @@ export const StoreLedgerReportsView: React.FC = () => {
           <button
             type="button"
             onClick={handleExportCsv}
-            disabled={entries.length === 0}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
+            disabled={entries.length === 0 || !allowDataExport}
+            title={allowDataExport ? 'Export CSV' : 'CSV export disabled by Clinic Security Policy'}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
           >
             <Download className="w-3.5 h-3.5" />
             Export CSV

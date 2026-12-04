@@ -72,6 +72,7 @@ import {
   pgMarkStaffAlertRead,
   pgRecordWebhookEvent,
 } from '../repositories/pgNotificationsReportsRepo.ts';
+import { pgOpsSettingsRepo } from '../repositories/pgOpsSettingsRepo.ts';
 import {
   pgCompletePortalSetup,
   pgGetPortalPatientBundle,
@@ -122,6 +123,24 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
     '/api/v1/catalog/categories',
     requireRoles(['super_admin', 'admin_manager'], deps.getFallbackUser),
     async (req, res) => {
+      const body = req.body || {};
+      const rawName = String(body.name || '').trim();
+      const rawCode = String(body.code || '').trim();
+      const generatedCode =
+        rawCode ||
+        rawName
+          .toUpperCase()
+          .replace(/[^A-Z0-9]+/g, '_')
+          .replace(/^_+|_+$/g, '') ||
+        `CAT_${Date.now().toString(36).toUpperCase()}`;
+
+      const normalized = {
+        code: generatedCode,
+        name: rawName,
+        nameBn: body.nameBn ?? body.name_bn,
+        description: body.description,
+        sortOrder: body.sortOrder ?? body.sort_order,
+      };
       const schema = z.object({
         code: z.string().min(2),
         name: z.string().min(2),
@@ -129,7 +148,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
         description: z.string().optional(),
         sortOrder: z.number().int().optional(),
       });
-      const parsed = schema.safeParse(req.body);
+      const parsed = schema.safeParse(normalized);
       if (!parsed.success) return sendPgError(res, 400, 'VALIDATION_ERROR', 'Invalid category payload', parsed.error.format());
       try {
         const created = await pgCreateCatalogCategory(parsed.data, actorOf(req), extractClientIp(req.headers, req.ip));
@@ -208,9 +227,12 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
         nameBn: body.nameBn ?? body.name_bn,
         description: body.description,
         defaultDurationMinutes: body.defaultDurationMinutes ?? body.default_duration_minutes,
+        defaultFollowupDays: body.defaultFollowupDays ?? body.default_followup_days,
         basePriceBDT: body.basePriceBDT ?? (body.base_price !== undefined ? Number(body.base_price) : undefined),
         requiresDoctor: body.requiresDoctor ?? body.requires_clinical_approval,
         requiresConsent: body.requiresConsent,
+        allowedResourceIds: body.allowedResourceIds ?? body.allowed_resource_ids,
+        isActive: body.isActive ?? body.is_active,
       };
       const schema = z.object({
         categoryId: z.string().min(1),
@@ -219,9 +241,12 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
         nameBn: z.string().optional(),
         description: z.string().optional(),
         defaultDurationMinutes: z.number().int().positive().optional(),
+        defaultFollowupDays: z.number().int().min(0).optional(),
         basePriceBDT: z.number().min(0),
         requiresDoctor: z.boolean().optional(),
         requiresConsent: z.boolean().optional(),
+        allowedResourceIds: z.array(z.string()).optional(),
+        isActive: z.boolean().optional(),
       });
       const parsed = schema.safeParse(normalized);
       if (!parsed.success) return sendPgError(res, 400, 'VALIDATION_ERROR', 'Invalid treatment payload', parsed.error.format());
@@ -241,13 +266,17 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
       try {
         const body = req.body || {};
         const patch = {
+          categoryId: body.categoryId ?? body.category_id,
+          code: body.code ?? body.service_code,
           name: body.name,
           nameBn: body.nameBn ?? body.name_bn,
           description: body.description,
           defaultDurationMinutes: body.defaultDurationMinutes ?? body.default_duration_minutes,
+          defaultFollowupDays: body.defaultFollowupDays ?? body.default_followup_days,
           basePriceBDT: body.basePriceBDT ?? (body.base_price !== undefined ? Number(body.base_price) : undefined),
           requiresDoctor: body.requiresDoctor ?? body.requires_clinical_approval,
           requiresConsent: body.requiresConsent,
+          allowedResourceIds: body.allowedResourceIds ?? body.allowed_resource_ids,
           isActive: body.isActive ?? body.is_active,
         };
         const updated = await pgUpdateTreatmentService(param(req.params.id), patch, actorOf(req), extractClientIp(req.headers, req.ip));
@@ -460,8 +489,17 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
       if (!allowed) return sendPgError(res, 403, 'FORBIDDEN', 'Cross-branch availability access denied');
       const doctorId = String(req.query.date ? req.query.doctorId || '' : req.query.doctorId || '');
       const date = String(req.query.date || new Date().toISOString().slice(0, 10));
+      const durationMinutes = req.query.duration ? Number.parseInt(String(req.query.duration), 10) : undefined;
       if (!doctorId) return sendPgError(res, 400, 'VALIDATION_ERROR', 'doctorId query param is required');
-      return sendPgSuccess(res, await pgGetSlotAvailability({ branchId, doctorId, date }));
+      return sendPgSuccess(
+        res,
+        await pgGetSlotAvailability({
+          branchId,
+          doctorId,
+          date,
+          durationMinutes: Number.isFinite(durationMinutes) ? durationMinutes : undefined,
+        })
+      );
     } catch (err) {
       return handleErr(res, err);
     }
@@ -950,6 +988,15 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
         return sendPgError(res, 400, 'INVALID_REPORT_TYPE', `Unsupported report type '${reportType}'`);
       }
       try {
+        const secSettings = await pgOpsSettingsRepo.getSecuritySettings();
+        if (!secSettings.allowDataExport) {
+          return sendPgError(
+            res,
+            403,
+            'EXPORT_DISABLED',
+            'Data export (CSV/Excel) is currently disabled by clinic security policy.'
+          );
+        }
         const scope = await resolveAuthorizedBranchScope(actorOf(req), req.query.branchId ? String(req.query.branchId) : undefined);
         if (!scope.allowed) return sendPgError(res, 403, 'FORBIDDEN', 'Cross-branch export denied');
         const exported = await pgExportReportCsv({

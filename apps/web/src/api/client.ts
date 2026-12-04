@@ -173,18 +173,22 @@ export async function apiRequest<T>(
     );
   }
 
-  // 5. Handle 403 CSRF_FAILED with strict Section B.5a retry rules
+  // 5. Handle 403 CSRF_INVALID / CSRF_FAILED with single refresh & retry
   if (response.status === 403 && !options.isRetry) {
     const errorBody = await response.json().catch(() => null);
     const errorCode = errorBody?.error?.code || '';
     const errorMsg = errorBody?.error?.message || '';
 
-    if (errorCode === 'FORBIDDEN' && errorMsg.includes('CSRF_FAILED')) {
+    const isCsrfError =
+      errorCode === 'CSRF_INVALID' ||
+      errorCode === 'CSRF_FAILED' ||
+      (errorCode === 'FORBIDDEN' && errorMsg.includes('CSRF_FAILED'));
+
+    if (isCsrfError) {
       // Re-fetch token once
       clearCsrfToken();
-      let newToken: string;
       try {
-        newToken = await fetchCsrfToken(baseUrl);
+        await fetchCsrfToken(baseUrl);
       } catch {
         throw new ApiClientError(
           403,
@@ -193,23 +197,10 @@ export async function apiRequest<T>(
         );
       }
 
-      // Check retry rule: Retry ONLY auth endpoints or requests with Idempotency-Key
-      const isAuthEndpoint = normalizedPath.includes('/auth/');
-      const hasIdempotency = Boolean(options.idempotencyKey || headers.has('Idempotency-Key'));
-
-      if (isAuthEndpoint || hasIdempotency) {
-        return apiRequest<T>(path, {
-          ...options,
-          isRetry: true,
-        });
-      } else {
-        // Non-idempotent unsafe business mutation: show exact user-facing message
-        throw new ApiClientError(
-          403,
-          'CSRF_EXPIRED',
-          'Security check expired. Refresh and try again.'
-        );
-      }
+      return apiRequest<T>(path, {
+        ...options,
+        isRetry: true,
+      });
     }
 
     throw new ApiClientError(

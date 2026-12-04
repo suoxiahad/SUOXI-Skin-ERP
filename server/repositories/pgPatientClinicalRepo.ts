@@ -17,6 +17,7 @@ import type {
 } from '../../src/types/index.ts';
 import { pgQuery, withPgTransaction } from '../db/pgPool.ts';
 import { savePrivateDataUrl } from '../storage/localFileStorage.ts';
+import { canUserAccessBranch } from '../auth/rbacMiddleware.ts';
 import {
   generateCode,
   pgLogAuditEvent,
@@ -26,6 +27,9 @@ import {
   toNumber,
 } from './pgHelpers.ts';
 import { upsertAutoFollowupTaskPg } from './pgCallCenterReferralsRepo.ts';
+import { pgOpsSettingsRepo } from './pgOpsSettingsRepo.ts';
+import { pgEnqueueNotification } from './pgNotificationsReportsRepo.ts';
+import { timeToMinutes, validateSchedulingPolicy } from '../utils/policyHelpers.ts';
 
 export function mapPatientRow(row: Record<string, unknown>): Patient {
   return {
@@ -201,8 +205,10 @@ function mapMedicalDocRow(row: Record<string, unknown>): MedicalAttachment {
     id: String(row.id),
     documentCode: String(row.document_code),
     patientId: String(row.patient_id),
+    patientCode: row.patient_code ? String(row.patient_code) : undefined,
     patientName: String(row.patient_name),
     patientPhone: String(row.patient_phone || ''),
+    branchId: row.branch_id ? String(row.branch_id) : undefined,
     type: row.doc_type as MedicalAttachment['type'],
     title: String(row.title),
     titleBn: row.title_bn ? String(row.title_bn) : undefined,
@@ -210,8 +216,13 @@ function mapMedicalDocRow(row: Record<string, unknown>): MedicalAttachment {
     procedureName: row.procedure_name ? String(row.procedure_name) : undefined,
     sessionNumber: row.session_number !== null && row.session_number !== undefined ? toNumber(row.session_number) : undefined,
     photoType: (row.photo_type as MedicalAttachment['photoType']) || undefined,
+    storagePath: row.storage_path ? String(row.storage_path) : undefined,
     fileUrl: String(row.file_url),
     thumbnailUrl: row.thumbnail_url ? String(row.thumbnail_url) : undefined,
+    beforeStoragePath: row.before_storage_path ? String(row.before_storage_path) : undefined,
+    beforeFileUrl: row.before_file_url ? String(row.before_file_url) : undefined,
+    signatureStoragePath: row.signature_storage_path ? String(row.signature_storage_path) : undefined,
+    signatureUrl: row.signature_url ? String(row.signature_url) : undefined,
     fileSize: String(row.file_size || ''),
     fileFormat: (row.file_format as MedicalAttachment['fileFormat']) || 'PNG',
     doctorName: String(row.doctor_name || ''),
@@ -220,7 +231,34 @@ function mapMedicalDocRow(row: Record<string, unknown>): MedicalAttachment {
     clinicalNotes: row.clinical_notes ? String(row.clinical_notes) : undefined,
     isConfidential: row.is_confidential !== false,
     createdAt: toIsoString(row.created_at),
+    updatedAt: row.updated_at ? toIsoString(row.updated_at) : undefined,
+    deletedAt: row.deleted_at ? toIsoString(row.deleted_at) : undefined,
   };
+}
+
+let ensureMedicalDocColsPromise: Promise<void> | null = null;
+export async function ensureMedicalAttachmentsColumns(): Promise<void> {
+  if (!ensureMedicalDocColsPromise) {
+    ensureMedicalDocColsPromise = pgQuery(
+      `
+      ALTER TABLE medical_attachments
+        ADD COLUMN IF NOT EXISTS patient_code VARCHAR(80),
+        ADD COLUMN IF NOT EXISTS branch_id TEXT,
+        ADD COLUMN IF NOT EXISTS before_storage_path TEXT,
+        ADD COLUMN IF NOT EXISTS before_file_url TEXT,
+        ADD COLUMN IF NOT EXISTS signature_storage_path TEXT,
+        ADD COLUMN IF NOT EXISTS signature_url TEXT,
+        ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ,
+        ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ
+      `
+    )
+      .then(() => undefined)
+      .catch((err) => {
+        ensureMedicalDocColsPromise = null;
+        throw err;
+      });
+  }
+  return ensureMedicalDocColsPromise;
 }
 
 export const pgPatientClinicalRepo = {
@@ -525,15 +563,34 @@ export const pgPatientClinicalRepo = {
     actor: User,
     ipAddress: string
   ): Promise<Appointment & Record<string, unknown>> {
+    const scheduling = await pgOpsSettingsRepo.getSchedulingSettings();
     const patientId = String(raw.patient_id || raw.patientId || '');
     const doctorId = String(raw.provider_id || raw.doctorId || 'usr-101');
     const requestedBranchId = raw.branch_id || raw.branchId ? String(raw.branch_id || raw.branchId) : '';
     const appointmentDate = String(raw.appointment_date || raw.appointmentDate || '');
-    const appointmentTime = String(raw.start_time || raw.appointmentTime || '');
-    const durationMinutes = toNumber(raw.duration_minutes || raw.durationMinutes, 30);
+    const rawTime = String(raw.start_time || raw.appointmentTime || '');
+    const requestedDuration = raw.duration_minutes || raw.durationMinutes;
+    const isWalkIn =
+      Boolean(raw.is_walk_in || raw.isWalkIn) ||
+      String(raw.booking_method || raw.bookingMethod || '').toLowerCase() === 'walk-in';
     const diseaseName = raw.disease_name || raw.diseaseName ? String(raw.disease_name || raw.diseaseName) : null;
     const bookingMethod =
       raw.booking_method || raw.bookingMethod ? String(raw.booking_method || raw.bookingMethod) : null;
+
+    const policyCheck = validateSchedulingPolicy({
+      appointmentDate,
+      appointmentTime: rawTime,
+      durationMinutes: requestedDuration ? toNumber(requestedDuration, scheduling.defaultSlotDurationMinutes) : undefined,
+      settings: scheduling,
+    });
+    if (!policyCheck.valid) {
+      const err = new Error(policyCheck.message) as Error & { statusCode?: number; code?: string };
+      err.statusCode = 400;
+      err.code = policyCheck.code;
+      throw err;
+    }
+    const appointmentTime = policyCheck.normalizedTime;
+    const durationMinutes = policyCheck.durationMinutes;
 
     return withPgTransaction(async (client) => {
       const pt = await this.findPatientByIdentifier(patientId, client);
@@ -549,6 +606,41 @@ export const pgPatientClinicalRepo = {
       const doctorName =
         (docRes.rows[0]?.name as string) ||
         String(raw.doctorName || raw.provider_name || 'Dr. Nusrat Jahan');
+
+      // Buffer-aware slot conflict check (skip for generic duty pool or allowed walk-in overlap)
+      const bufferMins = Math.max(0, Number(scheduling.patientBufferMinutes || 0));
+      if (doctorId !== 'usr-duty' && !(scheduling.allowWalkInOverlap && isWalkIn)) {
+        const existingRes = await client.query<{
+          id: string;
+          appointment_time: string;
+          duration_minutes: number | null;
+          patient_name: string | null;
+        }>(
+          `
+          SELECT id, appointment_time, duration_minutes, patient_name
+          FROM appointments
+          WHERE branch_id = $1 AND doctor_id = $2 AND appointment_date = $3::date
+            AND status NOT IN ('cancelled', 'no_show', 'rescheduled')
+          FOR UPDATE
+          `,
+          [branch.id, doctorId, appointmentDate]
+        );
+        const startM = timeToMinutes(appointmentTime);
+        const endM = startM + durationMinutes;
+        const conflicting = existingRes.rows.find((row) => {
+          const bStart = timeToMinutes(row.appointment_time);
+          const bEnd = bStart + Math.max(10, toNumber(row.duration_minutes, durationMinutes));
+          return startM < bEnd + bufferMins && endM + bufferMins > bStart;
+        });
+        if (conflicting && !raw.confirm_override) {
+          const conflictErr = new Error(
+            `Doctor ${doctorName} has a conflicting booking at ${conflicting.appointment_time} (includes ${bufferMins}m buffer)`
+          ) as Error & { statusCode?: number; code?: string };
+          conflictErr.statusCode = 409;
+          conflictErr.code = 'SLOT_CONFLICT';
+          throw conflictErr;
+        }
+      }
 
       const serviceCategory = String(raw.service_category || raw.serviceCategory || 'General Consultation');
       const serviceName = String(
@@ -641,6 +733,25 @@ export const pgPatientClinicalRepo = {
         ipAddress,
         client
       );
+
+      // Queue 24h SMS reminder if policy enabled & appointment is in the future
+      if (scheduling.autoSendSmsReminder24h && pt.phone) {
+        const aptEpoch = Date.parse(`${appointmentDate}T${appointmentTime}:00+06:00`);
+        if (Number.isFinite(aptEpoch) && aptEpoch > Date.now() - 3600_000) {
+          const reminderEpoch = Math.max(Date.now(), aptEpoch - 24 * 3600_000);
+          await pgEnqueueNotification({
+            idempotencyKey: `apt-rem24h-${created.id}`,
+            branchId: branch.id,
+            patientId: pt.id,
+            channel: 'sms',
+            recipient: pt.phone,
+            subject: '24h Appointment Reminder',
+            body: `Dear ${pt.name}, reminder for your SUOXI Clinic appointment (${serviceName}) with ${doctorName} on ${appointmentDate} at ${appointmentTime}.`,
+            scheduledFor: new Date(reminderEpoch).toISOString(),
+          }).catch(() => {});
+        }
+      }
+
       return created;
     });
   },
@@ -651,10 +762,76 @@ export const pgPatientClinicalRepo = {
     actor: User,
     ipAddress: string
   ): Promise<(Appointment & Record<string, unknown>) | null> {
+    const scheduling = await pgOpsSettingsRepo.getSchedulingSettings();
     return withPgTransaction(async (client) => {
       const existingRes = await client.query('SELECT * FROM appointments WHERE id = $1 FOR UPDATE', [id]);
       if (existingRes.rows.length === 0) return null;
       const cur = mapAppointmentRow(existingRes.rows[0]);
+
+      const nextDoctorId = String(patch.provider_id || patch.doctorId || cur.doctorId);
+      const nextDate = String(patch.appointment_date || patch.appointmentDate || cur.appointmentDate);
+      const nextRawTime = String(patch.start_time || patch.appointmentTime || cur.appointmentTime);
+      const nextDuration = toNumber(
+        patch.duration_minutes || patch.durationMinutes,
+        cur.durationMinutes || scheduling.defaultSlotDurationMinutes || 30
+      );
+      const nextStatus = String(patch.status || cur.status);
+      const isScheduleChange =
+        nextDate !== cur.appointmentDate ||
+        nextRawTime !== cur.appointmentTime ||
+        nextDoctorId !== cur.doctorId ||
+        nextDuration !== cur.durationMinutes;
+
+      let normalizedTime = nextRawTime;
+      if (isScheduleChange && nextStatus !== 'cancelled' && nextStatus !== 'no_show') {
+        const policyCheck = validateSchedulingPolicy({
+          appointmentDate: nextDate,
+          appointmentTime: nextRawTime,
+          durationMinutes: nextDuration,
+          settings: scheduling,
+        });
+        if (!policyCheck.valid) {
+          const err = new Error(policyCheck.message) as Error & { statusCode?: number; code?: string };
+          err.statusCode = 400;
+          err.code = policyCheck.code;
+          throw err;
+        }
+        normalizedTime = policyCheck.normalizedTime;
+
+        const bufferMins = Math.max(0, Number(scheduling.patientBufferMinutes || 0));
+        if (nextDoctorId !== 'usr-duty') {
+          const overlapRes = await client.query<{
+            id: string;
+            appointment_time: string;
+            duration_minutes: number | null;
+          }>(
+            `
+            SELECT id, appointment_time, duration_minutes
+            FROM appointments
+            WHERE branch_id = $1 AND doctor_id = $2 AND appointment_date = $3::date
+              AND id <> $4
+              AND status NOT IN ('cancelled', 'no_show', 'rescheduled')
+            FOR UPDATE
+            `,
+            [cur.branchId, nextDoctorId, nextDate, id]
+          );
+          const startM = timeToMinutes(normalizedTime);
+          const endM = startM + nextDuration;
+          const conflicting = overlapRes.rows.find((row) => {
+            const bStart = timeToMinutes(row.appointment_time);
+            const bEnd = bStart + Math.max(10, toNumber(row.duration_minutes, nextDuration));
+            return startM < bEnd + bufferMins && endM + bufferMins > bStart;
+          });
+          if (conflicting) {
+            const conflictErr = new Error(
+              `Selected slot conflicts with existing appointment at ${conflicting.appointment_time} (including ${bufferMins}m buffer)`
+            ) as Error & { statusCode?: number; code?: string };
+            conflictErr.statusCode = 409;
+            conflictErr.code = 'SLOT_CONFLICT';
+            throw conflictErr;
+          }
+        }
+      }
 
       let res;
       try {
@@ -677,14 +854,14 @@ export const pgPatientClinicalRepo = {
           `,
           [
             id,
-            String(patch.provider_id || patch.doctorId || cur.doctorId),
+            nextDoctorId,
             String(patch.provider_name || patch.doctorName || cur.doctorName),
             String(patch.service_category || patch.serviceCategory || cur.serviceCategory),
             String(patch.service_name || patch.serviceName || cur.serviceName),
-            String(patch.appointment_date || patch.appointmentDate || cur.appointmentDate),
-            String(patch.start_time || patch.appointmentTime || cur.appointmentTime),
-            toNumber(patch.duration_minutes || patch.durationMinutes, cur.durationMinutes),
-            String(patch.status || cur.status),
+            nextDate,
+            normalizedTime,
+            nextDuration,
+            nextStatus,
             patch.statusReason !== undefined ? String(patch.statusReason) : cur.statusReason || null,
             patch.notes !== undefined ? String(patch.notes) : cur.notes || null,
           ]
@@ -1211,19 +1388,48 @@ export const pgPatientClinicalRepo = {
   // ---------------------------------------------------------------------------
   // Medical Documents (Metadata in PostgreSQL; binary files handled in Phase 4)
   // ---------------------------------------------------------------------------
-  async listMedicalDocuments(filters: { patientId?: string; type?: string }): Promise<MedicalAttachment[]> {
-    const conditions: string[] = [];
+  async listMedicalDocuments(filters: {
+    patientId?: string;
+    type?: string;
+    category?: string;
+    branchId?: string;
+    includeConfidential?: boolean;
+  }): Promise<MedicalAttachment[]> {
+    await ensureMedicalAttachmentsColumns();
+    const conditions: string[] = ['m.deleted_at IS NULL'];
     const params: unknown[] = [];
     if (filters.patientId) {
       params.push(filters.patientId);
-      conditions.push(`patient_id = $${params.length}`);
+      conditions.push(`m.patient_id = $${params.length}`);
     }
     if (filters.type && filters.type !== 'all') {
       params.push(filters.type);
-      conditions.push(`(doc_type = $${params.length} OR category = $${params.length})`);
+      conditions.push(`(m.doc_type = $${params.length} OR m.category = $${params.length})`);
     }
-    const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    const res = await pgQuery(`SELECT * FROM medical_attachments ${where} ORDER BY created_at DESC`, params);
+    if (filters.category && filters.category !== 'all') {
+      params.push(filters.category);
+      conditions.push(`m.category = $${params.length}`);
+    }
+    if (filters.branchId && filters.branchId !== 'all') {
+      params.push(filters.branchId);
+      conditions.push(`COALESCE(m.branch_id, p.branch_id) = $${params.length}`);
+    }
+    if (filters.includeConfidential === false) {
+      conditions.push(`m.is_confidential = FALSE`);
+    }
+    const where = `WHERE ${conditions.join(' AND ')}`;
+    const res = await pgQuery(
+      `
+      SELECT m.*,
+             COALESCE(m.patient_code, p.patient_id_code) AS patient_code,
+             COALESCE(m.branch_id, p.branch_id) AS branch_id
+      FROM medical_attachments m
+      LEFT JOIN patients p ON p.id = m.patient_id
+      ${where}
+      ORDER BY m.created_at DESC
+      `,
+      params
+    );
     return res.rows.map(mapMedicalDocRow);
   },
 
@@ -1239,51 +1445,120 @@ export const pgPatientClinicalRepo = {
       photoType?: MedicalAttachment['photoType'];
       fileUrl?: string;
       storagePath?: string;
+      beforeFileUrl?: string;
+      beforeStoragePath?: string;
+      signatureDataUrl?: string;
+      signatureStoragePath?: string;
       fileSize?: string;
       fileFormat?: MedicalAttachment['fileFormat'];
       clinicalNotes?: string;
       signedByPatient?: boolean;
+      isConfidential?: boolean;
     },
     actor: User,
     ipAddress: string
   ): Promise<MedicalAttachment> {
+    await ensureMedicalAttachmentsColumns();
     return withPgTransaction(async (client) => {
       const pt = await this.findPatientByIdentifier(data.patientId, client);
       if (!pt) {
-        const err = new Error('Patient not found') as Error & { statusCode?: number };
+        const err = new Error('Patient not found') as Error & { statusCode?: number; code?: string };
         err.statusCode = 404;
+        err.code = 'NOT_FOUND';
+        throw err;
+      }
+
+      const branchAllowed = await canUserAccessBranch(actor, pt.branchId);
+      if (!branchAllowed) {
+        const err = new Error('Cross-branch clinical document upload denied') as Error & {
+          statusCode?: number;
+          code?: string;
+        };
+        err.statusCode = 403;
+        err.code = 'FORBIDDEN';
         throw err;
       }
 
       const id = `doc-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
       const docCode = generateCode('DOC');
-      let storagePath = data.storagePath || null;
-      let fileUrl = data.fileUrl || '/assets/clinical/sample_document.png';
-      let fileSize = data.fileSize || '1.8 MB';
+      let storagePath = data.storagePath ? String(data.storagePath).trim() : null;
+      let fileUrl = data.fileUrl ? String(data.fileUrl).trim() : '';
+      let fileSize = data.fileSize || '';
       let fileFormat: MedicalAttachment['fileFormat'] = data.fileFormat || 'PNG';
 
-      // Persist base64 clinical photos / PDFs cleanly onto private VPS UPLOAD_DIR
       if (fileUrl.startsWith('data:')) {
         const stored = await savePrivateDataUrl(fileUrl, data.category || data.type);
         storagePath = stored.storagePath;
         fileUrl = `/api/v1/files/by-doc/${id}`;
         fileSize = stored.fileSizeLabel;
         fileFormat = stored.fileFormat;
+      } else if (storagePath) {
+        fileUrl = `/api/v1/files/by-doc/${id}`;
       }
+
+      let beforeStoragePath = data.beforeStoragePath ? String(data.beforeStoragePath).trim() : null;
+      let beforeFileUrl = '';
+      if (data.beforeFileUrl && data.beforeFileUrl.startsWith('data:')) {
+        const storedBefore = await savePrivateDataUrl(data.beforeFileUrl, 'clinical_photos');
+        beforeStoragePath = storedBefore.storagePath;
+        beforeFileUrl = `/api/v1/files/by-doc/${id}?variant=before`;
+      } else if (beforeStoragePath) {
+        beforeFileUrl = `/api/v1/files/by-doc/${id}?variant=before`;
+      }
+
+      let signatureStoragePath = data.signatureStoragePath ? String(data.signatureStoragePath).trim() : null;
+      let signatureUrl = '';
+      if (data.signatureDataUrl && data.signatureDataUrl.startsWith('data:')) {
+        const storedSig = await savePrivateDataUrl(data.signatureDataUrl, 'consent_forms');
+        signatureStoragePath = storedSig.storagePath;
+        signatureUrl = `/api/v1/files/by-doc/${id}?variant=signature`;
+        if (!storagePath) {
+          storagePath = storedSig.storagePath;
+          fileUrl = `/api/v1/files/by-doc/${id}`;
+          fileSize = storedSig.fileSizeLabel;
+          fileFormat = storedSig.fileFormat;
+        }
+      } else if (signatureStoragePath) {
+        signatureUrl = `/api/v1/files/by-doc/${id}?variant=signature`;
+      }
+
+      if (!storagePath) {
+        const err = new Error('Please attach a clinical photo, PDF document, or digital signature before saving.') as Error & {
+          statusCode?: number;
+          code?: string;
+        };
+        err.statusCode = 400;
+        err.code = 'FILE_REQUIRED';
+        throw err;
+      }
+
+      const derivedType: MedicalAttachment['type'] =
+        data.type ||
+        (data.category === 'Informed Consent'
+          ? 'consent_form'
+          : data.category === 'Lab & Biopsy'
+          ? 'lab_biopsy_report'
+          : data.category === 'Patch Test'
+          ? 'patch_test'
+          : 'clinical_photo');
+
+      const signed = Boolean(data.signedByPatient || signatureStoragePath);
 
       const res = await client.query(
         `
         INSERT INTO medical_attachments (
-          id, document_code, patient_id, patient_name, patient_phone, doc_type,
+          id, document_code, patient_id, patient_code, patient_name, patient_phone, branch_id, doc_type,
           title, title_bn, category, procedure_name, session_number, photo_type,
-          storage_path, file_url, thumbnail_url, file_size, file_format, doctor_name,
+          storage_path, file_url, thumbnail_url, before_storage_path, before_file_url,
+          signature_storage_path, signature_url, file_size, file_format, doctor_name,
           signed_by_patient, signature_date, clinical_notes, is_confidential, created_at
         )
         VALUES (
-          $1, $2, $3, $4, $5, $6,
-          $7, $8, $9, $10, $11, $12,
-          $13, $14, $15, $16, $17, $18,
-          $19, $20, $21, TRUE, NOW()
+          $1, $2, $3, $4, $5, $6, $7, $8,
+          $9, $10, $11, $12, $13, $14,
+          $15, $16, $17, $18, $19,
+          $20, $21, $22, $23, $24,
+          $25, $26, $27, $28, NOW()
         )
         RETURNING *
         `,
@@ -1291,9 +1566,11 @@ export const pgPatientClinicalRepo = {
           id,
           docCode,
           pt.id,
+          pt.patientIdCode,
           pt.name,
           pt.phone,
-          data.type || 'clinical_photo',
+          pt.branchId,
+          derivedType,
           data.title,
           data.titleBn || null,
           data.category || 'Before-After Photos',
@@ -1302,13 +1579,18 @@ export const pgPatientClinicalRepo = {
           data.photoType || null,
           storagePath,
           fileUrl,
-          fileUrl,
-          fileSize,
+          fileFormat === 'PDF' ? null : fileUrl,
+          beforeStoragePath,
+          beforeFileUrl || null,
+          signatureStoragePath,
+          signatureUrl || null,
+          fileSize || 'File attached',
           fileFormat,
           actor.name,
-          Boolean(data.signedByPatient),
-          data.signedByPatient ? new Date().toISOString() : null,
+          signed,
+          signed ? new Date().toISOString() : null,
           data.clinicalNotes || null,
+          data.isConfidential !== false,
         ]
       );
       const created = mapMedicalDocRow(res.rows[0]);
@@ -1322,6 +1604,202 @@ export const pgPatientClinicalRepo = {
         client
       );
       return created;
+    });
+  },
+
+  async updateMedicalDocument(
+    id: string,
+    updates: {
+      title?: string;
+      category?: MedicalAttachment['category'];
+      procedureName?: string;
+      sessionNumber?: number | null;
+      photoType?: MedicalAttachment['photoType'] | null;
+      clinicalNotes?: string | null;
+      isConfidential?: boolean;
+      signedByPatient?: boolean;
+      storagePath?: string;
+      fileFormat?: MedicalAttachment['fileFormat'];
+      fileSize?: string;
+      beforeStoragePath?: string;
+      signatureDataUrl?: string;
+    },
+    actor: User,
+    ipAddress: string
+  ): Promise<MedicalAttachment | null> {
+    await ensureMedicalAttachmentsColumns();
+    return withPgTransaction(async (client) => {
+      const existingRes = await client.query(
+        `
+        SELECT m.*, COALESCE(m.branch_id, p.branch_id) AS resolved_branch_id
+        FROM medical_attachments m
+        LEFT JOIN patients p ON p.id = m.patient_id
+        WHERE m.id = $1 AND m.deleted_at IS NULL
+        LIMIT 1
+        `,
+        [id]
+      );
+      if ((existingRes.rowCount || 0) === 0) return null;
+      const existing = existingRes.rows[0];
+      const branchAllowed = await canUserAccessBranch(actor, String(existing.resolved_branch_id || ''));
+      if (!branchAllowed) {
+        const err = new Error('Cross-branch clinical document update denied') as Error & {
+          statusCode?: number;
+          code?: string;
+        };
+        err.statusCode = 403;
+        err.code = 'FORBIDDEN';
+        throw err;
+      }
+
+      let nextStoragePath = existing.storage_path;
+      let nextFileUrl = existing.file_url;
+      let nextFileSize = existing.file_size;
+      let nextFileFormat = existing.file_format;
+      if (updates.storagePath) {
+        nextStoragePath = updates.storagePath;
+        nextFileUrl = `/api/v1/files/by-doc/${id}`;
+        if (updates.fileSize) nextFileSize = updates.fileSize;
+        if (updates.fileFormat) nextFileFormat = updates.fileFormat;
+      }
+
+      let nextBeforeStoragePath = existing.before_storage_path;
+      let nextBeforeFileUrl = existing.before_file_url;
+      if (updates.beforeStoragePath) {
+        nextBeforeStoragePath = updates.beforeStoragePath;
+        nextBeforeFileUrl = `/api/v1/files/by-doc/${id}?variant=before`;
+      }
+
+      let nextSignatureStoragePath = existing.signature_storage_path;
+      let nextSignatureUrl = existing.signature_url;
+      let nextSigned = updates.signedByPatient !== undefined ? updates.signedByPatient : existing.signed_by_patient;
+      let nextSignatureDate = existing.signature_date;
+      if (updates.signatureDataUrl && updates.signatureDataUrl.startsWith('data:')) {
+        const storedSig = await savePrivateDataUrl(updates.signatureDataUrl, 'consent_forms');
+        nextSignatureStoragePath = storedSig.storagePath;
+        nextSignatureUrl = `/api/v1/files/by-doc/${id}?variant=signature`;
+        nextSigned = true;
+        nextSignatureDate = new Date().toISOString();
+      } else if (updates.signedByPatient === true && !nextSignatureDate) {
+        nextSignatureDate = new Date().toISOString();
+      } else if (updates.signedByPatient === false) {
+        nextSignatureDate = null;
+      }
+
+      const nextCategory = updates.category ?? existing.category;
+      const nextDocType =
+        updates.category === 'Informed Consent'
+          ? 'consent_form'
+          : updates.category === 'Lab & Biopsy'
+          ? 'lab_biopsy_report'
+          : updates.category === 'Patch Test'
+          ? 'patch_test'
+          : updates.category === 'Before-After Photos'
+          ? 'clinical_photo'
+          : existing.doc_type;
+
+      const updatedRes = await client.query(
+        `
+        UPDATE medical_attachments
+        SET
+          title = COALESCE($2, title),
+          category = $3,
+          doc_type = $4,
+          procedure_name = $5,
+          session_number = $6,
+          photo_type = $7,
+          clinical_notes = $8,
+          is_confidential = $9,
+          signed_by_patient = $10,
+          signature_date = $11,
+          storage_path = $12,
+          file_url = $13,
+          thumbnail_url = $14,
+          before_storage_path = $15,
+          before_file_url = $16,
+          signature_storage_path = $17,
+          signature_url = $18,
+          file_size = $19,
+          file_format = $20,
+          updated_at = NOW()
+        WHERE id = $1
+        RETURNING *
+        `,
+        [
+          id,
+          updates.title?.trim() || null,
+          nextCategory,
+          nextDocType,
+          updates.procedureName !== undefined ? updates.procedureName : existing.procedure_name,
+          updates.sessionNumber !== undefined ? updates.sessionNumber : existing.session_number,
+          updates.photoType !== undefined ? updates.photoType : existing.photo_type,
+          updates.clinicalNotes !== undefined ? updates.clinicalNotes : existing.clinical_notes,
+          updates.isConfidential !== undefined ? updates.isConfidential : existing.is_confidential,
+          Boolean(nextSigned),
+          nextSignatureDate,
+          nextStoragePath,
+          nextFileUrl,
+          nextFileFormat === 'PDF' ? null : nextFileUrl,
+          nextBeforeStoragePath,
+          nextBeforeFileUrl,
+          nextSignatureStoragePath,
+          nextSignatureUrl,
+          nextFileSize,
+          nextFileFormat,
+        ]
+      );
+
+      const updated = mapMedicalDocRow(updatedRes.rows[0]);
+      await pgLogAuditEvent(
+        actor,
+        'MEDICAL_DOCUMENT_UPDATED',
+        'medical_document',
+        updated.id,
+        `Updated ${updated.documentCode} ("${updated.title}")`,
+        ipAddress,
+        client
+      );
+      return updated;
+    });
+  },
+
+  async deleteMedicalDocument(id: string, actor: User, ipAddress: string): Promise<boolean> {
+    await ensureMedicalAttachmentsColumns();
+    return withPgTransaction(async (client) => {
+      const existingRes = await client.query(
+        `
+        SELECT m.id, m.document_code, m.title, COALESCE(m.branch_id, p.branch_id) AS resolved_branch_id
+        FROM medical_attachments m
+        LEFT JOIN patients p ON p.id = m.patient_id
+        WHERE m.id = $1 AND m.deleted_at IS NULL
+        LIMIT 1
+        `,
+        [id]
+      );
+      if ((existingRes.rowCount || 0) === 0) return false;
+      const existing = existingRes.rows[0];
+      const branchAllowed = await canUserAccessBranch(actor, String(existing.resolved_branch_id || ''));
+      if (!branchAllowed) {
+        const err = new Error('Cross-branch clinical document deletion denied') as Error & {
+          statusCode?: number;
+          code?: string;
+        };
+        err.statusCode = 403;
+        err.code = 'FORBIDDEN';
+        throw err;
+      }
+
+      await client.query(`UPDATE medical_attachments SET deleted_at = NOW(), updated_at = NOW() WHERE id = $1`, [id]);
+      await pgLogAuditEvent(
+        actor,
+        'MEDICAL_DOCUMENT_DELETED',
+        'medical_document',
+        id,
+        `Archived/deleted medical document ${existing.document_code} ("${existing.title}")`,
+        ipAddress,
+        client
+      );
+      return true;
     });
   },
 };

@@ -32,6 +32,8 @@ import {
   Sun,
   Check,
   CloudCheck,
+  Pencil,
+  Boxes,
 } from 'lucide-react';
 import { useApp } from '../../../context/AppContext.tsx';
 import { api } from '../../../api/client.ts';
@@ -46,38 +48,32 @@ import type {
   RxProtocol,
   InventoryItem,
   ReceptionQueueItem,
+  ClinicalDeskPresets,
 } from '../../../types/index.ts';
 import { formatBDT, formatDateDhaka } from '../../../utils/format.ts';
 import {
-  DIAGNOSIS_PRESETS,
-  COMPLAINT_CHIPS,
-  PAST_HISTORY_CHIPS,
-  OPERATION_HISTORY_CHIPS,
-  INVESTIGATION_CHIPS,
+  DEFAULT_CLINICAL_PRESETS,
   FITZPATRICK_TYPES,
   SKIN_TYPES,
-  TARGET_ZONES,
-  EXAM_FINDING_CHIPS,
-  PROCEDURE_OPTIONS,
   MEDICINE_FORMS,
   DOSAGE_QUICK_CHIPS,
   DURATION_QUICK_CHIPS,
-  QUICK_ADVICE_CHIPS,
   DEFAULT_MORNING_ROUTINE,
   DEFAULT_EVENING_ROUTINE,
   DEFAULT_RECOMMENDED_FOODS,
   DEFAULT_PROHIBITED_FOODS,
   RX_PROTOCOLS,
-  getContextualSuggestionsForDiagnosis,
+  inferMedicineFormFromProduct,
+  sortCatalogProductsForDiagnosis,
   type RxMedicineDraft,
   type RxProtocolPreset,
 } from './consultationPresets.ts';
 import { LiveRxPreview } from './LiveRxPreview.tsx';
 import { PatientHistoryDrawer } from './PatientHistoryDrawer.tsx';
 import { PENDING_PROTOCOL_STORAGE_KEY } from './RxProtocolsView.tsx';
+import { ClinicalPresetsManager, type PresetSectionKey } from './ClinicalPresetsManager.tsx';
 
 const CUSTOM_PROTOCOLS_KEY = 'suoxi_custom_rx_protocols_v1';
-const CUSTOM_ADVICE_KEY = 'suoxi_custom_advice_chips_v1';
 const GUIDE_DISMISSED_KEY = 'suoxi_desk_guide_dismissed_v1';
 
 interface VisibleSectionsState {
@@ -106,12 +102,20 @@ export const DoctorConsultationView: React.FC = () => {
     navigate,
   } = useApp();
 
+  const canManagePresets =
+    !currentUser ||
+    currentUser.role === 'doctor' ||
+    currentUser.role === 'super_admin' ||
+    currentUser.role === 'admin_manager';
+
   // Directory & Patient State
   const [patients, setPatients] = useState<Patient[]>([]);
   const [appointments, setAppointments] = useState<Appointment[]>([]);
   const [receptionQueue, setReceptionQueue] = useState<ReceptionQueueItem[]>([]);
-  const [liveProcedures, setLiveProcedures] = useState<Array<{ name: string; priceBDT: number; category: string }>>(PROCEDURE_OPTIONS);
+  const [liveProcedures, setLiveProcedures] = useState<Array<{ name: string; priceBDT: number; category: string }>>([]);
   const [retailProducts, setRetailProducts] = useState<InventoryItem[]>([]);
+  const [productSearch, setProductSearch] = useState('');
+  const [clinicalPresets, setClinicalPresets] = useState<ClinicalDeskPresets>(DEFAULT_CLINICAL_PRESETS);
   const [activePatient, setActivePatient] = useState<Patient | null>(null);
   const [patientSearch, setPatientSearch] = useState('');
   const [patientSearchError, setPatientSearchError] = useState('');
@@ -142,6 +146,12 @@ export const DoctorConsultationView: React.FC = () => {
   const [isHistoryDrawerOpen, setIsHistoryDrawerOpen] = useState(false);
   const [isProtocolsMenuOpen, setIsProtocolsMenuOpen] = useState(false);
   const [isManageSectionsOpen, setIsManageSectionsOpen] = useState(false);
+  const [presetsModalSection, setPresetsModalSection] = useState<PresetSectionKey | null>(null);
+  const [manageAdviceChips, setManageAdviceChips] = useState(false);
+  const [editingAdviceChipIdx, setEditingAdviceChipIdx] = useState<number | null>(null);
+  const [editingAdviceChipText, setEditingAdviceChipText] = useState('');
+  const [newAdvicePresetInput, setNewAdvicePresetInput] = useState('');
+  const [isSavingPresets, setIsSavingPresets] = useState(false);
   const [visibleSections, setVisibleSections] = useState<VisibleSectionsState>({
     skinDiagnostics: true,
     procedures: true,
@@ -156,18 +166,11 @@ export const DoctorConsultationView: React.FC = () => {
   const [isSaveTemplateOpen, setIsSaveTemplateOpen] = useState(false);
   const [newTemplateName, setNewTemplateName] = useState('');
   const [serverProtocols, setServerProtocols] = useState<RxProtocol[]>([]);
+  const [protocolsLoaded, setProtocolsLoaded] = useState(false);
   const [customProtocols, setCustomProtocols] = useState<RxProtocolPreset[]>(() => {
     try {
       const raw = localStorage.getItem(CUSTOM_PROTOCOLS_KEY);
       return raw ? (JSON.parse(raw) as RxProtocolPreset[]) : [];
-    } catch {
-      return [];
-    }
-  });
-  const [customAdviceChips, setCustomAdviceChips] = useState<string[]>(() => {
-    try {
-      const raw = localStorage.getItem(CUSTOM_ADVICE_KEY);
-      return raw ? (JSON.parse(raw) as string[]) : [];
     } catch {
       return [];
     }
@@ -221,33 +224,34 @@ export const DoctorConsultationView: React.FC = () => {
   const [isFinalizing, setIsFinalizing] = useState(false);
   const [createdPrescription, setCreatedPrescription] = useState<Prescription | null>(null);
 
-  // Load initial patients, live catalog treatments, retail Rx stock, and reception queue
+  // Load initial patients, live catalog treatments, retail Rx stock, clinical presets, and reception queue
   useEffect(() => {
+    const branchParam = activeBranchId && activeBranchId !== 'all' ? activeBranchId : undefined;
     Promise.all([
       api.patients.list(),
       api.appointments.list().catch(() => [] as Appointment[]),
       api.catalog.listTreatments({ activeOnly: true }).catch(() => []),
-      api.inventory.list({ branchId: activeBranchId || undefined }).catch(() => [] as InventoryItem[]),
-      api.reception.listQueue({ branchId: activeBranchId || undefined }).catch(() => [] as ReceptionQueueItem[]),
+      api.inventory.list({ branchId: branchParam }).catch(() => [] as InventoryItem[]),
+      api.reception.listQueue({ branchId: branchParam }).catch(() => [] as ReceptionQueueItem[]),
+      api.clinicalPresets.get().catch(() => DEFAULT_CLINICAL_PRESETS),
     ])
-      .then(([pts, apts, treatments, inv, queueRes]) => {
+      .then(([pts, apts, treatments, inv, queueRes, presetsData]) => {
         setPatients(pts);
         setAppointments(apts);
-        if (treatments && treatments.length > 0) {
-          setLiveProcedures(
-            treatments.map((t) => ({
-              name: t.name,
-              priceBDT: Number(t.basePriceBDT || 0),
-              category: t.categoryName || 'Clinical Procedure',
-            }))
-          );
-        }
+        setLiveProcedures(
+          (treatments || []).map((t) => ({
+            name: t.name,
+            priceBDT: Number(t.basePriceBDT || 0),
+            category: t.categoryName || 'Clinical Procedure',
+          }))
+        );
         setRetailProducts(
           (inv || []).filter((item) => item.isActive !== false && item.productType !== 'consumable' && item.status !== 'expired')
         );
         setReceptionQueue(
           (queueRes || []).filter((q) => q.status === 'Waiting in Lounge' || q.status === 'In Consultation')
         );
+        setClinicalPresets(presetsData);
         if (selectedPatientId) {
           const found = pts.find((p) => p.id === selectedPatientId);
           if (found) setActivePatient(found);
@@ -258,6 +262,51 @@ export const DoctorConsultationView: React.FC = () => {
       });
   }, [selectedPatientId, activeBranchId]);
 
+  // Live sync listeners for Treatments, Inventory Product Catalog, and Clinical Presets
+  useEffect(() => {
+    const branchParam = activeBranchId && activeBranchId !== 'all' ? activeBranchId : undefined;
+    const refreshTreatments = () => {
+      api.catalog
+        .listTreatments({ activeOnly: true })
+        .then((treatments) => {
+          setLiveProcedures(
+            (treatments || []).map((t) => ({
+              name: t.name,
+              priceBDT: Number(t.basePriceBDT || 0),
+              category: t.categoryName || 'Clinical Procedure',
+            }))
+          );
+        })
+        .catch(() => {});
+    };
+    const refreshInventory = () => {
+      api.inventory
+        .list({ branchId: branchParam })
+        .then((inv) => {
+          setRetailProducts(
+            (inv || []).filter((item) => item.isActive !== false && item.productType !== 'consumable' && item.status !== 'expired')
+          );
+        })
+        .catch(() => {});
+    };
+    const refreshPresets = (e: Event) => {
+      const detail = (e as CustomEvent<ClinicalDeskPresets>).detail;
+      if (detail) {
+        setClinicalPresets(detail);
+      } else {
+        api.clinicalPresets.get().then(setClinicalPresets).catch(() => {});
+      }
+    };
+    window.addEventListener('treatments-updated', refreshTreatments);
+    window.addEventListener('inventory-updated', refreshInventory);
+    window.addEventListener('clinical-presets-updated', refreshPresets);
+    return () => {
+      window.removeEventListener('treatments-updated', refreshTreatments);
+      window.removeEventListener('inventory-updated', refreshInventory);
+      window.removeEventListener('clinical-presets-updated', refreshPresets);
+    };
+  }, [activeBranchId]);
+
   // Load live Rx Protocols from central library + handle "Load in Desk" handoff
   useEffect(() => {
     const fetchProtocols = () => {
@@ -265,6 +314,7 @@ export const DoctorConsultationView: React.FC = () => {
         .list(true)
         .then((list) => {
           setServerProtocols(list);
+          setProtocolsLoaded(true);
 
           let pendingId: string | null = null;
           try {
@@ -457,10 +507,17 @@ export const DoctorConsultationView: React.FC = () => {
     [branches, activeBranchId]
   );
 
-  const contextualSuggestions = useMemo(
-    () => getContextualSuggestionsForDiagnosis(clinicalDiagnosis),
-    [clinicalDiagnosis]
-  );
+  const sortedCatalogProducts = useMemo(() => {
+    const sorted = sortCatalogProductsForDiagnosis(retailProducts, clinicalDiagnosis);
+    const q = productSearch.trim().toLowerCase();
+    if (!q) return sorted;
+    return sorted.filter(
+      (p) =>
+        p.name.toLowerCase().includes(q) ||
+        (p.brand || '').toLowerCase().includes(q) ||
+        (p.category || '').toLowerCase().includes(q)
+    );
+  }, [retailProducts, clinicalDiagnosis, productSearch]);
 
   // Combined examination & history summary string for API consultation record
   const composedExaminationNotes = useMemo(() => {
@@ -609,43 +666,77 @@ export const DoctorConsultationView: React.FC = () => {
     setMedicines((prev) => prev.filter((_, idx) => idx !== index));
   };
 
+  // Dynamic Advice Library Helpers (persisted in backend DB via /api/v1/clinical-presets)
+  const updateAdviceChipsLibrary = async (nextChips: string[], toastTitle?: string) => {
+    setIsSavingPresets(true);
+    try {
+      const saved = await api.clinicalPresets.update({ adviceChips: nextChips });
+      setClinicalPresets(saved);
+      window.dispatchEvent(new CustomEvent('clinical-presets-updated', { detail: saved }));
+      if (toastTitle) {
+        addToast({ type: 'success', title: toastTitle });
+      }
+    } catch (err: unknown) {
+      addToast({
+        type: 'error',
+        title: 'Failed to save advice presets',
+        description: (err as Error).message,
+      });
+    } finally {
+      setIsSavingPresets(false);
+    }
+  };
+
   // Advice actions
-  const handleAddAdvice = (saveToLibrary = false) => {
+  const handleAddAdvice = async (saveToLibrary = false) => {
     const text = adviceInput.trim();
     if (!text) return;
     if (!adviceList.includes(text)) {
       setAdviceList((prev) => [...prev, text]);
     }
-    if (saveToLibrary && !QUICK_ADVICE_CHIPS.includes(text) && !customAdviceChips.includes(text)) {
-      const updated = [text, ...customAdviceChips];
-      setCustomAdviceChips(updated);
-      try {
-        localStorage.setItem(CUSTOM_ADVICE_KEY, JSON.stringify(updated));
-      } catch {
-        // ignore
-      }
-      addToast({
-        type: 'success',
-        title: 'Advice Saved for Later',
-        description: 'Added to your reusable quick advice library.',
-      });
-    }
     setAdviceInput('');
+    if (saveToLibrary && !clinicalPresets.adviceChips.some((c) => c.toLowerCase() === text.toLowerCase())) {
+      await updateAdviceChipsLibrary([text, ...clinicalPresets.adviceChips], 'Advice saved to quick library');
+    } else if (saveToLibrary) {
+      addToast({ type: 'info', title: 'Already saved in quick advice library' });
+    }
   };
 
-  const handleSaveSingleAdviceChip = (text: string) => {
-    if (QUICK_ADVICE_CHIPS.includes(text) || customAdviceChips.includes(text)) {
+  const handleSaveSingleAdviceChip = async (text: string) => {
+    if (clinicalPresets.adviceChips.some((c) => c.toLowerCase() === text.toLowerCase())) {
       addToast({ type: 'info', title: 'Already in Quick Advice Library' });
       return;
     }
-    const updated = [text, ...customAdviceChips];
-    setCustomAdviceChips(updated);
-    try {
-      localStorage.setItem(CUSTOM_ADVICE_KEY, JSON.stringify(updated));
-    } catch {
-      // ignore
+    await updateAdviceChipsLibrary([text, ...clinicalPresets.adviceChips], 'Saved to Quick Advice Library');
+  };
+
+  const handleAddPresetAdviceChip = async () => {
+    const text = newAdvicePresetInput.trim();
+    if (!text) return;
+    if (clinicalPresets.adviceChips.some((c) => c.toLowerCase() === text.toLowerCase())) {
+      addToast({ type: 'info', title: 'Advice chip already exists' });
+      return;
     }
-    addToast({ type: 'success', title: 'Saved to Quick Advice Library' });
+    setNewAdvicePresetInput('');
+    await updateAdviceChipsLibrary([...clinicalPresets.adviceChips, text], 'Added quick advice chip');
+  };
+
+  const handleSaveEditedAdviceChip = async (idx: number) => {
+    const trimmed = editingAdviceChipText.trim();
+    if (!trimmed) return;
+    const oldText = clinicalPresets.adviceChips[idx];
+    const next = clinicalPresets.adviceChips.map((item, i) => (i === idx ? trimmed : item));
+    setEditingAdviceChipIdx(null);
+    if (oldText && adviceList.includes(oldText)) {
+      setAdviceList((prev) => prev.map((a) => (a === oldText ? trimmed : a)));
+    }
+    await updateAdviceChipsLibrary(next, 'Updated advice chip');
+  };
+
+  const handleDeleteAdviceChip = async (idx: number) => {
+    if (editingAdviceChipIdx === idx) setEditingAdviceChipIdx(null);
+    const next = clinicalPresets.adviceChips.filter((_, i) => i !== idx);
+    await updateAdviceChipsLibrary(next, 'Deleted advice chip');
   };
 
   const moveAdvice = (idx: number, dir: -1 | 1) => {
@@ -838,14 +929,12 @@ export const DoctorConsultationView: React.FC = () => {
     setIsPushingCashier(true);
     try {
       const items = recommendedProcedures.map((procName) => {
-        const matched =
-          liveProcedures.find((p) => p.name === procName) ||
-          PROCEDURE_OPTIONS.find((p) => p.name === procName);
+        const matched = liveProcedures.find((p) => p.name === procName);
         return {
           description: procName,
           itemType: 'procedure' as const,
           quantity: 1,
-          unitPriceBDT: matched ? matched.priceBDT : 3500,
+          unitPriceBDT: matched ? matched.priceBDT : 0,
           discountBDT: 0,
         };
       });
@@ -1015,10 +1104,9 @@ export const DoctorConsultationView: React.FC = () => {
   };
 
   const allProtocols: Array<RxProtocol | RxProtocolPreset> =
-    serverProtocols.length > 0
+    protocolsLoaded
       ? [...customProtocols, ...serverProtocols]
       : [...customProtocols, ...RX_PROTOCOLS];
-  const allAdviceChips = [...customAdviceChips, ...QUICK_ADVICE_CHIPS];
   const photoCount = patientDocuments.filter(
     (d) => d.category === 'Before-After Photos' || d.type === 'clinical_photo'
   ).length;
@@ -1555,8 +1643,23 @@ export const DoctorConsultationView: React.FC = () => {
           </div>
         </div>
 
-        {/* Right Controls: Manage Sections, Focus Layout, Hide Preview */}
+        {/* Right Controls: Edit Presets, Manage Sections, Focus Layout, Hide Preview */}
         <div className="flex items-center gap-2 flex-wrap">
+          {canManagePresets && (
+            <button
+              type="button"
+              onClick={() => {
+                setPresetsModalSection('complaintChips');
+                setIsProtocolsMenuOpen(false);
+                setIsManageSectionsOpen(false);
+              }}
+              className="px-3 py-2 rounded-xl bg-white border border-slate-200 hover:border-[#0DA54F]/50 hover:bg-emerald-50/40 text-xs font-semibold text-slate-700 flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Pencil className="w-3.5 h-3.5 text-[#0DA54F]" />
+              <span>Edit Presets</span>
+            </button>
+          )}
+
           <div className="relative">
             <button
               type="button"
@@ -1654,32 +1757,50 @@ export const DoctorConsultationView: React.FC = () => {
 
           {/* 1A. Chief Complaints */}
           <div className="bg-white rounded-2xl border border-slate-200/90 p-4 space-y-2.5">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <label className="text-xs font-bold text-slate-900">
                 1. Chief Complaints
               </label>
-              <span className="text-[11px] text-slate-400">Presenting concern</span>
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] text-slate-400">Presenting concern</span>
+                {canManagePresets && (
+                  <button
+                    type="button"
+                    onClick={() => setPresetsModalSection('complaintChips')}
+                    className="text-[11px] font-semibold text-[#0DA54F] hover:underline flex items-center gap-1 cursor-pointer"
+                  >
+                    <Pencil className="w-3 h-3" />
+                    <span>Edit</span>
+                  </button>
+                )}
+              </div>
             </div>
 
-            <div className="flex flex-wrap gap-1.5">
-              {COMPLAINT_CHIPS.map((chip) => {
-                const active = chiefComplaints.toLowerCase().includes(chip.toLowerCase());
-                return (
-                  <button
-                    key={chip}
-                    type="button"
-                    onClick={() => appendTextLine(chiefComplaints, setChiefComplaints, chip)}
-                    className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-all cursor-pointer ${
-                      active
-                        ? 'bg-emerald-50 text-[#0DA54F] border-emerald-300 font-semibold'
-                        : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
-                    }`}
-                  >
-                    + {chip}
-                  </button>
-                );
-              })}
-            </div>
+            {clinicalPresets.complaintChips.length === 0 ? (
+              <p className="text-[11px] text-slate-400 italic">
+                No quick chips saved. Click Edit to add chips.
+              </p>
+            ) : (
+              <div className="flex flex-wrap gap-1.5">
+                {clinicalPresets.complaintChips.map((chip) => {
+                  const active = chiefComplaints.toLowerCase().includes(chip.toLowerCase());
+                  return (
+                    <button
+                      key={chip}
+                      type="button"
+                      onClick={() => appendTextLine(chiefComplaints, setChiefComplaints, chip)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-all cursor-pointer ${
+                        active
+                          ? 'bg-emerald-50 text-[#0DA54F] border-emerald-300 font-semibold'
+                          : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      + {chip}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
 
             <textarea
               rows={2}
@@ -1692,34 +1813,52 @@ export const DoctorConsultationView: React.FC = () => {
 
           {/* 1B. Past History (includes laser/peel safety flags as compact chips) */}
           <div className="bg-white rounded-2xl border border-slate-200/90 p-4 space-y-2.5">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <label className="text-xs font-bold text-slate-900">
                 2. Past History
               </label>
-              <span className="text-[11px] text-slate-400">Medical &amp; safety flags</span>
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] text-slate-400">Medical &amp; safety flags</span>
+                {canManagePresets && (
+                  <button
+                    type="button"
+                    onClick={() => setPresetsModalSection('pastHistoryChips')}
+                    className="text-[11px] font-semibold text-[#0DA54F] hover:underline flex items-center gap-1 cursor-pointer"
+                  >
+                    <Pencil className="w-3 h-3" />
+                    <span>Edit</span>
+                  </button>
+                )}
+              </div>
             </div>
 
-            <div className="flex flex-wrap gap-1.5">
-              {PAST_HISTORY_CHIPS.map(({ label, critical }) => {
-                const selected = pastHistoryFlags.includes(label);
-                return (
-                  <button
-                    key={label}
-                    type="button"
-                    onClick={() => toggleArrayItem(setPastHistoryFlags, label)}
-                    className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-all active:scale-[0.98] cursor-pointer ${
-                      selected
-                        ? critical
-                          ? 'bg-rose-50 text-rose-700 border-rose-300 font-semibold'
-                          : 'bg-emerald-50 text-[#0DA54F] border-emerald-300 font-semibold'
-                        : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
-                    }`}
-                  >
-                    {label}
-                  </button>
-                );
-              })}
-            </div>
+            {clinicalPresets.pastHistoryChips.length === 0 ? (
+              <p className="text-[11px] text-slate-400 italic">
+                No quick chips saved. Click Edit to add chips.
+              </p>
+            ) : (
+              <div className="flex flex-wrap gap-1.5">
+                {clinicalPresets.pastHistoryChips.map(({ label, critical }) => {
+                  const selected = pastHistoryFlags.includes(label);
+                  return (
+                    <button
+                      key={label}
+                      type="button"
+                      onClick={() => toggleArrayItem(setPastHistoryFlags, label)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-all active:scale-[0.98] cursor-pointer ${
+                        selected
+                          ? critical
+                            ? 'bg-rose-50 text-rose-700 border-rose-300 font-semibold'
+                            : 'bg-emerald-50 text-[#0DA54F] border-emerald-300 font-semibold'
+                          : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
 
             <textarea
               rows={2}
@@ -1732,32 +1871,50 @@ export const DoctorConsultationView: React.FC = () => {
 
           {/* 1C. History Of Operation */}
           <div className="bg-white rounded-2xl border border-slate-200/90 p-4 space-y-2.5">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <label className="text-xs font-bold text-slate-900">
                 3. History Of Operation
               </label>
-              <span className="text-[11px] text-slate-400">Surgical &amp; aesthetic</span>
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] text-slate-400">Surgical &amp; aesthetic</span>
+                {canManagePresets && (
+                  <button
+                    type="button"
+                    onClick={() => setPresetsModalSection('operationHistoryChips')}
+                    className="text-[11px] font-semibold text-[#0DA54F] hover:underline flex items-center gap-1 cursor-pointer"
+                  >
+                    <Pencil className="w-3 h-3" />
+                    <span>Edit</span>
+                  </button>
+                )}
+              </div>
             </div>
 
-            <div className="flex flex-wrap gap-1.5">
-              {OPERATION_HISTORY_CHIPS.map((chip) => {
-                const active = operationHistoryNotes.toLowerCase().includes(chip.toLowerCase());
-                return (
-                  <button
-                    key={chip}
-                    type="button"
-                    onClick={() => appendTextLine(operationHistoryNotes, setOperationHistoryNotes, chip)}
-                    className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-all cursor-pointer ${
-                      active
-                        ? 'bg-emerald-50 text-[#0DA54F] border-emerald-300 font-semibold'
-                        : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
-                    }`}
-                  >
-                    + {chip}
-                  </button>
-                );
-              })}
-            </div>
+            {clinicalPresets.operationHistoryChips.length === 0 ? (
+              <p className="text-[11px] text-slate-400 italic">
+                No quick chips saved. Click Edit to add chips.
+              </p>
+            ) : (
+              <div className="flex flex-wrap gap-1.5">
+                {clinicalPresets.operationHistoryChips.map((chip) => {
+                  const active = operationHistoryNotes.toLowerCase().includes(chip.toLowerCase());
+                  return (
+                    <button
+                      key={chip}
+                      type="button"
+                      onClick={() => appendTextLine(operationHistoryNotes, setOperationHistoryNotes, chip)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-all cursor-pointer ${
+                        active
+                          ? 'bg-emerald-50 text-[#0DA54F] border-emerald-300 font-semibold'
+                          : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      + {chip}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
 
             <textarea
               rows={2}
@@ -1770,32 +1927,50 @@ export const DoctorConsultationView: React.FC = () => {
 
           {/* 1D. Investigation */}
           <div className="bg-white rounded-2xl border border-slate-200/90 p-4 space-y-2.5">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <label className="text-xs font-bold text-slate-900">
                 4. Investigation
               </label>
-              <span className="text-[11px] text-slate-400">Lab &amp; skin screening</span>
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] text-slate-400">Lab &amp; skin screening</span>
+                {canManagePresets && (
+                  <button
+                    type="button"
+                    onClick={() => setPresetsModalSection('investigationChips')}
+                    className="text-[11px] font-semibold text-[#0DA54F] hover:underline flex items-center gap-1 cursor-pointer"
+                  >
+                    <Pencil className="w-3 h-3" />
+                    <span>Edit</span>
+                  </button>
+                )}
+              </div>
             </div>
 
-            <div className="flex flex-wrap gap-1.5">
-              {INVESTIGATION_CHIPS.map((test) => {
-                const active = investigations.toLowerCase().includes(test.toLowerCase());
-                return (
-                  <button
-                    key={test}
-                    type="button"
-                    onClick={() => appendTextLine(investigations, setInvestigations, test)}
-                    className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-all cursor-pointer ${
-                      active
-                        ? 'bg-emerald-50 text-[#0DA54F] border-emerald-300 font-semibold'
-                        : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
-                    }`}
-                  >
-                    + {test}
-                  </button>
-                );
-              })}
-            </div>
+            {clinicalPresets.investigationChips.length === 0 ? (
+              <p className="text-[11px] text-slate-400 italic">
+                No quick chips saved. Click Edit to add chips.
+              </p>
+            ) : (
+              <div className="flex flex-wrap gap-1.5">
+                {clinicalPresets.investigationChips.map((test) => {
+                  const active = investigations.toLowerCase().includes(test.toLowerCase());
+                  return (
+                    <button
+                      key={test}
+                      type="button"
+                      onClick={() => appendTextLine(investigations, setInvestigations, test)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-all cursor-pointer ${
+                        active
+                          ? 'bg-emerald-50 text-[#0DA54F] border-emerald-300 font-semibold'
+                          : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      + {test}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
 
             <textarea
               rows={2}
@@ -1808,32 +1983,50 @@ export const DoctorConsultationView: React.FC = () => {
 
           {/* 1E. Provisional Diagnosis */}
           <div className="bg-white rounded-2xl border border-slate-200/90 p-4 space-y-2.5">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <label className="text-xs font-bold text-slate-900">
                 5. Provisional Diagnosis <span className="text-rose-500">*</span>
               </label>
-              <span className="text-[11px] text-slate-400">Syncs Rx suggestions</span>
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] text-slate-400">Syncs Rx suggestions</span>
+                {canManagePresets && (
+                  <button
+                    type="button"
+                    onClick={() => setPresetsModalSection('diagnosisPresets')}
+                    className="text-[11px] font-semibold text-[#0DA54F] hover:underline flex items-center gap-1 cursor-pointer"
+                  >
+                    <Pencil className="w-3 h-3" />
+                    <span>Edit</span>
+                  </button>
+                )}
+              </div>
             </div>
 
-            <div className="flex flex-wrap gap-1.5">
-              {DIAGNOSIS_PRESETS.map((diag) => {
-                const active = clinicalDiagnosis === diag;
-                return (
-                  <button
-                    key={diag}
-                    type="button"
-                    onClick={() => setClinicalDiagnosis(active ? '' : diag)}
-                    className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-all active:scale-[0.98] cursor-pointer ${
-                      active
-                        ? 'bg-[#0DA54F] text-white border-[#0DA54F]'
-                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:border-[#0DA54F]/40 hover:bg-emerald-50/40'
-                    }`}
-                  >
-                    {diag}
-                  </button>
-                );
-              })}
-            </div>
+            {clinicalPresets.diagnosisPresets.length === 0 ? (
+              <p className="text-[11px] text-slate-400 italic">
+                No diagnosis presets saved. Click Edit to add presets.
+              </p>
+            ) : (
+              <div className="flex flex-wrap gap-1.5">
+                {clinicalPresets.diagnosisPresets.map((diag) => {
+                  const active = clinicalDiagnosis === diag;
+                  return (
+                    <button
+                      key={diag}
+                      type="button"
+                      onClick={() => setClinicalDiagnosis(active ? '' : diag)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-all active:scale-[0.98] cursor-pointer ${
+                        active
+                          ? 'bg-[#0DA54F] text-white border-[#0DA54F]'
+                          : 'bg-slate-50 text-slate-700 border-slate-200 hover:border-[#0DA54F]/40 hover:bg-emerald-50/40'
+                      }`}
+                    >
+                      {diag}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
 
             <textarea
               rows={2}
@@ -1940,11 +2133,23 @@ export const DoctorConsultationView: React.FC = () => {
 
               {/* Target Aesthetic Zones */}
               <div>
-                <label className="block text-[11px] font-semibold text-slate-600 mb-1.5">
-                  Target Treatment Zones
-                </label>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="block text-[11px] font-semibold text-slate-600">
+                    Target Treatment Zones
+                  </label>
+                  {canManagePresets && (
+                    <button
+                      type="button"
+                      onClick={() => setPresetsModalSection('targetZones')}
+                      className="text-[11px] font-semibold text-[#0DA54F] hover:underline flex items-center gap-1 cursor-pointer"
+                    >
+                      <Pencil className="w-3 h-3" />
+                      <span>Edit</span>
+                    </button>
+                  )}
+                </div>
                 <div className="flex flex-wrap gap-1.5">
-                  {TARGET_ZONES.map((zone) => {
+                  {clinicalPresets.targetZones.map((zone) => {
                     const selected = targetZones.includes(zone);
                     return (
                       <button
@@ -1966,11 +2171,23 @@ export const DoctorConsultationView: React.FC = () => {
 
               {/* Examination Findings Quick Chips + Notes */}
               <div className="space-y-2 pt-1 border-t border-slate-100">
-                <label className="block text-[11px] font-semibold text-slate-600">
-                  Dermoscopy / Clinical Findings
-                </label>
+                <div className="flex items-center justify-between">
+                  <label className="block text-[11px] font-semibold text-slate-600">
+                    Dermoscopy / Clinical Findings
+                  </label>
+                  {canManagePresets && (
+                    <button
+                      type="button"
+                      onClick={() => setPresetsModalSection('examFindingChips')}
+                      className="text-[11px] font-semibold text-[#0DA54F] hover:underline flex items-center gap-1 cursor-pointer"
+                    >
+                      <Pencil className="w-3 h-3" />
+                      <span>Edit</span>
+                    </button>
+                  )}
+                </div>
                 <div className="flex flex-wrap gap-1.5">
-                  {EXAM_FINDING_CHIPS.map((finding) => {
+                  {clinicalPresets.examFindingChips.map((finding) => {
                     const active = examFindings.includes(finding);
                     return (
                       <button
@@ -2053,29 +2270,44 @@ export const DoctorConsultationView: React.FC = () => {
                 </button>
               </div>
 
-              <div className="flex flex-wrap gap-1.5">
-                {liveProcedures.map((proc) => {
-                  const selected = recommendedProcedures.includes(proc.name);
-                  return (
-                    <button
-                      key={proc.name}
-                      type="button"
-                      onClick={() => toggleArrayItem(setRecommendedProcedures, proc.name)}
-                      className={`px-2.5 py-1.5 rounded-lg text-[11px] font-medium border transition-all active:scale-[0.98] cursor-pointer flex items-center gap-1.5 ${
-                        selected
-                          ? 'bg-[#0DA54F] text-white border-[#0DA54F] font-semibold'
-                          : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
-                      }`}
-                    >
-                      {selected && <Check className="w-3 h-3" />}
-                      <span>{proc.name}</span>
-                      <span className={`text-[10px] font-mono ${selected ? 'text-emerald-100' : 'text-slate-400'}`}>
-                        {formatBDT(proc.priceBDT)}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
+              {liveProcedures.length === 0 ? (
+                <div className="p-3 rounded-xl border border-dashed border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="text-slate-600">
+                    No active treatments in Treatment List.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => navigate('/treatments')}
+                    className="px-2.5 py-1 rounded-lg bg-white border border-slate-300 hover:bg-slate-50 text-[11px] font-semibold text-[#0DA54F] cursor-pointer whitespace-nowrap"
+                  >
+                    Add in Treatment List →
+                  </button>
+                </div>
+              ) : (
+                <div className="flex flex-wrap gap-1.5">
+                  {liveProcedures.map((proc) => {
+                    const selected = recommendedProcedures.includes(proc.name);
+                    return (
+                      <button
+                        key={proc.name}
+                        type="button"
+                        onClick={() => toggleArrayItem(setRecommendedProcedures, proc.name)}
+                        className={`px-2.5 py-1.5 rounded-lg text-[11px] font-medium border transition-all active:scale-[0.98] cursor-pointer flex items-center gap-1.5 ${
+                          selected
+                            ? 'bg-[#0DA54F] text-white border-[#0DA54F] font-semibold'
+                            : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                        }`}
+                      >
+                        {selected && <Check className="w-3 h-3" />}
+                        <span>{proc.name}</span>
+                        <span className={`text-[10px] font-mono tabular-nums ${selected ? 'text-emerald-100' : 'text-slate-400'}`}>
+                          {formatBDT(proc.priceBDT)}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
 
               <div className="flex items-center gap-2">
                 <input
@@ -2118,31 +2350,46 @@ export const DoctorConsultationView: React.FC = () => {
               </span>
             </div>
 
-            {/* Contextual Quick Suggestions */}
-            <div className="p-3 rounded-xl bg-emerald-50/50 border border-emerald-200/70 space-y-2">
-              <p className="text-[10.5px] font-bold uppercase tracking-wider text-[#0DA54F]">
-                Usual Regimen for {clinicalDiagnosis ? clinicalDiagnosis.split('(')[0].trim() : 'Skin Care'}
-              </p>
-              <div className="flex flex-wrap gap-1.5">
-                {contextualSuggestions.map((sug, idx) => (
+            {/* Live Aesthetic Product Catalog (100% Dynamic from Inventory) */}
+            {retailProducts.length === 0 ? (
+              <div className="p-3 rounded-xl border border-dashed border-slate-200 bg-slate-50/70 space-y-1.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-slate-600 flex items-center gap-1.5">
+                    <Boxes className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    <span>No active products in Aesthetic Product Catalog.</span>
+                  </span>
                   <button
-                    key={idx}
                     type="button"
-                    onClick={() => handleAddMedicine(sug)}
-                    className="px-2.5 py-1 rounded-lg bg-white hover:bg-emerald-50 border border-emerald-200 text-[11px] font-medium text-slate-800 transition-colors cursor-pointer"
+                    onClick={() => navigate('/inventory/products')}
+                    className="px-2.5 py-1 rounded-lg bg-white border border-slate-300 hover:bg-slate-50 text-[11px] font-semibold text-[#0DA54F] cursor-pointer whitespace-nowrap"
                   >
-                    + {sug.name} <span className="text-[#0DA54F] font-semibold">{sug.form}</span>
+                    Open Product Catalog →
                   </button>
-                ))}
+                </div>
+                <p className="text-[11px] text-slate-400">
+                  Add retail or dual-use skincare products in Product Catalog, or click &ldquo;+ Add medicine / skincare&rdquo; below to prescribe manually.
+                </p>
               </div>
-
-              {retailProducts.length > 0 && (
-                <div className="pt-2 border-t border-emerald-200/60 space-y-1.5">
-                  <p className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
-                    Clinic Retail &amp; Topical Stock (Live Inventory)
+            ) : (
+              <div className="p-3 rounded-xl bg-emerald-50/50 border border-emerald-200/70 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-[10.5px] font-bold uppercase tracking-wider text-[#0DA54F]">
+                    Aesthetic Product Catalog ({retailProducts.length} active)
                   </p>
-                  <div className="flex flex-wrap gap-1.5">
-                    {retailProducts.slice(0, 8).map((prod) => (
+                  {retailProducts.length > 6 && (
+                    <input
+                      type="text"
+                      value={productSearch}
+                      onChange={(e) => setProductSearch(e.target.value)}
+                      placeholder="Filter products..."
+                      className="rounded-lg border border-emerald-200 bg-white px-2.5 py-1 text-[11px] outline-none focus:border-[#0DA54F]"
+                    />
+                  )}
+                </div>
+                <div className="flex flex-wrap gap-1.5 max-h-40 overflow-y-auto">
+                  {sortedCatalogProducts.map((prod) => {
+                    const form = inferMedicineFormFromProduct(prod.name, prod.category);
+                    return (
                       <button
                         key={prod.id}
                         type="button"
@@ -2150,31 +2397,24 @@ export const DoctorConsultationView: React.FC = () => {
                           handleAddMedicine({
                             name: prod.name,
                             genericName: prod.brand || prod.category || '',
-                            form: prod.name.toLowerCase().includes('serum')
-                              ? 'Serum'
-                              : prod.name.toLowerCase().includes('sunscreen') || prod.name.toLowerCase().includes('spf')
-                              ? 'Sunscreen'
-                              : prod.name.toLowerCase().includes('cleanser') || prod.name.toLowerCase().includes('wash')
-                              ? 'Facewash'
-                              : prod.name.toLowerCase().includes('gel')
-                              ? 'Gel'
-                              : 'Cream',
+                            form,
                             dosage: 'AM + PM',
                             duration: '30 days',
-                            instructions: 'Apply evenly on clean skin as directed',
+                            instructions: prod.usageProtocol || 'Apply evenly on clean skin as directed',
                             instructionsBn: 'পরিষ্কার ত্বকে নির্দেশনা অনুযায়ী ব্যবহার করুন',
                           })
                         }
-                        className="px-2 py-1 rounded-lg bg-white hover:bg-emerald-50 border border-slate-200 text-[10.5px] font-medium text-slate-700 transition-colors cursor-pointer"
+                        className="px-2.5 py-1 rounded-lg bg-white hover:bg-emerald-50 border border-emerald-200 text-[11px] font-medium text-slate-800 transition-colors cursor-pointer"
                       >
                         + {prod.name}{' '}
-                        <span className="text-[10px] font-mono text-slate-400">({prod.currentStock})</span>
+                        <span className="text-[#0DA54F] font-semibold">{form}</span>{' '}
+                        <span className="text-[10px] font-mono text-slate-400 tabular-nums">({prod.currentStock})</span>
                       </button>
-                    ))}
-                  </div>
+                    );
+                  })}
                 </div>
-              )}
-            </div>
+              </div>
+            )}
 
             {/* Editable Medicine / Skincare Cards */}
             <div className="space-y-2.5">
@@ -2398,11 +2638,32 @@ export const DoctorConsultationView: React.FC = () => {
             </button>
           </div>
 
-          {/* 2C. Advice (Bilingual Quick Chips + Bookmark Library) */}
+          {/* 2C. Advice (Dynamic Bilingual Quick Chips + Inline Add/Edit/Delete) */}
           <div className="bg-white rounded-2xl border border-slate-200/90 p-4 space-y-3">
-            <span className="block text-xs font-bold text-slate-900">
-              Advice (Bilingual EN / BN)
-            </span>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-bold text-slate-900">
+                Advice (Bilingual EN / BN)
+              </span>
+              {canManagePresets && (
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setManageAdviceChips((v) => !v);
+                      setEditingAdviceChipIdx(null);
+                    }}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap ${
+                      manageAdviceChips
+                        ? 'bg-slate-900 text-white border-slate-900'
+                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    <Pencil className="w-3 h-3" />
+                    <span>{manageAdviceChips ? 'Done' : 'Edit / Delete Chips'}</span>
+                  </button>
+                </div>
+              )}
+            </div>
 
             {adviceList.length > 0 && (
               <div className="space-y-1.5">
@@ -2420,6 +2681,7 @@ export const DoctorConsultationView: React.FC = () => {
                     <div className="flex items-center gap-1 shrink-0 text-slate-400">
                       <button
                         type="button"
+                        disabled={isSavingPresets}
                         onClick={() => handleSaveSingleAdviceChip(adv)}
                         className="p-1 hover:text-[#0DA54F] cursor-pointer"
                         title="Save to quick advice library"
@@ -2483,6 +2745,7 @@ export const DoctorConsultationView: React.FC = () => {
               </button>
               <button
                 type="button"
+                disabled={isSavingPresets}
                 onClick={() => handleAddAdvice(true)}
                 className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-1 cursor-pointer"
               >
@@ -2491,26 +2754,150 @@ export const DoctorConsultationView: React.FC = () => {
               </button>
             </div>
 
-            {/* Quick Advice Chips */}
-            <div className="flex flex-wrap gap-1.5 pt-1">
-              {allAdviceChips.map((chip, idx) => {
-                const selected = adviceList.includes(chip);
-                return (
+            {/* Dynamic Quick Advice Chips (Manage Mode or Quick Click Mode) */}
+            {manageAdviceChips ? (
+              <div className="p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-bold text-slate-700">
+                    Manage Saved Advice Chips ({clinicalPresets.adviceChips.length})
+                  </span>
                   <button
-                    key={idx}
                     type="button"
-                    onClick={() => toggleArrayItem(setAdviceList, chip)}
-                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bengali border text-left transition-all cursor-pointer ${
-                      selected
-                        ? 'bg-emerald-50 text-[#0DA54F] border-emerald-300 font-semibold'
-                        : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
-                    }`}
+                    onClick={() => setPresetsModalSection('adviceChips')}
+                    className="text-[11px] font-semibold text-[#0DA54F] hover:underline cursor-pointer"
                   >
-                    + {chip}
+                    Open Full Presets Manager →
                   </button>
-                );
-              })}
-            </div>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={newAdvicePresetInput}
+                    onChange={(e) => setNewAdvicePresetInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleAddPresetAdviceChip();
+                      }
+                    }}
+                    placeholder="Add new advice chip (EN / বাংলা)..."
+                    className="flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-bengali focus:border-[#0DA54F] outline-none"
+                  />
+                  <button
+                    type="button"
+                    disabled={isSavingPresets || !newAdvicePresetInput.trim()}
+                    onClick={handleAddPresetAdviceChip}
+                    className="px-3 py-1.5 rounded-lg bg-[#0DA54F] hover:bg-[#0a8740] disabled:opacity-50 text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
+                  >
+                    + Save Chip
+                  </button>
+                </div>
+
+                {clinicalPresets.adviceChips.length === 0 ? (
+                  <p className="text-[11px] text-slate-500 italic py-2">
+                    No saved advice chips. Add one above or via &ldquo;Add and save for later&rdquo;.
+                  </p>
+                ) : (
+                  <div className="space-y-1.5 max-h-56 overflow-y-auto">
+                    {clinicalPresets.adviceChips.map((chip, idx) => (
+                      <div
+                        key={idx}
+                        className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white flex items-center justify-between gap-2 text-xs"
+                      >
+                        {editingAdviceChipIdx === idx ? (
+                          <div className="flex-1 flex items-center gap-1.5">
+                            <input
+                              type="text"
+                              autoFocus
+                              value={editingAdviceChipText}
+                              onChange={(e) => setEditingAdviceChipText(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  handleSaveEditedAdviceChip(idx);
+                                } else if (e.key === 'Escape') {
+                                  setEditingAdviceChipIdx(null);
+                                }
+                              }}
+                              className="flex-1 rounded-md border border-[#0DA54F] px-2 py-1 text-xs font-bengali outline-none"
+                            />
+                            <button
+                              type="button"
+                              disabled={isSavingPresets || !editingAdviceChipText.trim()}
+                              onClick={() => handleSaveEditedAdviceChip(idx)}
+                              className="p-1 rounded bg-[#0DA54F] text-white cursor-pointer"
+                              title="Save"
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setEditingAdviceChipIdx(null)}
+                              className="p-1 rounded border border-slate-200 text-slate-500 cursor-pointer"
+                              title="Cancel"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ) : (
+                          <>
+                            <span className="font-bengali text-slate-800 flex-1 break-words">{chip}</span>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                disabled={isSavingPresets}
+                                onClick={() => {
+                                  setEditingAdviceChipIdx(idx);
+                                  setEditingAdviceChipText(chip);
+                                }}
+                                className="p-1 text-slate-400 hover:text-[#0DA54F] cursor-pointer"
+                                title="Edit advice chip"
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isSavingPresets}
+                                onClick={() => handleDeleteAdviceChip(idx)}
+                                className="p-1 text-slate-400 hover:text-rose-600 cursor-pointer"
+                                title="Delete advice chip"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ) : clinicalPresets.adviceChips.length === 0 ? (
+              <p className="text-[11px] text-slate-400 italic pt-1">
+                No saved advice presets yet. Type above and click &ldquo;Add and save for later&rdquo; or click &ldquo;Edit / Delete Chips&rdquo;.
+              </p>
+            ) : (
+              <div className="flex flex-wrap gap-1.5 pt-1">
+                {clinicalPresets.adviceChips.map((chip, idx) => {
+                  const selected = adviceList.includes(chip);
+                  return (
+                    <button
+                      key={idx}
+                      type="button"
+                      onClick={() => toggleArrayItem(setAdviceList, chip)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bengali border text-left transition-all cursor-pointer ${
+                        selected
+                          ? 'bg-emerald-50 text-[#0DA54F] border-emerald-300 font-semibold'
+                          : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      + {chip}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           {/* 2D. Automated Contraindication & Allergy Check Banner */}
@@ -2980,6 +3367,37 @@ export const DoctorConsultationView: React.FC = () => {
                 </div>
               </div>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* 10. CLINICAL QUICK CHIPS & ADVICE PRESETS MODAL */}
+      {presetsModalSection && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-[2px]">
+          <div className="w-full max-w-5xl max-h-[90vh] overflow-y-auto bg-slate-50 rounded-2xl border border-slate-200 shadow-2xl p-5 space-y-4 animate-suoxi-pop">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  Manage Consultation Quick Chips &amp; Advice Presets
+                </h3>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Add, edit, delete, or reorder preset options for every Consultation Desk section.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPresetsModalSection(null)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-800 hover:bg-white cursor-pointer"
+                aria-label="Close presets manager"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <ClinicalPresetsManager
+              initialSection={presetsModalSection}
+              compact
+              onClose={() => setPresetsModalSection(null)}
+            />
           </div>
         </div>
       )}

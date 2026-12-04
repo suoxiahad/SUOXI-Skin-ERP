@@ -272,10 +272,12 @@ class AppointmentRepository {
     date: string,
     startTime: string,
     endTime: string,
-    excludeAppointmentId?: string
+    excludeAppointmentId?: string,
+    bufferMinutes = 0
   ): ConflictCheckResult {
     const startMins = timeToMinutes(startTime);
     const endMins = timeToMinutes(endTime);
+    const buffer = Math.max(0, Number(bufferMinutes || 0));
     const conflicts: ConflictCheckResult['conflicts'] = [];
 
     for (const apt of this.appointments.values()) {
@@ -286,7 +288,7 @@ class AppointmentRepository {
       const aptStartMins = timeToMinutes(apt.start_time);
       const aptEndMins = timeToMinutes(apt.end_time);
 
-      const hasTimeOverlap = startMins < aptEndMins && endMins > aptStartMins;
+      const hasTimeOverlap = startMins < aptEndMins + buffer && endMins + buffer > aptStartMins;
       if (!hasTimeOverlap) continue;
 
       if (apt.provider_id === providerId) {
@@ -441,7 +443,8 @@ class AppointmentRepository {
 
   public async createAppointment(
     req: CreateAppointmentRequest,
-    user: { id: string; name?: string; role: string; branchId: string }
+    user: { id: string; name?: string; role: string; branchId: string },
+    policyOptions?: { bufferMinutes?: number; allowWalkInOverlap?: boolean }
   ): Promise<AppointmentRecord> {
     let patient = patientService.getPatientById(req.patient_id, false);
     if (!patient) {
@@ -479,14 +482,19 @@ class AppointmentRepository {
     const lockKey = `slot:${req.provider_id}:${req.appointment_date}:${req.start_time}`;
 
     return await this.acquireSlotLock(lockKey, async () => {
-      // Concurrency conflict check inside lock
-      const conflictCheck = this.checkConflicts(
-        req.provider_id,
-        req.resource_id,
-        req.appointment_date,
-        req.start_time,
-        endTime
-      );
+      const skipConflictForWalkIn = Boolean(policyOptions?.allowWalkInOverlap && req.is_walk_in);
+      // Concurrency conflict check inside lock (honoring patient turnover buffer)
+      const conflictCheck = skipConflictForWalkIn
+        ? { has_conflict: false, conflicts: [] }
+        : this.checkConflicts(
+            req.provider_id,
+            req.resource_id,
+            req.appointment_date,
+            req.start_time,
+            endTime,
+            undefined,
+            policyOptions?.bufferMinutes ?? 0
+          );
 
       if (conflictCheck.has_conflict) {
         const topConflict = conflictCheck.conflicts[0];
@@ -581,7 +589,8 @@ class AppointmentRepository {
   public async updateAppointment(
     id: string,
     req: UpdateAppointmentRequest,
-    user: { id: string; name?: string; role: string }
+    user: { id: string; name?: string; role: string },
+    policyOptions?: { bufferMinutes?: number }
   ): Promise<AppointmentRecord> {
     const apt = this.appointments.get(id);
     if (!apt) {
@@ -612,7 +621,8 @@ class AppointmentRepository {
         newDate,
         newStart,
         newEnd,
-        apt.id
+        apt.id,
+        policyOptions?.bufferMinutes ?? 0
       );
 
       if (conflictCheck.has_conflict && this.conflictMode === 'block') {
@@ -710,7 +720,8 @@ class AppointmentRepository {
   public async rescheduleAppointment(
     id: string,
     req: RescheduleAppointmentRequest,
-    user: { id: string; name?: string; role: string }
+    user: { id: string; name?: string; role: string },
+    policyOptions?: { bufferMinutes?: number }
   ): Promise<{ oldAppointment: AppointmentRecord; newAppointment: AppointmentRecord }> {
     const oldApt = this.appointments.get(id);
     if (!oldApt) {
@@ -740,7 +751,8 @@ class AppointmentRepository {
         req.appointment_date,
         req.start_time,
         endTime,
-        oldApt.id
+        oldApt.id,
+        policyOptions?.bufferMinutes ?? 0
       );
 
       if (conflictCheck.has_conflict && this.conflictMode === 'block') {

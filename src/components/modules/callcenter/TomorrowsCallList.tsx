@@ -208,6 +208,7 @@ export const TomorrowsCallList: React.FC = () => {
       const res = await api.integration.sms.send({
         recipientPhone: activeTaskModal.patientPhone,
         recipientName: activeTaskModal.patientName,
+        callTaskId: activeTaskModal.id,
         messageContent: trimmed,
         messageType,
         label: selectedTmpl?.label || 'transactional',
@@ -636,7 +637,17 @@ export const TomorrowsCallList: React.FC = () => {
 
                       {/* Phone Number */}
                       <td className="py-2.5 px-3.5 font-mono font-medium text-slate-700">
-                        {task.patientPhone}
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span>{task.patientPhone}</span>
+                          {task.patientPhone?.includes('*') && (
+                            <span
+                              className="px-1.5 py-0.2 rounded text-[9px] font-sans font-semibold bg-amber-50 text-amber-700 border border-amber-200"
+                              title="Masked by Clinic Privacy Policy"
+                            >
+                              Masked
+                            </span>
+                          )}
+                        </div>
                       </td>
 
                       {/* Follow-up Purpose */}
@@ -814,7 +825,14 @@ export const TomorrowsCallList: React.FC = () => {
             <div className="mx-6 mt-4 p-3 bg-slate-50 rounded-xl border border-slate-200 flex items-center justify-between text-xs">
               <div>
                 <p className="font-bold text-slate-900 text-sm">{activeTaskModal.patientName}</p>
-                <p className="text-slate-500 font-mono mt-0.5">{activeTaskModal.patientPhone}</p>
+                <p className="text-slate-500 font-mono mt-0.5 flex items-center gap-1.5">
+                  <span>{activeTaskModal.patientPhone}</span>
+                  {activeTaskModal.patientPhone?.includes('*') && (
+                    <span className="px-1.5 py-0.2 rounded text-[9px] font-sans font-semibold bg-amber-50 text-amber-700 border border-amber-200">
+                      Masked
+                    </span>
+                  )}
+                </p>
               </div>
               <div className="text-right">
                 <p className="font-medium text-[#0DA54F]">{activeTaskModal.serviceName}</p>

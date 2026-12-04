@@ -22,7 +22,7 @@ import {
   requireAnyPermission,
   resolveAuthorizedBranchScope,
 } from '../auth/rbacMiddleware.ts';
-import { isPostgresConfigured } from '../db/pgPool.ts';
+import { isPostgresConfigured, pgQuery } from '../db/pgPool.ts';
 import { pgCallCenterReferralsRepo } from '../repositories/pgCallCenterReferralsRepo.ts';
 import {
   extractClientIp,
@@ -32,6 +32,7 @@ import {
 } from '../repositories/pgHelpers.ts';
 import { pgInventoryRepo } from '../repositories/pgInventoryRepo.ts';
 import { pgOpsSettingsRepo } from '../repositories/pgOpsSettingsRepo.ts';
+import { isMaskedPhone, maskPhoneNumber } from '../utils/policyHelpers.ts';
 
 export interface PgOpsRouterDeps {
   getCurrentUser: () => User;
@@ -142,6 +143,10 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
   const notificationsManageGuard = requireAnyPermission(['notifications:manage', 'notifications:*'], deps.getCurrentUser);
   const settingsReadGuard = requireAnyPermission(['settings:read', 'settings:update', 'settings:*'], deps.getCurrentUser);
   const settingsUpdateGuard = requireAnyPermission(['settings:update', 'settings:*'], deps.getCurrentUser);
+  const clinicalPresetsUpdateGuard = requireAnyPermission(
+    ['rx_protocols:create', 'rx_protocols:*', 'consultations:create', 'consultations:*', 'settings:update', 'settings:*'],
+    deps.getCurrentUser
+  );
 
   // ===========================================================================
   // 1. INVENTORY, STOCK ADJUSTMENTS, SUPPLIERS, PURCHASE ORDERS & GRN
@@ -320,6 +325,20 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
       return sendPgSuccess(res, updated);
     } catch (err) {
       return handlePgRouteError(res, err, 'Failed to update supplier');
+    }
+  });
+
+  router.delete('/api/v1/inventory/suppliers/:id', suppliersManageGuard, async (req, res) => {
+    try {
+      const removed = await pgInventoryRepo.deleteSupplier(
+        param(req.params.id),
+        deps.getCurrentUser(),
+        extractClientIp(req.headers, req.ip)
+      );
+      if (!removed) return sendPgError(res, 404, 'NOT_FOUND', 'Supplier not found');
+      return sendPgSuccess(res, removed);
+    } catch (err) {
+      return handlePgRouteError(res, err, 'Failed to delete supplier');
     }
   });
 
@@ -559,8 +578,14 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
 
   router.get('/api/v1/call-center/tomorrow-calls', async (_req, res) => {
     try {
-      const list = await pgCallCenterReferralsRepo.listTomorrowCalls();
-      return sendPgSuccess(res, list, { total: list.length });
+      const [list, sec] = await Promise.all([
+        pgCallCenterReferralsRepo.listTomorrowCalls(),
+        pgOpsSettingsRepo.getSecuritySettings(),
+      ]);
+      const data = sec.maskPatientMobileInCallCenter
+        ? list.map((item) => ({ ...item, patientPhone: maskPhoneNumber(item.patientPhone) }))
+        : list;
+      return sendPgSuccess(res, data, { total: data.length, masked: Boolean(sec.maskPatientMobileInCallCenter) });
     } catch (err) {
       return handlePgRouteError(res, err, 'Failed to load call center queue');
     }
@@ -595,16 +620,22 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
 
     try {
-      const updated = await pgCallCenterReferralsRepo.updateCallTask(
-        param(req.params.id),
-        parsed.data,
-        deps.getCurrentUser(),
-        extractClientIp(req.headers, req.ip)
-      );
+      const [updated, sec] = await Promise.all([
+        pgCallCenterReferralsRepo.updateCallTask(
+          param(req.params.id),
+          parsed.data,
+          deps.getCurrentUser(),
+          extractClientIp(req.headers, req.ip)
+        ),
+        pgOpsSettingsRepo.getSecuritySettings(),
+      ]);
       if (!updated) {
         return sendPgError(res, 404, 'NOT_FOUND', 'Call task not found');
       }
-      return sendPgSuccess(res, updated);
+      const data = sec.maskPatientMobileInCallCenter
+        ? { ...updated, patientPhone: maskPhoneNumber(updated.patientPhone) }
+        : updated;
+      return sendPgSuccess(res, data);
     } catch (err) {
       return handlePgRouteError(res, err, 'Failed to update call task');
     }
@@ -626,16 +657,23 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
         return sendPgError(res, 400, 'VALIDATION_ERROR', 'Invalid booking payload', parsed.error.format());
       }
       try {
-        const result = await pgCallCenterReferralsRepo.bookAppointmentFromCallTask(
-          param(req.params.id),
-          parsed.data,
-          deps.getCurrentUser(),
-          extractClientIp(req.headers, req.ip)
-        );
+        const [result, sec] = await Promise.all([
+          pgCallCenterReferralsRepo.bookAppointmentFromCallTask(
+            param(req.params.id),
+            parsed.data,
+            deps.getCurrentUser(),
+            extractClientIp(req.headers, req.ip)
+          ),
+          pgOpsSettingsRepo.getSecuritySettings(),
+        ]);
         if (!result) {
           return sendPgError(res, 404, 'NOT_FOUND', 'Call task not found');
         }
-        return sendPgSuccess(res, result, {}, 201);
+        const safeResult =
+          sec.maskPatientMobileInCallCenter && result.task
+            ? { ...result, task: { ...result.task, patientPhone: maskPhoneNumber(result.task.patientPhone) } }
+            : result;
+        return sendPgSuccess(res, safeResult, {}, 201);
       } catch (err) {
         return handlePgRouteError(res, err, 'Failed to book appointment from call task');
       }
@@ -939,15 +977,28 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
   });
 
   router.post('/api/v1/integration/sms/send', async (req, res) => {
-    const { recipientPhone, messageContent, messageType, label, senderId, recipientName, triggerEvent } = req.body || {};
-    if (!recipientPhone || !messageContent) {
+    const { recipientPhone, messageContent, messageType, label, senderId, recipientName, triggerEvent, callTaskId } = req.body || {};
+    if (!messageContent || (!recipientPhone && !callTaskId)) {
       return sendPgError(res, 400, 'SMS_VALIDATION_FAILED', 'Recipient phone and message content are required');
     }
 
     try {
+      let resolvedPhone = String(recipientPhone || '').trim();
+      if (callTaskId && (!resolvedPhone || isMaskedPhone(resolvedPhone))) {
+        const taskRes = await pgQuery<{ patient_phone: string | null }>(
+          `SELECT patient_phone FROM call_center_tasks WHERE id = $1 LIMIT 1`,
+          [String(callTaskId)]
+        );
+        if (taskRes.rows[0]?.patient_phone) {
+          resolvedPhone = String(taskRes.rows[0].patient_phone);
+        }
+      }
+      if (!resolvedPhone || isMaskedPhone(resolvedPhone)) {
+        return sendPgError(res, 400, 'SMS_VALIDATION_FAILED', 'Valid unmasked recipient phone could not be resolved');
+      }
       const serverIp = deps.getServerOutgoingIp ? await deps.getServerOutgoingIp() : 'VPS Server IP';
       const result = await pgOpsSettingsRepo.sendSms(
-        { recipientPhone, messageContent, messageType, label, senderId, recipientName, triggerEvent },
+        { recipientPhone: resolvedPhone, messageContent, messageType, label, senderId, recipientName, triggerEvent },
         deps.getCurrentUser(),
         extractClientIp(req.headers, req.ip),
         serverIp
@@ -1147,6 +1198,29 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
+  router.get('/api/v1/settings/policy-summary', async (_req, res) => {
+    try {
+      const sec = await pgOpsSettingsRepo.getSecuritySettings();
+      return sendPgSuccess(res, {
+        allowDataExport: Boolean(sec.allowDataExport),
+        maxDiscountPercentWithoutApproval: Number(sec.maxDiscountPercentWithoutApproval ?? 5),
+        maskPatientMobileInCallCenter: Boolean(sec.maskPatientMobileInCallCenter),
+        sessionTimeoutMinutes: Number(sec.sessionTimeoutMinutes ?? 60),
+      });
+    } catch (err) {
+      return handlePgRouteError(res, err, 'Failed to load policy summary');
+    }
+  });
+
+  router.get('/api/v1/settings/system-health', settingsReadGuard, async (_req, res) => {
+    try {
+      const health = await pgOpsSettingsRepo.getSystemHealth(deps.getServerOutgoingIp);
+      return sendPgSuccess(res, health);
+    } catch (err) {
+      return handlePgRouteError(res, err, 'Failed to inspect system health');
+    }
+  });
+
   router.get('/api/v1/settings/security', settingsReadGuard, async (_req, res) => {
     try {
       const data = await pgOpsSettingsRepo.getSecuritySettings();
@@ -1166,6 +1240,56 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
       return sendPgSuccess(res, saved);
     } catch (err) {
       return handlePgRouteError(res, err, 'Failed to update security settings');
+    }
+  });
+
+  const clinicalPresetsSchema = z.object({
+    complaintChips: z.array(z.string().trim().min(1).max(300)).optional(),
+    pastHistoryChips: z
+      .array(
+        z.object({
+          label: z.string().trim().min(1).max(300),
+          critical: z.boolean().default(false),
+        })
+      )
+      .optional(),
+    operationHistoryChips: z.array(z.string().trim().min(1).max(300)).optional(),
+    investigationChips: z.array(z.string().trim().min(1).max(300)).optional(),
+    diagnosisPresets: z.array(z.string().trim().min(1).max(300)).optional(),
+    targetZones: z.array(z.string().trim().min(1).max(200)).optional(),
+    examFindingChips: z.array(z.string().trim().min(1).max(300)).optional(),
+    adviceChips: z.array(z.string().trim().min(1).max(600)).optional(),
+  });
+
+  router.get('/api/v1/clinical-presets', async (_req, res) => {
+    try {
+      const data = await pgOpsSettingsRepo.getClinicalPresets();
+      return sendPgSuccess(res, data);
+    } catch (err) {
+      return handlePgRouteError(res, err, 'Failed to load clinical presets');
+    }
+  });
+
+  router.put('/api/v1/clinical-presets', clinicalPresetsUpdateGuard, async (req, res) => {
+    const parsed = clinicalPresetsSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      return sendPgError(
+        res,
+        400,
+        'VALIDATION_ERROR',
+        'Invalid clinical presets payload',
+        parsed.error.format()
+      );
+    }
+    try {
+      const saved = await pgOpsSettingsRepo.updateClinicalPresets(
+        parsed.data,
+        deps.getCurrentUser(),
+        extractClientIp(req.headers, req.ip)
+      );
+      return sendPgSuccess(res, saved);
+    } catch (err) {
+      return handlePgRouteError(res, err, 'Failed to update clinical presets');
     }
   });
 
@@ -1194,36 +1318,15 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
 
   router.get('/api/v1/settings/backups/download/:id', settingsReadGuard, async (req, res) => {
     try {
-      const bkp = await pgOpsSettingsRepo.getBackupById(param(req.params.id));
-      if (!bkp) {
+      const dump = await pgOpsSettingsRepo.generateBackupSqlDump(param(req.params.id));
+      if (!dump) {
         return sendPgError(res, 404, 'NOT_FOUND', 'Backup snapshot not found');
       }
-      const counts = await pgOpsSettingsRepo.getDatabaseTableCounts();
-      const summary = `-- SUOXI Skin Care & Aesthetic Center CRM — PostgreSQL Backup Manifest
--- Snapshot: ${bkp.filename}
--- Created At: ${bkp.createdAt}
--- Generated By: ${bkp.createdBy}
--- Total Records: ${bkp.totalRecords}
--- Engine: PostgreSQL (VPS Production)
---
--- Live Table Row Counts:
---   branches:           ${counts.branches}
---   users:              ${counts.users}
---   patients:           ${counts.patients}
---   appointments:       ${counts.appointments}
---   invoices:           ${counts.invoices}
---   prescriptions:      ${counts.prescriptions}
---   inventory_items:    ${counts.inventory}
---   treatment_packages: ${counts.packages}
---   audit_events:       ${counts.auditEvents}
---
--- Note: Full encrypted pg_dump archives are stored in Cloudflare R2 via automated cron backup.
-`;
-      res.setHeader('Content-Type', 'application/sql');
-      res.setHeader('Content-Disposition', `attachment; filename="${bkp.filename}.sql"`);
-      return res.send(summary);
+      res.setHeader('Content-Type', 'application/sql; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${dump.filename}"`);
+      return res.send(dump.sql);
     } catch (err) {
-      return handlePgRouteError(res, err, 'Failed to download backup manifest');
+      return handlePgRouteError(res, err, 'Failed to download SQL backup dump');
     }
   });
 

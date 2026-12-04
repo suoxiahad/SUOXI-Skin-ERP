@@ -23,7 +23,7 @@ export function clearCsrfToken(): void {
 }
 
 export async function fetchCsrfToken(apiBaseUrl = '/api/v1'): Promise<string> {
-  const url = `${apiBaseUrl}/auth/csrf`;
+  const url = `${apiBaseUrl}/csrf-token`;
   const response = await fetch(url, {
     method: 'GET',
     credentials: 'include',

@@ -16,25 +16,27 @@ import {
   Pill,
   Star,
   AlertCircle,
+  SlidersHorizontal,
+  Boxes,
 } from 'lucide-react';
 import { useApp } from '../../../context/AppContext.tsx';
 import { api } from '../../../api/client.ts';
-import type { RxProtocol, RxProtocolCategory } from '../../../types/index.ts';
+import type { ClinicalDeskPresets, InventoryItem, RxProtocol, RxProtocolCategory } from '../../../types/index.ts';
+import { formatBDT } from '../../../utils/format.ts';
 import {
+  DEFAULT_CLINICAL_PRESETS,
   PROTOCOL_CATEGORIES,
-  DIAGNOSIS_PRESETS,
-  INVESTIGATION_CHIPS,
-  PROCEDURE_OPTIONS,
   MEDICINE_FORMS,
   SKIN_TYPES,
-  QUICK_ADVICE_CHIPS,
   DEFAULT_MORNING_ROUTINE,
   DEFAULT_EVENING_ROUTINE,
   DEFAULT_RECOMMENDED_FOODS,
   DEFAULT_PROHIBITED_FOODS,
-  getContextualSuggestionsForDiagnosis,
+  inferMedicineFormFromProduct,
+  sortCatalogProductsForDiagnosis,
   type RxMedicineDraft,
 } from './consultationPresets.ts';
+import { ClinicalPresetsManager } from './ClinicalPresetsManager.tsx';
 
 export const PENDING_PROTOCOL_STORAGE_KEY = 'suoxi_pending_protocol_id';
 
@@ -68,12 +70,19 @@ function createEmptyProtocol(): Omit<RxProtocol, 'id' | 'updatedAt' | 'createdBy
 }
 
 export const RxProtocolsView: React.FC = () => {
-  const { currentUser, addToast, navigate } = useApp();
+  const { currentUser, addToast, navigate, activeBranchId } = useApp();
   const canEdit =
-    !currentUser || currentUser.role === 'doctor' || currentUser.role === 'super_admin';
+    !currentUser ||
+    currentUser.role === 'doctor' ||
+    currentUser.role === 'super_admin' ||
+    currentUser.role === 'admin_manager';
 
+  const [activeTab, setActiveTab] = useState<'protocols' | 'presets'>('protocols');
   const [protocols, setProtocols] = useState<RxProtocol[]>([]);
-  const [liveProcedures, setLiveProcedures] = useState<Array<{ name: string; priceBDT: number }>>(PROCEDURE_OPTIONS);
+  const [liveProcedures, setLiveProcedures] = useState<Array<{ name: string; priceBDT: number }>>([]);
+  const [retailProducts, setRetailProducts] = useState<InventoryItem[]>([]);
+  const [productSearch, setProductSearch] = useState('');
+  const [clinicalPresets, setClinicalPresets] = useState<ClinicalDeskPresets>(DEFAULT_CLINICAL_PRESETS);
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
 
@@ -96,14 +105,24 @@ export const RxProtocolsView: React.FC = () => {
   const loadProtocols = async (selectIdAfter?: string) => {
     setIsLoading(true);
     try {
-      const [list, treatments] = await Promise.all([
+      const [list, treatments, inv, presetsData] = await Promise.all([
         api.rxProtocols.list(false),
         api.catalog.listTreatments({ activeOnly: true }).catch(() => []),
+        api.inventory
+          .list({ branchId: activeBranchId && activeBranchId !== 'all' ? activeBranchId : undefined })
+          .catch(() => [] as InventoryItem[]),
+        api.clinicalPresets.get().catch(() => DEFAULT_CLINICAL_PRESETS),
       ]);
       setProtocols(list);
-      if (treatments && treatments.length > 0) {
-        setLiveProcedures(treatments.map((t) => ({ name: t.name, priceBDT: Number(t.basePriceBDT || 0) })));
-      }
+      setLiveProcedures(
+        (treatments || []).map((t) => ({ name: t.name, priceBDT: Number(t.basePriceBDT || 0) }))
+      );
+      setRetailProducts(
+        (inv || []).filter(
+          (item) => item.isActive !== false && item.productType !== 'consumable' && item.status !== 'expired'
+        )
+      );
+      setClinicalPresets(presetsData);
       const target =
         (selectIdAfter ? list.find((p) => p.id === selectIdAfter) : null) ||
         list[0] ||
@@ -125,7 +144,48 @@ export const RxProtocolsView: React.FC = () => {
 
   useEffect(() => {
     loadProtocols();
-  }, []);
+  }, [activeBranchId]);
+
+  useEffect(() => {
+    const refreshTreatments = () => {
+      api.catalog
+        .listTreatments({ activeOnly: true })
+        .then((treatments) => {
+          setLiveProcedures(
+            (treatments || []).map((t) => ({ name: t.name, priceBDT: Number(t.basePriceBDT || 0) }))
+          );
+        })
+        .catch(() => {});
+    };
+    const refreshInventory = () => {
+      api.inventory
+        .list({ branchId: activeBranchId && activeBranchId !== 'all' ? activeBranchId : undefined })
+        .then((inv) => {
+          setRetailProducts(
+            (inv || []).filter(
+              (item) => item.isActive !== false && item.productType !== 'consumable' && item.status !== 'expired'
+            )
+          );
+        })
+        .catch(() => {});
+    };
+    const refreshPresets = (e: Event) => {
+      const detail = (e as CustomEvent<ClinicalDeskPresets>).detail;
+      if (detail) {
+        setClinicalPresets(detail);
+      } else {
+        api.clinicalPresets.get().then(setClinicalPresets).catch(() => {});
+      }
+    };
+    window.addEventListener('treatments-updated', refreshTreatments);
+    window.addEventListener('inventory-updated', refreshInventory);
+    window.addEventListener('clinical-presets-updated', refreshPresets);
+    return () => {
+      window.removeEventListener('treatments-updated', refreshTreatments);
+      window.removeEventListener('inventory-updated', refreshInventory);
+      window.removeEventListener('clinical-presets-updated', refreshPresets);
+    };
+  }, [activeBranchId]);
 
   const hydrateDraft = (proto: RxProtocol) => {
     setDraft({
@@ -304,10 +364,17 @@ export const RxProtocolsView: React.FC = () => {
     });
   }, [protocols, searchQuery, categoryFilter]);
 
-  const contextualSuggestions = useMemo(
-    () => getContextualSuggestionsForDiagnosis(draft.diagnosis),
-    [draft.diagnosis]
-  );
+  const sortedCatalogProducts = useMemo(() => {
+    const sorted = sortCatalogProductsForDiagnosis(retailProducts, draft.diagnosis);
+    const q = productSearch.trim().toLowerCase();
+    if (!q) return sorted;
+    return sorted.filter(
+      (p) =>
+        p.name.toLowerCase().includes(q) ||
+        (p.brand || '').toLowerCase().includes(q) ||
+        (p.category || '').toLowerCase().includes(q)
+    );
+  }, [retailProducts, draft.diagnosis, productSearch]);
 
   // Helpers for array fields
   const toggleProcedure = (procName: string) => {
@@ -417,7 +484,7 @@ export const RxProtocolsView: React.FC = () => {
             <ArrowRight className="w-3.5 h-3.5" />
           </button>
 
-          {canEdit && (
+          {canEdit && activeTab === 'protocols' && (
             <button
               type="button"
               onClick={handleStartNew}
@@ -430,15 +497,49 @@ export const RxProtocolsView: React.FC = () => {
         </div>
       </div>
 
+      {/* Mode Switch Tabs */}
+      <div className="flex items-center gap-2 border-b border-slate-200">
+        <button
+          type="button"
+          onClick={() => setActiveTab('protocols')}
+          className={`px-4 py-2.5 text-xs font-bold border-b-2 transition-colors flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+            activeTab === 'protocols'
+              ? 'border-[#0DA54F] text-[#0DA54F]'
+              : 'border-transparent text-slate-500 hover:text-slate-800'
+          }`}
+        >
+          <ClipboardList className="w-3.5 h-3.5" />
+          <span>Rx Protocols &amp; Care Templates</span>
+          <span className="font-mono text-[11px] tabular-nums opacity-75">({protocols.length})</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveTab('presets')}
+          className={`px-4 py-2.5 text-xs font-bold border-b-2 transition-colors flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+            activeTab === 'presets'
+              ? 'border-[#0DA54F] text-[#0DA54F]'
+              : 'border-transparent text-slate-500 hover:text-slate-800'
+          }`}
+        >
+          <SlidersHorizontal className="w-3.5 h-3.5" />
+          <span>Clinical Quick Chips &amp; Advice Manager</span>
+        </button>
+      </div>
+
       {!canEdit && (
         <div className="px-4 py-3 rounded-xl border border-amber-200 bg-amber-50 text-amber-800 text-xs flex items-center gap-2">
           <AlertCircle className="w-4 h-4 shrink-0" />
           <span>
-            You are viewing Rx Protocols in read-only mode. Only Doctors or Super Admins can create or modify protocols.
+            You are viewing in read-only mode. Only Doctors, Admin Managers, or Super Admins can modify protocols and clinical quick chips.
           </span>
         </div>
       )}
 
+      {activeTab === 'presets' ? (
+        <ClinicalPresetsManager />
+      ) : (
+      <>
       {/* 2-Column Master-Detail Layout */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
         {/* LEFT COLUMN: Protocol Library */}
@@ -753,7 +854,7 @@ export const RxProtocolsView: React.FC = () => {
                 <span>Default Investigation</span>
               </label>
               <div className="flex flex-wrap gap-1.5 mb-2">
-                {INVESTIGATION_CHIPS.map((test) => {
+                {clinicalPresets.investigationChips.map((test) => {
                   const active = draft.investigations.toLowerCase().includes(test.toLowerCase());
                   return (
                     <button
@@ -785,7 +886,7 @@ export const RxProtocolsView: React.FC = () => {
                 Provisional Diagnosis
               </label>
               <div className="flex flex-wrap gap-1.5 mb-2">
-                {DIAGNOSIS_PRESETS.map((diag) => (
+                {clinicalPresets.diagnosisPresets.map((diag) => (
                   <button
                     key={diag}
                     type="button"
@@ -814,29 +915,57 @@ export const RxProtocolsView: React.FC = () => {
 
           {/* 3. In-Clinic Procedures */}
           <div className="space-y-3">
-            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500">
-              Recommended In-Clinic Procedures
-            </h3>
-            <div className="flex flex-wrap gap-1.5">
-              {liveProcedures.map((proc) => {
-                const selected = draft.procedures.includes(proc.name);
-                return (
-                  <button
-                    key={proc.name}
-                    type="button"
-                    onClick={() => toggleProcedure(proc.name)}
-                    className={`px-2.5 py-1.5 rounded-lg text-[11px] font-medium border flex items-center gap-1.5 cursor-pointer ${
-                      selected
-                        ? 'bg-[#0DA54F] text-white border-[#0DA54F] font-semibold'
-                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
-                    }`}
-                  >
-                    {selected && <Check className="w-3 h-3" />}
-                    <span>{proc.name}</span>
-                  </button>
-                );
-              })}
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                Recommended In-Clinic Procedures ({liveProcedures.length})
+              </h3>
+              <button
+                type="button"
+                onClick={() => navigate('/treatments')}
+                className="text-[11px] font-semibold text-[#0DA54F] hover:underline cursor-pointer"
+              >
+                Manage Treatment List →
+              </button>
             </div>
+
+            {liveProcedures.length === 0 ? (
+              <div className="p-3 rounded-xl border border-dashed border-slate-200 bg-slate-50/60 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="text-slate-600">
+                  Treatment List is currently empty. Add active treatments in Catalog to pick them here.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => navigate('/treatments')}
+                  className="px-3 py-1.5 rounded-lg bg-white border border-slate-300 hover:bg-slate-50 text-xs font-semibold text-[#0DA54F] cursor-pointer whitespace-nowrap"
+                >
+                  Open Treatment List →
+                </button>
+              </div>
+            ) : (
+              <div className="flex flex-wrap gap-1.5">
+                {liveProcedures.map((proc) => {
+                  const selected = draft.procedures.includes(proc.name);
+                  return (
+                    <button
+                      key={proc.name}
+                      type="button"
+                      onClick={() => toggleProcedure(proc.name)}
+                      className={`px-2.5 py-1.5 rounded-lg text-[11px] font-medium border flex items-center gap-1.5 cursor-pointer ${
+                        selected
+                          ? 'bg-[#0DA54F] text-white border-[#0DA54F] font-semibold'
+                          : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      {selected && <Check className="w-3 h-3" />}
+                      <span>{proc.name}</span>
+                      <span className={`text-[10px] font-mono tabular-nums ${selected ? 'text-emerald-100' : 'text-slate-400'}`}>
+                        {formatBDT(proc.priceBDT)}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
 
             <div className="flex items-center gap-2 max-w-md">
               <input
@@ -886,19 +1015,65 @@ export const RxProtocolsView: React.FC = () => {
               </button>
             </div>
 
-            {/* Quick Regimen Suggestions */}
-            <div className="flex flex-wrap gap-1.5">
-              {contextualSuggestions.map((sug, i) => (
+            {/* Live Product Catalog Suggestions */}
+            {retailProducts.length === 0 ? (
+              <div className="p-3 rounded-xl border border-dashed border-slate-200 bg-slate-50/60 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="text-slate-600 flex items-center gap-1.5">
+                  <Boxes className="w-3.5 h-3.5 text-slate-400" />
+                  <span>Aesthetic Product Catalog has no active retail/dual-use products.</span>
+                </span>
                 <button
-                  key={i}
                   type="button"
-                  onClick={() => addMedicine(sug)}
-                  className="px-2.5 py-1 rounded-lg bg-emerald-50/70 hover:bg-emerald-100/70 border border-emerald-200 text-[11px] font-medium text-slate-800 cursor-pointer"
+                  onClick={() => navigate('/inventory/products')}
+                  className="px-3 py-1.5 rounded-lg bg-white border border-slate-300 hover:bg-slate-50 text-xs font-semibold text-[#0DA54F] cursor-pointer whitespace-nowrap"
                 >
-                  + {sug.name} ({sug.form})
+                  Open Product Catalog →
                 </button>
-              ))}
-            </div>
+              </div>
+            ) : (
+              <div className="p-3 rounded-xl bg-emerald-50/40 border border-emerald-200/70 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-[10.5px] font-bold uppercase tracking-wider text-[#0DA54F]">
+                    Aesthetic Product Catalog ({retailProducts.length} active)
+                  </p>
+                  {retailProducts.length > 6 && (
+                    <input
+                      type="text"
+                      value={productSearch}
+                      onChange={(e) => setProductSearch(e.target.value)}
+                      placeholder="Filter catalog products..."
+                      className="rounded-lg border border-emerald-200 bg-white px-2.5 py-1 text-[11px] outline-none focus:border-[#0DA54F]"
+                    />
+                  )}
+                </div>
+                <div className="flex flex-wrap gap-1.5 max-h-36 overflow-y-auto">
+                  {sortedCatalogProducts.map((prod) => {
+                    const form = inferMedicineFormFromProduct(prod.name, prod.category);
+                    return (
+                      <button
+                        key={prod.id}
+                        type="button"
+                        onClick={() =>
+                          addMedicine({
+                            name: prod.name,
+                            genericName: prod.brand || prod.category || '',
+                            form,
+                            dosage: 'AM + PM',
+                            duration: '30 days',
+                            instructions: prod.usageProtocol || 'Apply evenly on clean skin as directed',
+                            instructionsBn: 'পরিষ্কার ত্বকে নির্দেশনা অনুযায়ী ব্যবহার করুন',
+                          })
+                        }
+                        className="px-2.5 py-1 rounded-lg bg-white hover:bg-emerald-50 border border-emerald-200 text-[11px] font-medium text-slate-800 cursor-pointer"
+                      >
+                        + {prod.name} <span className="text-[#0DA54F] font-semibold">{form}</span>{' '}
+                        <span className="text-[10px] font-mono text-slate-400 tabular-nums">({prod.currentStock})</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             {draft.medicines.length === 0 ? (
               <p className="text-xs text-slate-400 italic py-2">
@@ -1045,30 +1220,36 @@ export const RxProtocolsView: React.FC = () => {
             </div>
 
             <div className="flex flex-wrap gap-1.5">
-              {QUICK_ADVICE_CHIPS.map((chip, idx) => {
-                const selected = draft.adviceList.includes(chip);
-                return (
-                  <button
-                    key={idx}
-                    type="button"
-                    onClick={() =>
-                      setDraft((prev) => ({
-                        ...prev,
-                        adviceList: selected
-                          ? prev.adviceList.filter((a) => a !== chip)
-                          : [...prev.adviceList, chip],
-                      }))
-                    }
-                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bengali border text-left cursor-pointer ${
-                      selected
-                        ? 'bg-emerald-50 text-[#0DA54F] border-emerald-300 font-semibold'
-                        : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
-                    }`}
-                  >
-                    + {chip}
-                  </button>
-                );
-              })}
+              {clinicalPresets.adviceChips.length === 0 ? (
+                <p className="text-[11px] text-slate-400 italic">
+                  No saved advice chips yet. Switch to Clinical Quick Chips &amp; Advice Manager to add reusable advice.
+                </p>
+              ) : (
+                clinicalPresets.adviceChips.map((chip, idx) => {
+                  const selected = draft.adviceList.includes(chip);
+                  return (
+                    <button
+                      key={idx}
+                      type="button"
+                      onClick={() =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          adviceList: selected
+                            ? prev.adviceList.filter((a) => a !== chip)
+                            : [...prev.adviceList, chip],
+                        }))
+                      }
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bengali border text-left cursor-pointer ${
+                        selected
+                          ? 'bg-emerald-50 text-[#0DA54F] border-emerald-300 font-semibold'
+                          : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      + {chip}
+                    </button>
+                  );
+                })
+              )}
             </div>
           </div>
 
@@ -1333,6 +1514,8 @@ export const RxProtocolsView: React.FC = () => {
           </div>
         </form>
       </div>
+      </>
+      )}
     </div>
   );
 };

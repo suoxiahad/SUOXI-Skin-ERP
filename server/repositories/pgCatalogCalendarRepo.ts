@@ -8,6 +8,12 @@ import crypto from 'node:crypto';
 import type { User } from '../../src/types/index.ts';
 import { pgQuery } from '../db/pgPool.ts';
 import { pgLogAuditEvent, toDateOnly, toIsoString, toNumber } from './pgHelpers.ts';
+import { pgOpsSettingsRepo } from './pgOpsSettingsRepo.ts';
+import {
+  getDhakaTodayIso as getPolicyDhakaTodayIso,
+  minutesToTime,
+  timeToMinutes,
+} from '../utils/policyHelpers.ts';
 
 // ============================================================================
 // 1. CATALOG CATEGORIES & TREATMENT SERVICES
@@ -114,19 +120,19 @@ export async function pgListTreatmentServices(filters?: { categoryId?: string; a
   const params: unknown[] = [];
   if (filters?.categoryId) {
     params.push(filters.categoryId);
-    conds.push(`t.category_id = $${params.length}`);
+    conds.push(`(t.category_id = $${params.length} OR UPPER(c.code) = UPPER($${params.length}))`);
   }
   if (filters?.activeOnly) {
     conds.push('t.is_active = TRUE');
   }
   if (filters?.search) {
     params.push(`%${filters.search.trim()}%`);
-    conds.push(`(t.name ILIKE $${params.length} OR t.code ILIKE $${params.length})`);
+    conds.push(`(t.name ILIKE $${params.length} OR t.code ILIKE $${params.length} OR COALESCE(t.name_bn, '') ILIKE $${params.length})`);
   }
   const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
   const res = await pgQuery(
     `
-    SELECT t.*, c.name AS category_name
+    SELECT t.*, c.name AS category_name, c.code AS category_code
     FROM treatment_services t
     LEFT JOIN catalog_categories c ON c.id = t.category_id
     ${where}
@@ -134,22 +140,28 @@ export async function pgListTreatmentServices(filters?: { categoryId?: string; a
     `,
     params
   );
-  return res.rows.map((r) => ({
-    id: r.id,
-    categoryId: r.category_id,
-    categoryName: r.category_name || undefined,
-    code: r.code,
-    name: r.name,
-    nameBn: r.name_bn || undefined,
-    description: r.description || '',
-    defaultDurationMinutes: toNumber(r.default_duration_minutes, 30),
-    basePriceBDT: toNumber(r.base_price_bdt),
-    requiresDoctor: Boolean(r.requires_doctor),
-    requiresConsent: Boolean(r.requires_consent),
-    isActive: Boolean(r.is_active),
-    metadata: r.metadata || {},
-    createdAt: toIsoString(r.created_at),
-  }));
+  return res.rows.map((r) => {
+    const meta = (r.metadata && typeof r.metadata === 'object' ? r.metadata : {}) as Record<string, unknown>;
+    return {
+      id: r.id,
+      categoryId: r.category_id,
+      categoryCode: r.category_code || undefined,
+      categoryName: r.category_name || undefined,
+      code: r.code,
+      name: r.name,
+      nameBn: r.name_bn || undefined,
+      description: r.description || '',
+      defaultDurationMinutes: toNumber(r.default_duration_minutes, 30),
+      defaultFollowupDays: meta.defaultFollowupDays !== undefined ? toNumber(meta.defaultFollowupDays, 14) : 14,
+      basePriceBDT: toNumber(r.base_price_bdt),
+      requiresDoctor: Boolean(r.requires_doctor),
+      requiresConsent: Boolean(r.requires_consent),
+      allowedResourceIds: Array.isArray(meta.allowedResourceIds) ? meta.allowedResourceIds.map(String) : [],
+      isActive: Boolean(r.is_active),
+      metadata: meta,
+      createdAt: toIsoString(r.created_at),
+    };
+  });
 }
 
 export async function pgCreateTreatmentService(
@@ -160,21 +172,28 @@ export async function pgCreateTreatmentService(
     nameBn?: string;
     description?: string;
     defaultDurationMinutes?: number;
+    defaultFollowupDays?: number;
     basePriceBDT: number;
     requiresDoctor?: boolean;
     requiresConsent?: boolean;
+    allowedResourceIds?: string[];
+    isActive?: boolean;
   },
   actor: User,
   ipAddress: string
 ) {
   const id = `srv-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+  const metadata = {
+    defaultFollowupDays: payload.defaultFollowupDays ?? 14,
+    allowedResourceIds: Array.isArray(payload.allowedResourceIds) ? payload.allowedResourceIds : [],
+  };
   const res = await pgQuery(
     `
     INSERT INTO treatment_services (
       id, category_id, code, name, name_bn, description,
-      default_duration_minutes, base_price_bdt, requires_doctor, requires_consent, is_active
+      default_duration_minutes, base_price_bdt, requires_doctor, requires_consent, is_active, metadata
     )
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, TRUE)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb)
     RETURNING *
     `,
     [
@@ -188,6 +207,8 @@ export async function pgCreateTreatmentService(
       payload.basePriceBDT,
       Boolean(payload.requiresDoctor),
       Boolean(payload.requiresConsent),
+      payload.isActive !== undefined ? Boolean(payload.isActive) : true,
+      JSON.stringify(metadata),
     ]
   );
   await pgLogAuditEvent(actor, 'TREATMENT_SERVICE_CREATED', 'treatment_service', id, `Created service ${payload.name}`, ipAddress);
@@ -200,9 +221,11 @@ export async function pgCreateTreatmentService(
     nameBn: r.name_bn || undefined,
     description: r.description || '',
     defaultDurationMinutes: toNumber(r.default_duration_minutes, 30),
+    defaultFollowupDays: metadata.defaultFollowupDays,
     basePriceBDT: toNumber(r.base_price_bdt),
     requiresDoctor: Boolean(r.requires_doctor),
     requiresConsent: Boolean(r.requires_consent),
+    allowedResourceIds: metadata.allowedResourceIds,
     isActive: Boolean(r.is_active),
   };
 }
@@ -210,35 +233,48 @@ export async function pgCreateTreatmentService(
 export async function pgUpdateTreatmentService(
   id: string,
   patch: Partial<{
+    categoryId: string;
+    code: string;
     name: string;
     nameBn: string;
     description: string;
     defaultDurationMinutes: number;
+    defaultFollowupDays: number;
     basePriceBDT: number;
     requiresDoctor: boolean;
     requiresConsent: boolean;
+    allowedResourceIds: string[];
     isActive: boolean;
   }>,
   actor: User,
   ipAddress: string
 ) {
+  const metadataPatch: Record<string, unknown> = {};
+  if (patch.defaultFollowupDays !== undefined) metadataPatch.defaultFollowupDays = patch.defaultFollowupDays;
+  if (patch.allowedResourceIds !== undefined) metadataPatch.allowedResourceIds = patch.allowedResourceIds;
+
   const res = await pgQuery(
     `
     UPDATE treatment_services
-    SET name = COALESCE($2, name),
-        name_bn = COALESCE($3, name_bn),
-        description = COALESCE($4, description),
-        default_duration_minutes = COALESCE($5, default_duration_minutes),
-        base_price_bdt = COALESCE($6, base_price_bdt),
-        requires_doctor = COALESCE($7, requires_doctor),
-        requires_consent = COALESCE($8, requires_consent),
-        is_active = COALESCE($9, is_active),
+    SET category_id = COALESCE($2, category_id),
+        code = COALESCE($3, code),
+        name = COALESCE($4, name),
+        name_bn = COALESCE($5, name_bn),
+        description = COALESCE($6, description),
+        default_duration_minutes = COALESCE($7, default_duration_minutes),
+        base_price_bdt = COALESCE($8, base_price_bdt),
+        requires_doctor = COALESCE($9, requires_doctor),
+        requires_consent = COALESCE($10, requires_consent),
+        is_active = COALESCE($11, is_active),
+        metadata = COALESCE(metadata, '{}'::jsonb) || $12::jsonb,
         updated_at = NOW()
     WHERE id = $1
     RETURNING *
     `,
     [
       id,
+      patch.categoryId ?? null,
+      patch.code ? patch.code.trim().toUpperCase() : null,
       patch.name ?? null,
       patch.nameBn ?? null,
       patch.description ?? null,
@@ -247,18 +283,26 @@ export async function pgUpdateTreatmentService(
       patch.requiresDoctor ?? null,
       patch.requiresConsent ?? null,
       patch.isActive ?? null,
+      JSON.stringify(metadataPatch),
     ]
   );
   if ((res.rowCount || 0) === 0) return null;
   await pgLogAuditEvent(actor, 'TREATMENT_SERVICE_UPDATED', 'treatment_service', id, `Updated service ${id}`, ipAddress);
   const r = res.rows[0];
+  const meta = (r.metadata && typeof r.metadata === 'object' ? r.metadata : {}) as Record<string, unknown>;
   return {
     id: r.id,
     categoryId: r.category_id,
     code: r.code,
     name: r.name,
+    nameBn: r.name_bn || undefined,
+    description: r.description || '',
     basePriceBDT: toNumber(r.base_price_bdt),
     defaultDurationMinutes: toNumber(r.default_duration_minutes, 30),
+    defaultFollowupDays: meta.defaultFollowupDays !== undefined ? toNumber(meta.defaultFollowupDays, 14) : 14,
+    requiresDoctor: Boolean(r.requires_doctor),
+    requiresConsent: Boolean(r.requires_consent),
+    allowedResourceIds: Array.isArray(meta.allowedResourceIds) ? meta.allowedResourceIds.map(String) : [],
     isActive: Boolean(r.is_active),
   };
 }
@@ -532,9 +576,30 @@ export async function pgGetSlotAvailability(params: {
   branchId: string;
   doctorId: string;
   date: string;
+  durationMinutes?: number;
 }) {
+  const scheduling = await pgOpsSettingsRepo.getSchedulingSettings();
   const targetDate = new Date(`${params.date}T00:00:00Z`);
   const dow = targetDate.getUTCDay();
+
+  const todayIso = getPolicyDhakaTodayIso();
+  const [ty, tm, td] = todayIso.split('-').map(Number);
+  const [ay, am, ad] = String(params.date || todayIso).split('-').map(Number);
+  const maxDays = Math.max(1, Number(scheduling.maxAdvanceBookingDays || 30));
+  if (Number.isFinite(ay) && Number.isFinite(am) && Number.isFinite(ad)) {
+    const diffDays = Math.round((Date.UTC(ay, am - 1, ad) - Date.UTC(ty, tm - 1, td)) / 86_400_000);
+    if (diffDays > maxDays) {
+      return {
+        branchId: params.branchId,
+        doctorId: params.doctorId,
+        date: params.date,
+        blockedByPolicy: true,
+        blockReason: `Advance bookings are limited to ${maxDays} days ahead per clinic scheduling rules.`,
+        schedulingRules: scheduling,
+        slots: [],
+      };
+    }
+  }
 
   const [schedRes, bookedRes] = await Promise.all([
     pgQuery<{ start_time: string; end_time: string; slot_duration_minutes: number }>(
@@ -546,9 +611,9 @@ export async function pgGetSlotAvailability(params: {
       `,
       [params.branchId, params.doctorId, dow]
     ),
-    pgQuery<{ appointment_time: string }>(
+    pgQuery<{ appointment_time: string; duration_minutes: number | null; patient_name: string | null }>(
       `
-      SELECT appointment_time
+      SELECT appointment_time, duration_minutes, patient_name
       FROM appointments
       WHERE branch_id = $1 AND doctor_id = $2 AND appointment_date = $3::date
         AND status NOT IN ('cancelled', 'no_show', 'rescheduled')
@@ -557,24 +622,50 @@ export async function pgGetSlotAvailability(params: {
     ),
   ]);
 
-  const bookedTimes = new Set(bookedRes.rows.map((r) => r.appointment_time));
+  const openTime = scheduling.operatingStartTime || '09:00';
+  const closeTime = scheduling.operatingEndTime || '20:30';
+  const openMin = timeToMinutes(openTime);
+  const closeMin = timeToMinutes(closeTime);
+  const defaultDuration = Math.max(10, Number(params.durationMinutes || scheduling.defaultSlotDurationMinutes || 30));
+  const bufferMins = Math.max(0, Number(scheduling.patientBufferMinutes || 0));
+
+  const bookedIntervals = bookedRes.rows.map((r) => {
+    const bStart = timeToMinutes(r.appointment_time);
+    const bDur = Math.max(10, toNumber(r.duration_minutes, defaultDuration));
+    return {
+      start: bStart,
+      end: bStart + bDur,
+      patientName: r.patient_name || 'Patient',
+    };
+  });
+
   const windows =
     schedRes.rows.length > 0
       ? schedRes.rows
-      : [{ start_time: '09:00', end_time: '20:00', slot_duration_minutes: 30 }];
+      : [{ start_time: openTime, end_time: closeTime, slot_duration_minutes: defaultDuration }];
 
-  const slots: Array<{ time: string; available: boolean }> = [];
+  const slots: Array<{ time: string; endTime: string; available: boolean; reason?: string }> = [];
   for (const w of windows) {
-    const [sh, sm] = w.start_time.split(':').map(Number);
-    const [eh, em] = w.end_time.split(':').map(Number);
-    const startMin = sh * 60 + sm;
-    const endMin = eh * 60 + em;
-    const step = Math.max(10, Number(w.slot_duration_minutes || 30));
-    for (let m = startMin; m + step <= endMin; m += step) {
-      const hh = String(Math.floor(m / 60)).padStart(2, '0');
-      const mm = String(m % 60).padStart(2, '0');
-      const label = `${hh}:${mm}`;
-      slots.push({ time: label, available: !bookedTimes.has(label) });
+    const rawStart = timeToMinutes(w.start_time);
+    const rawEnd = timeToMinutes(w.end_time);
+    const startMin = closeMin > openMin ? Math.max(rawStart, openMin) : rawStart;
+    const endMin = closeMin > openMin ? Math.min(rawEnd, closeMin) : rawEnd;
+    if (endMin <= startMin) continue;
+
+    const slotDur = Math.max(10, Number(params.durationMinutes || w.slot_duration_minutes || defaultDuration));
+    const step = slotDur + bufferMins;
+    for (let m = startMin; m + slotDur <= endMin; m += step) {
+      const label = minutesToTime(m);
+      const endLabel = minutesToTime(m + slotDur);
+      const conflict = bookedIntervals.find(
+        (b) => m < b.end + bufferMins && m + slotDur + bufferMins > b.start
+      );
+      slots.push({
+        time: label,
+        endTime: endLabel,
+        available: !conflict,
+        ...(conflict ? { reason: `Booked or within ${bufferMins}m turnover buffer (${conflict.patientName})` } : {}),
+      });
     }
   }
 
@@ -582,6 +673,8 @@ export async function pgGetSlotAvailability(params: {
     branchId: params.branchId,
     doctorId: params.doctorId,
     date: params.date,
+    blockedByPolicy: false,
+    schedulingRules: scheduling,
     slots,
   };
 }

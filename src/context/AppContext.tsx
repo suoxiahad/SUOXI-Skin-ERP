@@ -31,7 +31,18 @@ interface AppContextType {
   authRequired: boolean;
   mustChangePassword: boolean;
   clearMustChangePassword: () => void;
-  login: (identifier: string, password: string) => Promise<{ mustChangePassword?: boolean }>;
+  login: (
+    identifier: string,
+    password: string
+  ) => Promise<{
+    requires2FA?: boolean;
+    challengeId?: string;
+    maskedPhone?: string;
+    expiresInMinutes?: number;
+    previewOtp?: string;
+    mustChangePassword?: boolean;
+  }>;
+  verifyTwoFactor: (challengeId: string, otpCode: string) => Promise<{ mustChangePassword?: boolean }>;
   logout: () => Promise<void>;
   branches: Branch[];
   activeBranchId: string;
@@ -712,27 +723,48 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     };
   }, []);
 
-  const login = async (identifier: string, password: string) => {
-    const result = await api.auth.login(identifier, password);
-    currentUserRef.current = result.user;
-    setCurrentUser(result.user);
-    const needsPwdReset = Boolean(result.mustChangePassword);
+  const finalizeAuthenticatedSession = async (user: User, mustChangePwd?: boolean) => {
+    currentUserRef.current = user;
+    setCurrentUser(user);
+    const needsPwdReset = Boolean(mustChangePwd);
     isAuthenticatedRef.current = !needsPwdReset;
     setMustChangePassword(needsPwdReset);
     setAuthRequired(needsPwdReset);
     setIsAuthChecking(false);
     try {
       const branchList = await api.branches.list();
-      syncBranchesSelection(branchList, result.user.branchId);
+      syncBranchesSelection(branchList, user.branchId);
     } catch {
-      if (result.user.branchId) {
-        setActiveBranchId(result.user.branchId);
+      if (user.branchId) {
+        setActiveBranchId(user.branchId);
       }
     }
     if (!needsPwdReset) {
-      navigate(resolveLandingPathForUser(result.user, postLoginPathRef.current), true);
+      navigate(resolveLandingPathForUser(user, postLoginPathRef.current), true);
     }
     return { mustChangePassword: needsPwdReset };
+  };
+
+  const login = async (identifier: string, password: string) => {
+    const result = await api.auth.login(identifier, password);
+    if (result.requires2FA && result.challengeId) {
+      return {
+        requires2FA: true,
+        challengeId: result.challengeId,
+        maskedPhone: result.maskedPhone,
+        expiresInMinutes: result.expiresInMinutes,
+        previewOtp: result.previewOtp,
+      };
+    }
+    if (!result.user) {
+      throw new Error('Authentication session could not be established.');
+    }
+    return finalizeAuthenticatedSession(result.user, result.mustChangePassword);
+  };
+
+  const verifyTwoFactor = async (challengeId: string, otpCode: string) => {
+    const result = await api.auth.verify2FA(challengeId, otpCode);
+    return finalizeAuthenticatedSession(result.user, result.mustChangePassword);
   };
 
   const clearMustChangePassword = () => {
@@ -802,6 +834,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         mustChangePassword,
         clearMustChangePassword,
         login,
+        verifyTwoFactor,
         logout,
         branches,
         activeBranchId,

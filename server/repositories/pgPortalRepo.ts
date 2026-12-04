@@ -16,6 +16,7 @@ import type { User } from '../../src/types/index.ts';
 import { parseCookieHeader } from '../auth/productionAuth.ts';
 import { pgQuery, withPgTransaction } from '../db/pgPool.ts';
 import { pgLogAuditEvent, toDateOnly, toIsoString, toNumber } from './pgHelpers.ts';
+import { ensureMedicalAttachmentsColumns } from './pgPatientClinicalRepo.ts';
 
 export const PORTAL_COOKIE_NAME = 'portal_sid';
 const PORTAL_SESSION_TTL_SECONDS = 24 * 60 * 60;
@@ -141,14 +142,23 @@ export async function pgProvisionPortalAccount(
       );
     }
 
+    const secRes = await client.query<{ value: { patientPortalLinkExpiryHours?: number } }>(
+      `SELECT value FROM clinic_settings WHERE setting_key = 'security' LIMIT 1`
+    );
+    const linkExpiryHours = Math.min(
+      168,
+      Math.max(1, Number(secRes.rows[0]?.value?.patientPortalLinkExpiryHours || 24))
+    );
+    const expiresAtIso = new Date(Date.now() + linkExpiryHours * 3600_000).toISOString();
+
     const rawSetupToken = crypto.randomBytes(24).toString('hex');
     const tokenId = `ppt-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
     await client.query(
       `
       INSERT INTO patient_portal_tokens (id, portal_account_id, token_type, token_hash, expires_at)
-      VALUES ($1, $2, 'setup', $3, NOW() + INTERVAL '24 hours')
+      VALUES ($1, $2, 'setup', $3, $4::timestamptz)
       `,
-      [tokenId, accountId, sha256(rawSetupToken)]
+      [tokenId, accountId, sha256(rawSetupToken), expiresAtIso]
     );
 
     await pgLogAuditEvent(
@@ -156,7 +166,7 @@ export async function pgProvisionPortalAccount(
       'PORTAL_ACCOUNT_PROVISIONED',
       'patient_portal_account',
       accountId,
-      `Provisioned portal setup token for patient ${pat.name}`,
+      `Provisioned portal setup token for patient ${pat.name} (${linkExpiryHours}h validity)`,
       ipAddress,
       client
     );
@@ -166,7 +176,7 @@ export async function pgProvisionPortalAccount(
       patientId,
       loginIdentifier: identifier,
       setupToken: rawSetupToken,
-      expiresInHours: 24,
+      expiresInHours: linkExpiryHours,
     };
   });
 }
@@ -315,6 +325,7 @@ export async function pgPortalLogout(req: Request, res: Response) {
  * Always bound to `patientId` from the authenticated portal session (zero IDOR).
  */
 export async function pgGetPortalPatientBundle(patientId: string) {
+  await ensureMedicalAttachmentsColumns();
   const [patRes, aptRes, rxRes, pkgRes, invRes, docRes] = await Promise.all([
     pgQuery(
       'SELECT id, patient_id_code, name, name_bn, phone, email, gender, date_of_birth, blood_group, skin_type, branch_id FROM patients WHERE id = $1 LIMIT 1',
@@ -341,8 +352,8 @@ export async function pgGetPortalPatientBundle(patientId: string) {
       [patientId]
     ),
     pgQuery(
-      `SELECT id, doc_type, title, file_format, created_at
-       FROM medical_attachments WHERE patient_id = $1 AND is_confidential = FALSE ORDER BY created_at DESC LIMIT 30`,
+      `SELECT id, document_code, doc_type, category, title, file_format, created_at
+       FROM medical_attachments WHERE patient_id = $1 AND is_confidential = FALSE AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 30`,
       [patientId]
     ),
   ]);
@@ -411,14 +422,23 @@ export async function pgRequestPortalContactOtp(
   changeType: 'mobile' | 'email',
   targetValue: string
 ) {
+  const secRes = await pgQuery<{ value: { patientPortalOtpExpiryMinutes?: number } }>(
+    `SELECT value FROM clinic_settings WHERE setting_key = 'security' LIMIT 1`
+  );
+  const otpExpiryMins = Math.min(
+    60,
+    Math.max(1, Number(secRes.rows[0]?.value?.patientPortalOtpExpiryMinutes || 5))
+  );
+  const expiresAtIso = new Date(Date.now() + otpExpiryMins * 60_000).toISOString();
+
   const otp = String(crypto.randomInt(100000, 999999));
   const id = `otp-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
   await pgQuery(
     `
     INSERT INTO patient_contact_otps (id, portal_account_id, patient_id, change_type, target_value, otp_hash, expires_at)
-    VALUES ($1, $2, $3, $4, $5, $6, NOW() + INTERVAL '5 minutes')
+    VALUES ($1, $2, $3, $4, $5, $6, $7::timestamptz)
     `,
-    [id, session.portalAccountId, session.patientId, changeType, targetValue.trim(), sha256(otp)]
+    [id, session.portalAccountId, session.patientId, changeType, targetValue.trim(), sha256(otp), expiresAtIso]
   );
   // Queue notification in PostgreSQL for worker delivery (never log OTP in prod)
   await pgQuery(
@@ -432,10 +452,10 @@ export async function pgRequestPortalContactOtp(
       changeType === 'mobile' ? 'sms' : 'email',
       targetValue.trim(),
       'SUOXI Verification Code',
-      `Your SUOXI Patient Portal verification code is ${otp}. Valid for 5 minutes.`,
+      `Your SUOXI Patient Portal verification code is ${otp}. Valid for ${otpExpiryMins} minutes.`,
     ]
   );
-  return { otpId: id, expiresInMinutes: 5 };
+  return { otpId: id, expiresInMinutes: otpExpiryMins };
 }
 
 export async function pgVerifyPortalContactOtp(

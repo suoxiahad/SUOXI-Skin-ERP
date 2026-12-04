@@ -681,6 +681,63 @@ export const pgInventoryRepo = {
     });
   },
 
+  async deleteSupplier(
+    id: string,
+    actor: User,
+    ipAddress: string
+  ): Promise<{ deleted: boolean; id: string } | null> {
+    return withPgTransaction(async (client) => {
+      const curRes = await client.query('SELECT * FROM suppliers WHERE id = $1 FOR UPDATE', [id]);
+      if (curRes.rowCount === 0) return null;
+      const cur = mapSupplierRow(curRes.rows[0] as Record<string, unknown>);
+
+      const [poRes, payRes, retRes] = await Promise.all([
+        client.query<{ cnt: string }>('SELECT COUNT(*)::text AS cnt FROM purchase_orders WHERE supplier_id = $1', [id]),
+        client.query<{ cnt: string }>('SELECT COUNT(*)::text AS cnt FROM supplier_payments WHERE supplier_id = $1', [id]),
+        client.query<{ cnt: string }>('SELECT COUNT(*)::text AS cnt FROM purchase_returns WHERE supplier_id = $1', [id]),
+      ]);
+
+      const poCount = Number(poRes.rows[0]?.cnt || 0);
+      const payCount = Number(payRes.rows[0]?.cnt || 0);
+      const retCount = Number(retRes.rows[0]?.cnt || 0);
+
+      if (poCount > 0 || payCount > 0 || retCount > 0 || cur.balanceDueBDT > 0) {
+        const err = new Error(
+          `Cannot permanently delete "${cur.name}" because linked purchase orders (${poCount}), payments (${payCount}), or balance due exist. Deactivate/Archive it instead.`
+        ) as Error & { statusCode?: number; code?: string };
+        err.statusCode = 409;
+        err.code = 'CONFLICT';
+        throw err;
+      }
+
+      try {
+        await client.query('DELETE FROM suppliers WHERE id = $1', [id]);
+      } catch (dbErr: unknown) {
+        const pgCode = (dbErr as { code?: string })?.code;
+        if (pgCode === '23503') {
+          const err = new Error(
+            `Cannot permanently delete "${cur.name}" because historical inventory records reference it. Deactivate/Archive it instead.`
+          ) as Error & { statusCode?: number; code?: string };
+          err.statusCode = 409;
+          err.code = 'CONFLICT';
+          throw err;
+        }
+        throw dbErr;
+      }
+
+      await pgLogAuditEvent(
+        actor,
+        'SUPPLIER_DELETED',
+        'inventory',
+        cur.id,
+        `Permanently deleted supplier ${cur.name} (${cur.code})`,
+        ipAddress,
+        client
+      );
+      return { deleted: true, id: cur.id };
+    });
+  },
+
   async listSupplierPayments(supplierId?: string): Promise<SupplierPayment[]> {
     const res = supplierId
       ? await pgQuery('SELECT * FROM supplier_payments WHERE supplier_id = $1 ORDER BY paid_date DESC, created_at DESC', [supplierId])

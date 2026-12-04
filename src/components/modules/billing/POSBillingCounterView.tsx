@@ -120,6 +120,7 @@ export const POSBillingCounterView: React.FC = () => {
   const [productCatalog, setProductCatalog] = useState<ProductCatalogItem[]>([]);
   const [isLoadingCatalog, setIsLoadingCatalog] = useState(true);
   const [catalogSearch, setCatalogSearch] = useState('');
+  const [maxDiscountPct, setMaxDiscountPct] = useState<number>(5);
 
   const loadLiveCatalogs = async () => {
     setIsLoadingCatalog(true);
@@ -219,11 +220,15 @@ export const POSBillingCounterView: React.FC = () => {
     Promise.all([
       api.referrals.list({ limit: 50, status: 'active' }).catch(() => ({ data: [] as ReferrerDto[] })),
       api.commissions.listRules({ isActive: true }).catch(() => [] as CommissionRuleDto[]),
+      api.settings.getPolicySummary().catch(() => null),
     ])
-      .then(([refRes, rules]) => {
+      .then(([refRes, rules, policy]) => {
         if (!isMounted) return;
         setReferrers(refRes.data || []);
         setCommissionRules(rules || []);
+        if (policy && typeof policy.maxDiscountPercentWithoutApproval === 'number') {
+          setMaxDiscountPct(policy.maxDiscountPercentWithoutApproval);
+        }
       })
       .finally(() => {
         if (isMounted) setIsLoadingReferrers(false);
@@ -382,6 +387,17 @@ export const POSBillingCounterView: React.FC = () => {
     return Math.max(0, subtotal - discountAmount + vatAmount);
   }, [subtotal, discountAmount, vatAmount]);
 
+  const discountPercent = useMemo(() => {
+    if (subtotal <= 0 || discountAmount <= 0) return 0;
+    return Number(((discountAmount / subtotal) * 100).toFixed(2));
+  }, [subtotal, discountAmount]);
+
+  const isDiscountApprover = useMemo(() => {
+    return ['super_admin', 'admin_manager'].includes(currentUser?.role || '');
+  }, [currentUser?.role]);
+
+  const exceedsDiscountLimit = !isDiscountApprover && discountPercent > maxDiscountPct;
+
   const totalTendered = useMemo(() => {
     return (Number(cashAmount) || 0) + (Number(cardAmount) || 0) + (Number(bkashAmount) || 0) + (Number(nagadAmount) || 0);
   }, [cashAmount, cardAmount, bkashAmount, nagadAmount]);
@@ -534,6 +550,14 @@ export const POSBillingCounterView: React.FC = () => {
     }
     if (cart.length === 0) {
       addToast({ type: 'warning', title: 'Empty Cart', description: 'Please add at least one procedure or product.' });
+      return;
+    }
+    if (exceedsDiscountLimit) {
+      addToast({
+        type: 'error',
+        title: isBn ? 'ডিসকাউন্ট অনুমোদন প্রয়োজন' : 'Discount Approval Required',
+        description: `Discount (${discountPercent.toFixed(1)}%) exceeds your ${maxDiscountPct}% self-approval limit. Ask an Admin Manager to approve.`,
+      });
       return;
     }
 
@@ -1359,19 +1383,33 @@ export const POSBillingCounterView: React.FC = () => {
               </div>
 
               {/* Discount Input */}
-              <div className="flex items-center justify-between text-slate-600">
-                <span className="flex items-center gap-1">
-                  <BadgePercent className="w-3.5 h-3.5 text-amber-600" />
-                  <span>Discount (৳):</span>
-                </span>
-                <input
-                  type="number"
-                  min="0"
-                  value={discountAmount || ''}
-                  onChange={(e) => setDiscountAmount(Math.max(0, Number(e.target.value) || 0))}
-                  placeholder="0"
-                  className="w-24 text-right px-2 py-0.5 rounded border border-slate-200 font-mono text-xs focus:ring-1 focus:ring-[#0DA54F]"
-                />
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-slate-600">
+                  <span className="flex items-center gap-1">
+                    <BadgePercent className="w-3.5 h-3.5 text-amber-600" />
+                    <span>Discount (৳):</span>
+                    {!isDiscountApprover && (
+                      <span className="text-[10px] text-slate-400">(Max {maxDiscountPct}%)</span>
+                    )}
+                  </span>
+                  <input
+                    type="number"
+                    min="0"
+                    value={discountAmount || ''}
+                    onChange={(e) => setDiscountAmount(Math.max(0, Number(e.target.value) || 0))}
+                    placeholder="0"
+                    className={`w-24 text-right px-2 py-0.5 rounded border font-mono text-xs focus:ring-1 ${
+                      exceedsDiscountLimit
+                        ? 'border-rose-400 bg-rose-50 text-rose-700 focus:ring-rose-500'
+                        : 'border-slate-200 focus:ring-[#0DA54F]'
+                    }`}
+                  />
+                </div>
+                {exceedsDiscountLimit && (
+                  <p className="text-[10px] font-semibold text-rose-600 text-right">
+                    {discountPercent.toFixed(1)}% exceeds {maxDiscountPct}% self-approval limit — Manager approval required.
+                  </p>
+                )}
               </div>
 
               <div className="flex items-center justify-between text-slate-900 font-bold text-sm pt-1 border-t border-slate-100">
@@ -1505,9 +1543,9 @@ export const POSBillingCounterView: React.FC = () => {
             {/* Complete Checkout Button */}
             <button
               onClick={handleCompleteCheckout}
-              disabled={isProcessing || cart.length === 0}
+              disabled={isProcessing || cart.length === 0 || exceedsDiscountLimit}
               className={`w-full py-3 px-4 rounded-xl text-xs font-bold text-white flex items-center justify-center gap-2 transition-all shadow-sm ${
-                isProcessing || cart.length === 0
+                isProcessing || cart.length === 0 || exceedsDiscountLimit
                   ? 'bg-slate-300 cursor-not-allowed'
                   : 'bg-[#0DA54F] hover:bg-[#0b8841] cursor-pointer'
               }`}

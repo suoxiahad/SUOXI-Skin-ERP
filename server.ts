@@ -14,8 +14,10 @@ import crypto from 'crypto';
 import { z } from 'zod';
 import { isDemoRoleSwitcherAllowed, isProductionAuthEnabled } from './server/auth/productionAuth.ts';
 import {
+  canUserAccessBranch,
   hasPermissionCode,
   registerRuntimeRbacResolver,
+  resolveAuthorizedBranchScope,
   resolveEffectivePermissions,
   ROLE_DEFAULT_PERMISSIONS,
 } from './server/auth/rbacMiddleware.ts';
@@ -46,7 +48,17 @@ import {
   createPhase4PlatformRouter,
   PREVIEW_SESSION_COOKIE_NAME,
 } from './server/routes/phase4PlatformRoutes.ts';
-import { getPrivateStorageHealth } from './server/storage/localFileStorage.ts';
+import { getPrivateStorageHealth, savePrivateDataUrl } from './server/storage/localFileStorage.ts';
+import {
+  addDaysToIsoDate,
+  getDhakaTodayIso,
+  isMaskedPhone,
+  maskPhoneNumber,
+  probeTcpPort,
+  sqlLiteral,
+  validateDiscountPolicy,
+  validateSchedulingPolicy,
+} from './server/utils/policyHelpers.ts';
 import type {
   User,
   Branch,
@@ -101,7 +113,10 @@ import type {
   UserPermissionOverrides,
   ReceptionQueueItem,
   ReceptionQueueStatus,
+  ClinicalDeskPresets,
+  SystemHealthStatus,
 } from './src/types/index.ts';
+import { normalizeClinicalPresets } from './server/repositories/pgOpsSettingsRepo.ts';
 import { appointmentService } from './apps/api/src/services/appointmentService.js';
 import { patientService } from './apps/api/src/services/patientService.js';
 import { computeAvailability, scheduleRepository } from './apps/api/src/services/scheduleService.js';
@@ -202,6 +217,18 @@ app.get('/healthz', handleHealth);
 // Preview-only session & credential store (STRICTLY inactive when PostgreSQL is configured or NODE_ENV === 'production')
 const previewSessions = new Map<string, User>();
 const previewStaffPasswords = new Map<string, string>();
+const previewPasswordChangedAt = new Map<string, number>();
+const previewMustChangePassword = new Map<string, boolean>();
+const previewTwoFactorChallenges = new Map<
+  string,
+  {
+    userId: string;
+    otp: string;
+    mustChangePassword: boolean;
+    attempts: number;
+    expiresAt: number;
+  }
+>();
 const previewUserPermissionOverrides = new Map<string, { allow: string[]; deny: string[] }>();
 
 // Phase 4: Production Auth Middleware & Per-Request Session Context
@@ -1323,142 +1350,41 @@ const prescriptions: Prescription[] = [
   },
 ];
 
-const medicalDocuments: MedicalAttachment[] = [
-  {
-    id: 'doc-101',
-    documentCode: 'DOC-2026-0041',
-    patientId: 'pt-1',
-    patientName: 'Taslima Akter',
-    patientPhone: '+8801712345678',
-    type: 'clinical_photo',
-    title: 'HydraFacial Glow & Melasma Toning - Session 1 vs Session 3',
-    titleBn: 'হাইড্রাফেসিয়াল ও মেলাসমা লেজার টোনিং - সেশন ১ ও সেশন ৩ তুলনা',
-    category: 'Before-After Photos',
-    procedureName: 'HydraFacial MD & Laser Toning',
-    sessionNumber: 3,
-    photoType: 'after',
-    fileUrl: '/assets/clinical/before_after_taslima_melasma.png',
-    thumbnailUrl: '/assets/clinical/before_after_taslima_melasma.png',
-    fileSize: '3.8 MB',
-    fileFormat: 'PNG',
-    doctorName: 'Dr. Nusrat Jahan',
-    signedByPatient: true,
-    signatureDate: '2026-10-10',
-    clinicalNotes: 'Visible 42% reduction in epidermal melanin density on bilateral zygomatic arches. Skin barrier intact.',
-    isConfidential: true,
-    createdAt: '2026-10-10T12:00:00Z',
-  },
-  {
-    id: 'doc-102',
-    documentCode: 'DOC-2026-0042',
-    patientId: 'pt-1',
-    patientName: 'Taslima Akter',
-    patientPhone: '+8801712345678',
-    type: 'consent_form',
-    title: 'Informed Consent for Q-Switched Nd:YAG Laser & Chemical Peel Protocol',
-    titleBn: 'কিউ-সুইচড লেজার ও কেমিক্যাল পিল পদ্ধতির আইনি সম্মতিপত্র',
-    category: 'Informed Consent',
-    procedureName: 'Q-Switched Nd:YAG Laser Toning',
-    sessionNumber: 1,
-    fileUrl: '/assets/clinical/consent_form_SX0841.pdf',
-    fileSize: '1.2 MB',
-    fileFormat: 'PDF',
-    doctorName: 'Dr. Nusrat Jahan',
-    signedByPatient: true,
-    signatureDate: '2026-10-10',
-    clinicalNotes: 'Patient signed digital consent on clinic iPad. Potential erythema, hyperpigmentation risks and strict SPF protocol acknowledged.',
-    isConfidential: true,
-    createdAt: '2026-10-10T11:15:00Z',
-  },
-  {
-    id: 'doc-103',
-    documentCode: 'DOC-2026-0043',
-    patientId: 'pt-2',
-    patientName: 'Md. Farhan Chowdhury',
-    patientPhone: '+8801819876543',
-    type: 'clinical_photo',
-    title: 'Fractional CO2 Laser Resurfacing for Deep Ice-Pick Scars (Pre-op Baseline)',
-    titleBn: 'ফ্র্যাকশনাল সিও২ লেজার প্রসিডিউর বেসলাইন ফটোগ্রাফি',
-    category: 'Before-After Photos',
-    procedureName: 'Fractional CO2 Laser Resurfacing',
-    sessionNumber: 1,
-    photoType: 'before',
-    fileUrl: '/assets/clinical/farhan_scar_baseline.png',
-    thumbnailUrl: '/assets/clinical/farhan_scar_baseline.png',
-    fileSize: '4.2 MB',
-    fileFormat: 'PNG',
-    doctorName: 'Dr. Nusrat Jahan',
-    signedByPatient: true,
-    signatureDate: '2026-10-18',
-    clinicalNotes: 'Cross-polarized baseline high-resolution imagery. Subcision + deep fractional ablation recommended for malar region.',
-    isConfidential: true,
-    createdAt: '2026-10-18T14:40:00Z',
-  },
-  {
-    id: 'doc-104',
-    documentCode: 'DOC-2026-0044',
-    patientId: 'pt-2',
-    patientName: 'Md. Farhan Chowdhury',
-    patientPhone: '+8801819876543',
-    type: 'patch_test',
-    title: 'Fractional CO2 Laser Test Spot & Tolerance Evaluation (Right Mandibular Zone)',
-    titleBn: 'লেজার প্যাচ টেস্ট ও ত্বকের সহনশীলতা পরীক্ষণ রিপোর্ট',
-    category: 'Patch Test',
-    procedureName: 'Fractional CO2 Laser',
-    sessionNumber: 1,
-    fileUrl: '/assets/clinical/patch_test_farhan.pdf',
-    fileSize: '850 KB',
-    fileFormat: 'PDF',
-    doctorName: 'Dr. Nusrat Jahan',
-    signedByPatient: true,
-    signatureDate: '2026-10-18',
-    clinicalNotes: 'Test energy: 15mJ, Pitch 0.8mm. Normal erythema resolved in 45 mins. No paradoxical hyperpigmentation observed.',
-    isConfidential: true,
-    createdAt: '2026-10-18T15:10:00Z',
-  },
-  {
-    id: 'doc-105',
-    documentCode: 'DOC-2026-0045',
-    patientId: 'pt-3',
-    patientName: 'Sadia Rahman',
-    patientPhone: '+8801911223399',
-    type: 'lab_biopsy_report',
-    title: 'Comprehensive Serum Hormone & Antinuclear Antibody (ANA) Screening',
-    titleBn: 'হরমোন প্রোফাইল ও এএনএ স্ক্রিনিং ল্যাবরেটরি রিপোর্ট',
-    category: 'Lab & Biopsy',
-    procedureName: 'Clinical Dermatology Screening',
-    fileUrl: '/assets/clinical/lab_report_sadia.pdf',
-    fileSize: '2.1 MB',
-    fileFormat: 'PDF',
-    doctorName: 'Dr. Tanvir Ahmed',
-    signedByPatient: false,
-    clinicalNotes: 'ANA negative. Serum DHEA-S & Free Testosterone within standard limits. Lupus erythematosus ruled out; confirmed primary Rosacea.',
-    isConfidential: true,
-    createdAt: '2026-10-20T11:00:00Z',
-  },
-  {
-    id: 'doc-106',
-    documentCode: 'DOC-2026-0046',
-    patientId: 'pt-3',
-    patientName: 'Sadia Rahman',
-    patientPhone: '+8801911223399',
-    type: 'consent_form',
-    title: 'Aesthetic Laser & Rosacea Treatment Legal Consent Agreement',
-    titleBn: 'রোসেসিয়া লেজার ট্রিটমেন্ট আইনি সম্মতিপত্র',
-    category: 'Informed Consent',
-    procedureName: 'Vascular Laser Toning',
-    sessionNumber: 1,
-    fileUrl: '/assets/clinical/consent_sadia_rosacea.pdf',
-    fileSize: '1.4 MB',
-    fileFormat: 'PDF',
-    doctorName: 'Dr. Tanvir Ahmed',
-    signedByPatient: true,
-    signatureDate: '2026-10-20',
-    clinicalNotes: 'Signed digital consent. Patient explicitly instructed on post-care cooling gel and avoidance of kitchen heat.',
-    isConfidential: true,
-    createdAt: '2026-10-20T11:30:00Z',
-  },
-];
+const MEDICAL_DOCS_STORAGE_FILE = path.resolve(process.cwd(), 'storage', 'medical-documents.json');
+
+function loadPersistedMedicalDocuments(): MedicalAttachment[] {
+  try {
+    if (fs.existsSync(MEDICAL_DOCS_STORAGE_FILE)) {
+      const raw = fs.readFileSync(MEDICAL_DOCS_STORAGE_FILE, 'utf-8');
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return parsed.filter(
+          (d: MedicalAttachment) =>
+            d &&
+            typeof d.id === 'string' &&
+            Boolean(d.storagePath || (d.fileUrl && !d.fileUrl.startsWith('/assets/clinical/')))
+        );
+      }
+    }
+  } catch (err) {
+    console.error('Failed to load persisted medical documents from disk:', err);
+  }
+  return [];
+}
+
+const medicalDocuments: MedicalAttachment[] = loadPersistedMedicalDocuments();
+
+function saveMedicalDocumentsToDisk(): void {
+  try {
+    const dir = path.dirname(MEDICAL_DOCS_STORAGE_FILE);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    fs.writeFileSync(MEDICAL_DOCS_STORAGE_FILE, JSON.stringify(medicalDocuments, null, 2), 'utf-8');
+  } catch (err) {
+    console.error('Failed to write medical documents to disk:', err);
+  }
+}
 
 const masterPackages: MasterPackage[] = [
   {
@@ -3387,6 +3313,8 @@ const staffUsers: User[] = [
 if ((process.env.NODE_ENV !== 'production' || isHostedFallbackWithoutDb()) && !isPostgresConfigured()) {
   for (const staff of staffUsers) {
     previewStaffPasswords.set(staff.id, '123456');
+    previewPasswordChangedAt.set(staff.id, Date.now());
+    previewMustChangePassword.set(staff.id, false);
   }
 }
 
@@ -3778,8 +3706,8 @@ let schedulingSettings: ClinicSchedulingSettings = {
 };
 
 let securitySettings: ClinicSecuritySettings = {
-  twoFactorEnforced: true,
-  sessionTimeoutMinutes: 15,
+  twoFactorEnforced: false,
+  sessionTimeoutMinutes: 60,
   passwordExpiryDays: 90,
   minPasswordLength: 8,
   requireSpecialCharacter: true,
@@ -3789,6 +3717,28 @@ let securitySettings: ClinicSecuritySettings = {
   allowDataExport: true,
   maskPatientMobileInCallCenter: true,
 };
+
+portalService.setSecurityPolicyProvider(() => securitySettings);
+
+let clinicalPresets: ClinicalDeskPresets = normalizeClinicalPresets({});
+
+interface PrototypeBackupSnapshot {
+  branches: Branch[];
+  staffUsers: User[];
+  patients: Patient[];
+  appointments: Appointment[];
+  callTasks: CallCenterTask[];
+  masterPackages: MasterPackage[];
+  invoices: Invoice[];
+  inventoryItems: InventoryItem[];
+  suppliers: Supplier[];
+  generalSettings: ClinicGeneralSettings;
+  schedulingSettings: ClinicSchedulingSettings;
+  securitySettings: ClinicSecuritySettings;
+  clinicalPresets: ClinicalDeskPresets;
+}
+
+const prototypeSnapshots = new Map<string, PrototypeBackupSnapshot>();
 
 let backupRecords: BackupRecord[] = [
   {
@@ -3910,7 +3860,7 @@ function logAuditEvent(action: string, resourceType: string, resourceId: string,
 const CSRF_EXEMPT_PREFIXES = ['/api/v1/webhooks/'];
 
 // Generate new CSRF token (persisted in PostgreSQL + Redis when PG is active)
-app.get('/api/v1/csrf-token', async (req, res) => {
+app.get(['/api/v1/csrf-token', '/api/v1/auth/csrf'], async (req, res) => {
   try {
     if (isPostgresConfigured()) {
       const sessionId = (req as Request & { sessionId?: string }).sessionId || null;
@@ -4042,10 +3992,23 @@ function saveIdempotency(key: string | undefined, statusCode: number, body: unkn
 app.use(
   createPhase4PlatformRouter({
     getFallbackUser: () => currentUser,
+    findPreviewMedicalDocument: (docId: string) => {
+      const d = medicalDocuments.find((m) => m.id === docId && !m.deletedAt);
+      if (!d) return undefined;
+      const pt = patients.find((p) => p.id === d.patientId);
+      return {
+        storagePath: d.storagePath,
+        beforeStoragePath: d.beforeStoragePath,
+        signatureStoragePath: d.signatureStoragePath,
+        title: d.title,
+        branchId: d.branchId || pt?.branchId || null,
+        isConfidential: d.isConfidential,
+      };
+    },
     previewAuth:
       (process.env.NODE_ENV !== 'production' || isHostedFallbackWithoutDb()) && !isPostgresConfigured()
         ? {
-            authenticate: (identifier: string, password: string) => {
+            authenticate: (identifier: string, password: string, ipAddress = '127.0.0.1', deviceInfo = 'Web Browser') => {
               const raw = identifier.trim();
               const upper = raw.toUpperCase();
               const lower = raw.toLowerCase();
@@ -4076,8 +4039,139 @@ app.use(
                   message: 'Invalid Employee ID or password',
                 };
               }
-              return { user: { ...staff } };
+
+              const pwdDays = Number(securitySettings.passwordExpiryDays || 0);
+              const changedAt = previewPasswordChangedAt.get(staff.id) ?? Date.now();
+              const isExpired = pwdDays > 0 && Date.now() - changedAt > pwdDays * 86_400_000;
+              const mustChange = Boolean(previewMustChangePassword.get(staff.id)) || isExpired;
+
+              if (securitySettings.twoFactorEnforced) {
+                const otp = String(crypto.randomInt(100000, 999999));
+                const challengeId = `p2fa-${Date.now()}-${crypto.randomBytes(8).toString('hex')}`;
+                previewTwoFactorChallenges.set(challengeId, {
+                  userId: staff.id,
+                  otp,
+                  mustChangePassword: mustChange,
+                  attempts: 0,
+                  expiresAt: Date.now() + 5 * 60_000,
+                });
+                if (staff.phone) {
+                  smsLogs.unshift({
+                    id: `sms-2fa-${Date.now()}`,
+                    recipientPhone: staff.phone,
+                    recipientName: staff.name,
+                    messageContent: `SUOXI Clinic Login OTP: ${otp}. Valid for 5 minutes.`,
+                    messageType: 'text',
+                    label: 'transactional',
+                    senderId: smsGatewayConfig.senderId || 'SUOXI',
+                    shootId: `2FA-${Date.now().toString().slice(-6)}`,
+                    status: 'delivered',
+                    charsCount: 54,
+                    smsCount: 1,
+                    costBDT: 0.35,
+                    sentAt: new Date().toISOString(),
+                    triggerEvent: 'staff_2fa_otp',
+                  });
+                }
+                logAuditEvent(
+                  '2FA_CHALLENGE',
+                  'security',
+                  staff.id,
+                  `Issued 2FA login challenge for ${staff.email} from ${ipAddress} (${deviceInfo.slice(0, 40)})`
+                );
+                return {
+                  requires2FA: true,
+                  challengeId,
+                  maskedPhone: maskPhoneNumber(staff.phone) || 'registered mobile',
+                  expiresInMinutes: 5,
+                  ...(process.env.NODE_ENV !== 'production' ? { previewOtp: otp } : {}),
+                };
+              }
+
+              return { user: { ...staff }, mustChangePassword: mustChange };
             },
+            verifyTwoFactor: (challengeId: string, otpCode: string, ipAddress: string, deviceInfo: string) => {
+              const ch = previewTwoFactorChallenges.get(challengeId);
+              if (!ch || ch.expiresAt <= Date.now()) {
+                if (ch) previewTwoFactorChallenges.delete(challengeId);
+                return {
+                  statusCode: 401,
+                  errorCode: '2FA_EXPIRED',
+                  message: 'Verification code expired or invalid. Please sign in again.',
+                };
+              }
+              if (ch.attempts >= 5) {
+                previewTwoFactorChallenges.delete(challengeId);
+                return {
+                  statusCode: 429,
+                  errorCode: 'TOO_MANY_REQUESTS',
+                  message: 'Too many invalid verification attempts. Please sign in again.',
+                };
+              }
+              if (otpCode.trim() !== ch.otp) {
+                ch.attempts += 1;
+                return {
+                  statusCode: 401,
+                  errorCode: 'INVALID_2FA_CODE',
+                  message: 'Invalid 6-digit verification code.',
+                };
+              }
+              previewTwoFactorChallenges.delete(challengeId);
+              const staff = staffUsers.find((u) => u.id === ch.userId);
+              if (!staff || staff.status !== 'active') {
+                return {
+                  statusCode: 403,
+                  errorCode: 'ACCOUNT_INACTIVE',
+                  message: 'Staff account is unavailable or inactive.',
+                };
+              }
+              const ttlSeconds = Math.min(Math.max(Number(securitySettings.sessionTimeoutMinutes || 60), 15), 24 * 60) * 60;
+              const sid = crypto.randomBytes(24).toString('hex');
+              const sessionUser = { ...staff, lastLoginAt: new Date().toISOString() };
+              previewSessions.set(sid, sessionUser);
+              currentUser = sessionUser;
+              staff.lastLoginAt = sessionUser.lastLoginAt;
+              logAuditEvent(
+                'USER_LOGIN',
+                'user',
+                staff.id,
+                `2FA verified preview sign-in by ${staff.employeeId || staff.email} from ${ipAddress} (${deviceInfo.slice(0, 60)})`
+              );
+              return {
+                user: { ...staff },
+                mustChangePassword: ch.mustChangePassword,
+                sessionId: sid,
+                expiresAt: new Date(Date.now() + ttlSeconds * 1000).toISOString(),
+              };
+            },
+            changePassword: (userId: string, currentPassword: string, newPassword: string) => {
+              const staff = staffUsers.find((u) => u.id === userId);
+              if (!staff) {
+                return { statusCode: 404, errorCode: 'NOT_FOUND', message: 'User not found' };
+              }
+              const expectedPwd = previewStaffPasswords.get(staff.id) ?? '123456';
+              if (currentPassword !== expectedPwd) {
+                return { statusCode: 401, errorCode: 'INVALID_CREDENTIALS', message: 'Current password is incorrect' };
+              }
+              const minLen = Math.max(6, Number(securitySettings.minPasswordLength || 8));
+              if (newPassword.length < minLen) {
+                return { statusCode: 400, errorCode: 'WEAK_PASSWORD', message: `New password must be at least ${minLen} characters long` };
+              }
+              if (securitySettings.requireSpecialCharacter && !/[^A-Za-z0-9]/.test(newPassword)) {
+                return {
+                  statusCode: 400,
+                  errorCode: 'WEAK_PASSWORD',
+                  message: 'New password must contain at least one special character (e.g., !@#$%^&*)',
+                };
+              }
+              previewStaffPasswords.set(staff.id, newPassword);
+              previewPasswordChangedAt.set(staff.id, Date.now());
+              previewMustChangePassword.set(staff.id, false);
+              logAuditEvent('PASSWORD_CHANGED', 'user', staff.id, `Staff password updated by ${staff.name}`);
+              return { ok: true };
+            },
+            getSessionTtlSeconds: () =>
+              Math.min(Math.max(Number(securitySettings.sessionTimeoutMinutes || 60), 15), 24 * 60) * 60,
             getSessionUser: (sessionId: string) => previewSessions.get(sessionId),
             createSession: (user: User, ipAddress: string, deviceInfo: string) => {
               const sid = crypto.randomBytes(24).toString('hex');
@@ -4379,7 +4473,14 @@ app.get('/api/v1/patients/:id', (req, res) => {
   const patientPackageDeductions = packageDeductions.filter((d) => matchIds.has(d.patientId));
   const patientInvoices = invoices.filter((i) => matchIds.has(i.patientId) || i.patientName === patient.name);
   const patientFollowUpTasks = callTasks.filter((t) => matchIds.has(t.patientId) || t.patientName === patient.name);
-  const patientDocuments = medicalDocuments.filter((d) => matchIds.has(d.patientId) || d.patientName === patient.name);
+  const actor = getRequestAuthUser() || currentUser;
+  const canViewConfidential = ['super_admin', 'admin_manager', 'doctor', 'therapist'].includes(actor.role);
+  const patientDocuments = medicalDocuments.filter(
+    (d) =>
+      !d.deletedAt &&
+      (canViewConfidential || !d.isConfidential) &&
+      (matchIds.has(d.patientId) || d.patientName === patient.name)
+  );
 
   return sendSuccess(res, {
     patient,
@@ -4673,8 +4774,8 @@ app.get('/api/v1/appointments', (req, res) => {
 
 app.get('/api/v1/appointments/availability', (req, res) => {
   const providerId = (req.query.providerId as string) || 'usr-101';
-  const date = (req.query.date as string) || new Date().toISOString().substring(0, 10);
-  const duration = req.query.duration ? parseInt(req.query.duration as string, 10) : 30;
+  const date = (req.query.date as string) || getDhakaTodayIso();
+  const duration = req.query.duration ? parseInt(req.query.duration as string, 10) : schedulingSettings.defaultSlotDurationMinutes;
 
   const providerNameMap: Record<string, string> = {
     'usr-101': 'Dr. Nusrat Jahan',
@@ -4684,7 +4785,7 @@ app.get('/api/v1/appointments/availability', (req, res) => {
   const providerName = providerNameMap[providerId] || 'Doctor';
 
   const bookedSlots = appointmentService.getProviderBookedSlots(providerId, date);
-  const availability = computeAvailability(providerId, providerName, date, bookedSlots, duration);
+  const availability = computeAvailability(providerId, providerName, date, bookedSlots, duration, schedulingSettings);
 
   return sendSuccess(res, availability);
 });
@@ -4823,9 +4924,6 @@ app.get('/api/v1/resources', (req, res) => {
 // -------------------------------------------------------------
 // Live Reception Check-In Queue Endpoints
 // -------------------------------------------------------------
-function getDhakaTodayIso(): string {
-  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dhaka' }).format(new Date());
-}
 
 app.get('/api/v1/reception/queue', (req, res) => {
   const branchId = req.query.branchId as string | undefined;
@@ -5259,6 +5357,17 @@ app.post('/api/v1/appointments', checkIdempotency, async (req, res) => {
       }
     }
 
+    const requestedDuration = raw.duration_minutes || raw.durationMinutes;
+    const policyCheck = validateSchedulingPolicy({
+      appointmentDate,
+      appointmentTime: startTime,
+      durationMinutes: requestedDuration ? Number(requestedDuration) : undefined,
+      settings: schedulingSettings,
+    });
+    if (!policyCheck.valid) {
+      return sendError(res, 400, policyCheck.code, policyCheck.message);
+    }
+
     const payload = {
       patient_id: patientId,
       patient_name: raw.patient_name || raw.patientName || resolvedPt?.name || 'Registered Patient',
@@ -5271,8 +5380,8 @@ app.post('/api/v1/appointments', checkIdempotency, async (req, res) => {
       service_category: raw.service_category || raw.serviceCategory || 'Consultation',
       service_name: raw.service_name || raw.serviceName || (diseaseName ? `Consultation: ${diseaseName}` : 'General Consultation'),
       appointment_date: appointmentDate,
-      start_time: startTime,
-      duration_minutes: raw.duration_minutes || raw.durationMinutes || 30,
+      start_time: policyCheck.normalizedTime,
+      duration_minutes: policyCheck.durationMinutes,
       appointment_type: raw.appointment_type || 'consultation',
       set_by_clinician: raw.set_by_clinician ?? false,
       is_walk_in: bookingMethod === 'Walk-in' || raw.is_walk_in || false,
@@ -5289,7 +5398,10 @@ app.post('/api/v1/appointments', checkIdempotency, async (req, res) => {
       branchId,
     };
 
-    const newApt = await appointmentService.createAppointment(payload as any, user);
+    const newApt = await appointmentService.createAppointment(payload as any, user, {
+      bufferMinutes: schedulingSettings.patientBufferMinutes,
+      allowWalkInOverlap: schedulingSettings.allowWalkInOverlap,
+    });
     (newApt as any).diseaseName = diseaseName;
     (newApt as any).bookingMethod = bookingMethod;
     (newApt as any).patientName = newApt.patient_name || resolvedPt?.name || 'Patient';
@@ -5316,7 +5428,7 @@ app.post('/api/v1/appointments', checkIdempotency, async (req, res) => {
       serviceName: newApt.service_name,
       appointmentDate: newApt.appointment_date,
       appointmentTime: newApt.start_time,
-      durationMinutes: newApt.duration_minutes || 30,
+      durationMinutes: newApt.duration_minutes || policyCheck.durationMinutes,
       status: 'confirmed',
       callReference: newApt.call_reference || bookingMethod || '',
       notes: newApt.notes || '',
@@ -5343,6 +5455,24 @@ app.post('/api/v1/appointments', checkIdempotency, async (req, res) => {
       callStatus: 'pending',
     });
 
+    if (schedulingSettings.autoSendSmsReminder24h && (newApt as any).patientPhone) {
+      smsLogs.unshift({
+        id: `sms-rem-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+        recipientPhone: (newApt as any).patientPhone,
+        recipientName: (newApt as any).patientName,
+        messageContent: `24h Reminder Scheduled: SUOXI Clinic (${newApt.service_name}) with ${(newApt as any).doctorName} on ${newApt.appointment_date} at ${newApt.start_time}.`,
+        messageType: 'text',
+        label: 'transactional',
+        senderId: smsGatewayConfig.senderId || 'SUOXI',
+        status: 'gateway_accepted',
+        charsCount: 95,
+        smsCount: 1,
+        costBDT: 0.35,
+        sentAt: new Date().toISOString(),
+        triggerEvent: 'auto_reminder_24h',
+      });
+    }
+
     const idempotencyKey = req.headers['idempotency-key'] as string;
     saveIdempotency(idempotencyKey, 201, { data: newApt });
 
@@ -5363,12 +5493,26 @@ app.post('/api/v1/appointments', checkIdempotency, async (req, res) => {
 
 app.patch('/api/v1/appointments/:id', async (req, res) => {
   try {
+    const existingApt = appointmentService.getAppointmentById(req.params.id);
+    if (existingApt && (req.body?.appointment_date || req.body?.start_time || req.body?.duration_minutes)) {
+      const policyCheck = validateSchedulingPolicy({
+        appointmentDate: req.body?.appointment_date || existingApt.appointment_date,
+        appointmentTime: req.body?.start_time || existingApt.start_time,
+        durationMinutes: req.body?.duration_minutes || existingApt.duration_minutes,
+        settings: schedulingSettings,
+      });
+      if (!policyCheck.valid) {
+        return sendError(res, 400, policyCheck.code, policyCheck.message);
+      }
+    }
     const user = {
       id: currentUser.id,
       name: currentUser.name,
       role: currentUser.role,
     };
-    const updated = await appointmentService.updateAppointment(req.params.id, req.body, user);
+    const updated = await appointmentService.updateAppointment(req.params.id, req.body, user, {
+      bufferMinutes: schedulingSettings.patientBufferMinutes,
+    });
     return sendSuccess(res, updated);
   } catch (err: any) {
     if (err.statusCode === 403 || err.name === 'ForbiddenError') {
@@ -5449,12 +5593,26 @@ app.post('/api/v1/appointments/:id/cancel', async (req, res) => {
 
 app.post('/api/v1/appointments/:id/reschedule', checkIdempotency, async (req, res) => {
   try {
+    const existingApt = appointmentService.getAppointmentById(String(req.params.id));
+    if (existingApt && (req.body?.appointment_date || req.body?.start_time)) {
+      const policyCheck = validateSchedulingPolicy({
+        appointmentDate: req.body?.appointment_date || existingApt.appointment_date,
+        appointmentTime: req.body?.start_time || existingApt.start_time,
+        durationMinutes: req.body?.duration_minutes || existingApt.duration_minutes || schedulingSettings.defaultSlotDurationMinutes,
+        settings: schedulingSettings,
+      });
+      if (!policyCheck.valid) {
+        return sendError(res, 400, policyCheck.code, policyCheck.message);
+      }
+    }
     const user = {
       id: currentUser.id,
       name: currentUser.name,
       role: currentUser.role,
     };
-    const result = await appointmentService.rescheduleAppointment(String(req.params.id), req.body, user);
+    const result = await appointmentService.rescheduleAppointment(String(req.params.id), req.body, user, {
+      bufferMinutes: schedulingSettings.patientBufferMinutes,
+    });
     const idempotencyKey = req.headers['idempotency-key'] as string;
     saveIdempotency(idempotencyKey, 200, { data: result });
     return sendSuccess(res, result);
@@ -5474,12 +5632,21 @@ app.post('/api/v1/appointments/:id/reschedule', checkIdempotency, async (req, re
 // -------------------------------------------------------------
 
 app.get('/api/v1/call-center/tomorrow-calls', (_req, res) => {
-  const sorted = [...callTasks].sort((a, b) => {
-    const da = a.nextFollowupDate || a.appointmentDate || '';
-    const db = b.nextFollowupDate || b.appointmentDate || '';
-    return da.localeCompare(db) || (a.appointmentTime || '').localeCompare(b.appointmentTime || '');
+  const sorted = [...callTasks]
+    .sort((a, b) => {
+      const da = a.nextFollowupDate || a.appointmentDate || '';
+      const db = b.nextFollowupDate || b.appointmentDate || '';
+      return da.localeCompare(db) || (a.appointmentTime || '').localeCompare(b.appointmentTime || '');
+    })
+    .map((task) =>
+      securitySettings.maskPatientMobileInCallCenter
+        ? { ...task, patientPhone: maskPhoneNumber(task.patientPhone) }
+        : task
+    );
+  return sendSuccess(res, sorted, {
+    total: sorted.length,
+    masked: Boolean(securitySettings.maskPatientMobileInCallCenter),
   });
-  return sendSuccess(res, sorted, { total: sorted.length });
 });
 
 app.patch('/api/v1/call-center/calls/:id', (req, res) => {
@@ -5565,7 +5732,10 @@ app.patch('/api/v1/call-center/calls/:id', (req, res) => {
     `Call task updated to ${task.callStatus}. SMS Gateway Status: ${task.smsStatus}. Attempts: ${task.callAttempts}`
   );
 
-  return sendSuccess(res, task);
+  const responseTask = securitySettings.maskPatientMobileInCallCenter
+    ? { ...task, patientPhone: maskPhoneNumber(task.patientPhone) }
+    : task;
+  return sendSuccess(res, responseTask);
 });
 
 app.post('/api/v1/call-center/calls/:id/book-appointment', async (req, res) => {
@@ -5616,7 +5786,10 @@ app.post('/api/v1/call-center/calls/:id/book-appointment', async (req, res) => {
     task.nextFollowupTime = targetTime;
     task.agentId = actor.id;
     task.agentName = actor.name;
-    return sendSuccess(res, { task, appointmentId: task.appointmentId }, {}, 201);
+    const safeTask = securitySettings.maskPatientMobileInCallCenter
+      ? { ...task, patientPhone: maskPhoneNumber(task.patientPhone) }
+      : task;
+    return sendSuccess(res, { task: safeTask, appointmentId: task.appointmentId }, {}, 201);
   }
 
   const pt = resolvePatientRecord(task.patientId);
@@ -5690,7 +5863,10 @@ app.post('/api/v1/call-center/calls/:id/book-appointment', async (req, res) => {
     `Converted CRM follow-up ${task.id} into confirmed appointment on ${targetDate} ${targetTime}`
   );
 
-  return sendSuccess(res, { task, appointmentId: newApt.id }, {}, 201);
+  const safeTask = securitySettings.maskPatientMobileInCallCenter
+    ? { ...task, patientPhone: maskPhoneNumber(task.patientPhone) }
+    : task;
+  return sendSuccess(res, { task: safeTask, appointmentId: newApt.id }, {}, 201);
 });
 
 // -------------------------------------------------------------
@@ -6141,80 +6317,400 @@ app.delete('/api/v1/rx-protocols/:id', (req, res) => {
   return sendSuccess(res, { deleted: true, id: removed.id });
 });
 
+const clinicalPresetsUpdateSchema = z.object({
+  complaintChips: z.array(z.string().trim().min(1).max(300)).optional(),
+  pastHistoryChips: z
+    .array(
+      z.object({
+        label: z.string().trim().min(1).max(300),
+        critical: z.boolean().default(false),
+      })
+    )
+    .optional(),
+  operationHistoryChips: z.array(z.string().trim().min(1).max(300)).optional(),
+  investigationChips: z.array(z.string().trim().min(1).max(300)).optional(),
+  diagnosisPresets: z.array(z.string().trim().min(1).max(300)).optional(),
+  targetZones: z.array(z.string().trim().min(1).max(200)).optional(),
+  examFindingChips: z.array(z.string().trim().min(1).max(300)).optional(),
+  adviceChips: z.array(z.string().trim().min(1).max(600)).optional(),
+});
+
+app.get('/api/v1/clinical-presets', (_req, res) => {
+  return sendSuccess(res, clinicalPresets);
+});
+
+app.put('/api/v1/clinical-presets', (req, res) => {
+  const actor = getRequestAuthUser() || currentUser;
+  const perms = getActorPermissions(actor);
+  const canManage =
+    hasPermissionCode(perms, 'rx_protocols:create') ||
+    hasPermissionCode(perms, 'consultations:create') ||
+    hasPermissionCode(perms, 'settings:update');
+  if (!canManage) {
+    return sendError(res, 403, 'FORBIDDEN', 'Missing permission to update clinical presets');
+  }
+
+  const parsed = clinicalPresetsUpdateSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return sendError(res, 400, 'VALIDATION_ERROR', 'Invalid clinical presets payload', parsed.error.format());
+  }
+
+  clinicalPresets = normalizeClinicalPresets({
+    ...clinicalPresets,
+    ...parsed.data,
+    updatedAt: new Date().toISOString(),
+    updatedBy: actor.name,
+  });
+
+  logAuditEvent(
+    'CLINICAL_PRESETS_UPDATED',
+    'clinical_presets',
+    'clinical_presets',
+    `${actor.name} updated consultation quick presets & advice chips`
+  );
+
+  return sendSuccess(res, clinicalPresets);
+});
+
 // -------------------------------------------------------------
 // Endpoints: Medical Documents & Clinical Attachments (EMR/EHR)
 // -------------------------------------------------------------
 
-app.get('/api/v1/medical-documents', (req, res) => {
-  const { patientId, type } = req.query;
-  let list = [...medicalDocuments];
+const previewMedicalDocCreateSchema = z.object({
+  patientId: z.string().min(1),
+  title: z.string().min(1).max(255),
+  titleBn: z.string().max(255).optional(),
+  type: z.enum(['clinical_photo', 'consent_form', 'lab_biopsy_report', 'patch_test', 'allergy_card']).optional(),
+  category: z.enum(['Before-After Photos', 'Informed Consent', 'Lab & Biopsy', 'Patch Test']).optional(),
+  procedureName: z.string().max(255).optional(),
+  sessionNumber: z.number().int().positive().max(100).optional(),
+  photoType: z.enum(['before', 'after', 'during']).optional(),
+  fileUrl: z.string().optional(),
+  storagePath: z.string().optional(),
+  beforeFileUrl: z.string().optional(),
+  beforeStoragePath: z.string().optional(),
+  signatureDataUrl: z.string().optional(),
+  signatureStoragePath: z.string().optional(),
+  fileSize: z.string().max(40).optional(),
+  fileFormat: z.enum(['PNG', 'JPG', 'PDF']).optional(),
+  clinicalNotes: z.string().max(2000).optional(),
+  signedByPatient: z.boolean().optional(),
+  isConfidential: z.boolean().optional(),
+});
+
+const previewMedicalDocUpdateSchema = z.object({
+  title: z.string().min(1).max(255).optional(),
+  category: z.enum(['Before-After Photos', 'Informed Consent', 'Lab & Biopsy', 'Patch Test']).optional(),
+  procedureName: z.string().max(255).optional(),
+  sessionNumber: z.number().int().positive().max(100).nullable().optional(),
+  photoType: z.enum(['before', 'after', 'during']).nullable().optional(),
+  clinicalNotes: z.string().max(2000).nullable().optional(),
+  signedByPatient: z.boolean().optional(),
+  isConfidential: z.boolean().optional(),
+  storagePath: z.string().optional(),
+  fileFormat: z.enum(['PNG', 'JPG', 'PDF']).optional(),
+  fileSize: z.string().max(40).optional(),
+  beforeStoragePath: z.string().optional(),
+  signatureDataUrl: z.string().optional(),
+});
+
+app.get('/api/v1/medical-documents', async (req, res) => {
+  const actor = getRequestAuthUser() || currentUser;
+  if (!actor) return sendError(res, 401, 'AUTH_REQUIRED', 'Authentication required');
+  const granted = getActorPermissions(actor);
+  if (!hasPermissionCode(granted, 'files:read')) {
+    return sendError(res, 403, 'FORBIDDEN', 'Missing files:read permission');
+  }
+
+  const scope = await resolveAuthorizedBranchScope(
+    actor,
+    (req.query.branchId as string | undefined) || (req.headers['x-branch-id'] as string | undefined)
+  );
+  if (!scope.allowed) {
+    return sendError(res, 403, 'FORBIDDEN', 'Cross-branch clinical documents access denied');
+  }
+
+  const canViewConfidential = ['super_admin', 'admin_manager', 'doctor', 'therapist'].includes(actor.role);
+  const { patientId, type, category } = req.query;
+
+  let list = medicalDocuments.filter((d) => !d.deletedAt);
+  if (!canViewConfidential) {
+    list = list.filter((d) => d.isConfidential === false);
+  }
+  if (scope.branchId) {
+    list = list.filter((d) => {
+      const resolvedBranch = d.branchId || patients.find((p) => p.id === d.patientId)?.branchId;
+      return resolvedBranch === scope.branchId;
+    });
+  }
   if (patientId) {
     list = list.filter((d) => d.patientId === patientId);
   }
   if (type && type !== 'all') {
     list = list.filter((d) => d.type === type || d.category === type);
   }
+  if (category && category !== 'all') {
+    list = list.filter((d) => d.category === category);
+  }
+
+  list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
   return sendSuccess(res, list, { total: list.length });
 });
 
-app.post('/api/v1/medical-documents', (req, res) => {
-  const {
-    patientId,
-    title,
-    titleBn,
-    type,
-    category,
-    procedureName,
-    sessionNumber,
-    photoType,
-    fileUrl,
-    fileSize,
-    fileFormat,
-    clinicalNotes,
-    signedByPatient,
-  } = req.body;
-
-  if (!patientId || !title) {
-    return sendError(res, 400, 'BAD_REQUEST', 'Patient ID and Title are required');
+app.post('/api/v1/medical-documents', async (req, res) => {
+  const actor = getRequestAuthUser() || currentUser;
+  if (!actor) return sendError(res, 401, 'AUTH_REQUIRED', 'Authentication required');
+  const granted = getActorPermissions(actor);
+  if (!hasPermissionCode(granted, 'files:upload')) {
+    return sendError(res, 403, 'FORBIDDEN', 'Missing files:upload permission');
   }
 
-  const patient = patients.find((p) => p.id === patientId);
+  const parsed = previewMedicalDocCreateSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return sendError(
+      res,
+      400,
+      'VALIDATION_ERROR',
+      parsed.error.issues[0]?.message || 'Invalid medical document payload',
+      parsed.error.format()
+    );
+  }
 
-  const newDoc: MedicalAttachment = {
-    id: `doc-${Date.now()}`,
-    documentCode: `DOC-2026-${(100 + medicalDocuments.length + 1).toString().padStart(4, '0')}`,
-    patientId,
-    patientName: patient?.name || 'Patient',
-    patientPhone: patient?.phone || '',
-    type: type || 'clinical_photo',
-    title,
-    titleBn: titleBn || undefined,
-    category: category || 'Before-After Photos',
-    procedureName: procedureName || undefined,
-    sessionNumber: sessionNumber ? Number(sessionNumber) : undefined,
-    photoType: photoType || undefined,
-    fileUrl: fileUrl || '/assets/clinical/sample_document.png',
-    thumbnailUrl: fileUrl || '/assets/clinical/sample_document.png',
-    fileSize: fileSize || '1.8 MB',
-    fileFormat: fileFormat || 'PNG',
-    doctorName: currentUser.name,
-    signedByPatient: !!signedByPatient,
-    signatureDate: signedByPatient ? new Date().toISOString().split('T')[0] : undefined,
-    clinicalNotes: clinicalNotes || undefined,
-    isConfidential: true,
-    createdAt: new Date().toISOString(),
-  };
+  const data = parsed.data;
+  const patient = patients.find((p) => p.id === data.patientId || p.patientIdCode === data.patientId);
+  if (!patient) {
+    return sendError(res, 404, 'NOT_FOUND', 'Patient not found');
+  }
 
-  medicalDocuments.unshift(newDoc);
+  if (patient.branchId && !(await canUserAccessBranch(actor, patient.branchId))) {
+    return sendError(res, 403, 'FORBIDDEN', 'Cross-branch clinical document upload denied');
+  }
+
+  try {
+    const id = `doc-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
+    const docCode = `DOC-2026-${(100 + medicalDocuments.length + 1).toString().padStart(4, '0')}`;
+
+    let storagePath = data.storagePath ? String(data.storagePath).trim() : '';
+    let fileUrl = data.fileUrl ? String(data.fileUrl).trim() : '';
+    let fileSize = data.fileSize || '';
+    let fileFormat: MedicalAttachment['fileFormat'] = data.fileFormat || 'PNG';
+
+    if (fileUrl.startsWith('data:')) {
+      const stored = await savePrivateDataUrl(fileUrl, data.category || data.type);
+      storagePath = stored.storagePath;
+      fileSize = stored.fileSizeLabel;
+      fileFormat = stored.fileFormat;
+    }
+
+    let beforeStoragePath = data.beforeStoragePath ? String(data.beforeStoragePath).trim() : '';
+    if (data.beforeFileUrl && data.beforeFileUrl.startsWith('data:')) {
+      const storedBefore = await savePrivateDataUrl(data.beforeFileUrl, 'clinical_photos');
+      beforeStoragePath = storedBefore.storagePath;
+    }
+
+    let signatureStoragePath = data.signatureStoragePath ? String(data.signatureStoragePath).trim() : '';
+    if (data.signatureDataUrl && data.signatureDataUrl.startsWith('data:')) {
+      const storedSig = await savePrivateDataUrl(data.signatureDataUrl, 'consent_forms');
+      signatureStoragePath = storedSig.storagePath;
+      if (!storagePath) {
+        storagePath = storedSig.storagePath;
+        fileSize = storedSig.fileSizeLabel;
+        fileFormat = storedSig.fileFormat;
+      }
+    }
+
+    if (!storagePath) {
+      return sendError(
+        res,
+        400,
+        'FILE_REQUIRED',
+        'Please attach a clinical photo, PDF document, or digital signature before saving.'
+      );
+    }
+
+    const derivedType: MedicalAttachment['type'] =
+      data.type ||
+      (data.category === 'Informed Consent'
+        ? 'consent_form'
+        : data.category === 'Lab & Biopsy'
+        ? 'lab_biopsy_report'
+        : data.category === 'Patch Test'
+        ? 'patch_test'
+        : 'clinical_photo');
+
+    const resolvedUrl = `/api/v1/files/by-doc/${id}`;
+    const signed = Boolean(data.signedByPatient || signatureStoragePath);
+
+    const newDoc: MedicalAttachment = {
+      id,
+      documentCode: docCode,
+      patientId: patient.id,
+      patientCode: patient.patientIdCode,
+      patientName: patient.name,
+      patientPhone: patient.phone,
+      branchId: patient.branchId,
+      type: derivedType,
+      title: data.title.trim(),
+      titleBn: data.titleBn || undefined,
+      category: data.category || 'Before-After Photos',
+      procedureName: data.procedureName || undefined,
+      sessionNumber: data.sessionNumber ? Number(data.sessionNumber) : undefined,
+      photoType: data.photoType || undefined,
+      storagePath,
+      fileUrl: resolvedUrl,
+      thumbnailUrl: fileFormat === 'PDF' ? undefined : resolvedUrl,
+      beforeStoragePath: beforeStoragePath || undefined,
+      beforeFileUrl: beforeStoragePath ? `/api/v1/files/by-doc/${id}?variant=before` : undefined,
+      signatureStoragePath: signatureStoragePath || undefined,
+      signatureUrl: signatureStoragePath ? `/api/v1/files/by-doc/${id}?variant=signature` : undefined,
+      fileSize: fileSize || 'File attached',
+      fileFormat,
+      doctorName: actor.name,
+      signedByPatient: signed,
+      signatureDate: signed ? new Date().toISOString().split('T')[0] : undefined,
+      clinicalNotes: data.clinicalNotes || undefined,
+      isConfidential: data.isConfidential !== false,
+      createdAt: new Date().toISOString(),
+    };
+
+    medicalDocuments.unshift(newDoc);
+    saveMedicalDocumentsToDisk();
+
+    logAuditEvent(
+      'MEDICAL_DOCUMENT_UPLOADED',
+      'medical_document',
+      newDoc.id,
+      `Uploaded ${newDoc.category} (${newDoc.documentCode}) "${newDoc.title}" for patient ${newDoc.patientName}`
+    );
+
+    return sendSuccess(res, newDoc, {}, 201);
+  } catch (err) {
+    const e = err as Error & { statusCode?: number; code?: string };
+    return sendError(res, e.statusCode || 400, e.code || 'UPLOAD_FAILED', e.message);
+  }
+});
+
+app.patch('/api/v1/medical-documents/:id', async (req, res) => {
+  const actor = getRequestAuthUser() || currentUser;
+  if (!actor) return sendError(res, 401, 'AUTH_REQUIRED', 'Authentication required');
+  const granted = getActorPermissions(actor);
+  if (!hasPermissionCode(granted, 'files:upload')) {
+    return sendError(res, 403, 'FORBIDDEN', 'Missing files:upload permission');
+  }
+
+  const parsed = previewMedicalDocUpdateSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return sendError(
+      res,
+      400,
+      'VALIDATION_ERROR',
+      parsed.error.issues[0]?.message || 'Invalid medical document update payload',
+      parsed.error.format()
+    );
+  }
+
+  const doc = medicalDocuments.find((d) => d.id === req.params.id && !d.deletedAt);
+  if (!doc) {
+    return sendError(res, 404, 'NOT_FOUND', 'Medical document not found');
+  }
+
+  const docBranch = doc.branchId || patients.find((p) => p.id === doc.patientId)?.branchId;
+  if (docBranch && !(await canUserAccessBranch(actor, docBranch))) {
+    return sendError(res, 403, 'FORBIDDEN', 'Cross-branch clinical document update denied');
+  }
+
+  try {
+    const u = parsed.data;
+    if (u.title !== undefined) doc.title = u.title.trim();
+    if (u.category !== undefined) {
+      doc.category = u.category;
+      doc.type =
+        u.category === 'Informed Consent'
+          ? 'consent_form'
+          : u.category === 'Lab & Biopsy'
+          ? 'lab_biopsy_report'
+          : u.category === 'Patch Test'
+          ? 'patch_test'
+          : 'clinical_photo';
+    }
+    if (u.procedureName !== undefined) doc.procedureName = u.procedureName || undefined;
+    if (u.sessionNumber !== undefined) doc.sessionNumber = u.sessionNumber ?? undefined;
+    if (u.photoType !== undefined) doc.photoType = u.photoType ?? undefined;
+    if (u.clinicalNotes !== undefined) doc.clinicalNotes = u.clinicalNotes ?? undefined;
+    if (u.isConfidential !== undefined) doc.isConfidential = u.isConfidential;
+
+    if (u.storagePath) {
+      doc.storagePath = u.storagePath;
+      doc.fileUrl = `/api/v1/files/by-doc/${doc.id}`;
+      if (u.fileFormat) doc.fileFormat = u.fileFormat;
+      if (u.fileSize) doc.fileSize = u.fileSize;
+      doc.thumbnailUrl = doc.fileFormat === 'PDF' ? undefined : doc.fileUrl;
+    }
+
+    if (u.beforeStoragePath) {
+      doc.beforeStoragePath = u.beforeStoragePath;
+      doc.beforeFileUrl = `/api/v1/files/by-doc/${doc.id}?variant=before`;
+    }
+
+    if (u.signatureDataUrl && u.signatureDataUrl.startsWith('data:')) {
+      const storedSig = await savePrivateDataUrl(u.signatureDataUrl, 'consent_forms');
+      doc.signatureStoragePath = storedSig.storagePath;
+      doc.signatureUrl = `/api/v1/files/by-doc/${doc.id}?variant=signature`;
+      doc.signedByPatient = true;
+      doc.signatureDate = new Date().toISOString().split('T')[0];
+    } else if (u.signedByPatient !== undefined) {
+      doc.signedByPatient = u.signedByPatient;
+      doc.signatureDate = u.signedByPatient ? doc.signatureDate || new Date().toISOString().split('T')[0] : undefined;
+    }
+
+    doc.updatedAt = new Date().toISOString();
+    saveMedicalDocumentsToDisk();
+
+    logAuditEvent(
+      'MEDICAL_DOCUMENT_UPDATED',
+      'medical_document',
+      doc.id,
+      `Updated ${doc.documentCode} ("${doc.title}")`
+    );
+
+    return sendSuccess(res, doc);
+  } catch (err) {
+    const e = err as Error & { statusCode?: number; code?: string };
+    return sendError(res, e.statusCode || 400, e.code || 'UPDATE_FAILED', e.message);
+  }
+});
+
+app.delete('/api/v1/medical-documents/:id', async (req, res) => {
+  const actor = getRequestAuthUser() || currentUser;
+  if (!actor) return sendError(res, 401, 'AUTH_REQUIRED', 'Authentication required');
+  const granted = getActorPermissions(actor);
+  if (!hasPermissionCode(granted, 'files:delete')) {
+    return sendError(res, 403, 'FORBIDDEN', 'Missing files:delete permission');
+  }
+
+  const doc = medicalDocuments.find((d) => d.id === req.params.id && !d.deletedAt);
+  if (!doc) {
+    return sendError(res, 404, 'NOT_FOUND', 'Medical document not found');
+  }
+
+  const docBranch = doc.branchId || patients.find((p) => p.id === doc.patientId)?.branchId;
+  if (docBranch && !(await canUserAccessBranch(actor, docBranch))) {
+    return sendError(res, 403, 'FORBIDDEN', 'Cross-branch clinical document deletion denied');
+  }
+
+  const now = new Date().toISOString();
+  doc.deletedAt = now;
+  doc.updatedAt = now;
+  saveMedicalDocumentsToDisk();
 
   logAuditEvent(
-    'MEDICAL_DOCUMENT_UPLOADED',
+    'MEDICAL_DOCUMENT_DELETED',
     'medical_document',
-    newDoc.id,
-    `Uploaded ${newDoc.category} "${newDoc.title}" for patient ${newDoc.patientName}`
+    doc.id,
+    `Archived/deleted medical document ${doc.documentCode} ("${doc.title}")`
   );
 
-  return sendSuccess(res, newDoc, {}, 201);
+  return sendSuccess(res, { deleted: true, id: doc.id });
 });
 
 // -------------------------------------------------------------
@@ -6810,6 +7306,21 @@ app.post('/api/v1/invoices', checkIdempotency, (req, res) => {
 
   const branch = branches.find((b) => b.id === data.branchId) || branches[0];
 
+  const grossSubtotal = data.items.reduce((sum, it) => sum + Number(it.quantity) * Number(it.unitPriceBDT), 0);
+  const totalLineDiscount = data.items.reduce((sum, it) => sum + Number(it.discountBDT || 0), 0);
+  const actor = getRequestAuthUser() || currentUser;
+
+  const discountCheck = validateDiscountPolicy({
+    grossSubtotal,
+    totalLineDiscount,
+    invoiceDiscount: Number(data.discountBDT || 0),
+    maxDiscountPercentWithoutApproval: securitySettings.maxDiscountPercentWithoutApproval ?? 5,
+    actorRole: actor.role,
+  });
+  if (!discountCheck.allowed) {
+    return sendError(res, 403, discountCheck.code, discountCheck.message);
+  }
+
   let subtotal = 0;
   const computedItems = data.items.map((it, idx) => {
     const itemTotal = it.quantity * it.unitPriceBDT - it.discountBDT;
@@ -6828,8 +7339,6 @@ app.post('/api/v1/invoices', checkIdempotency, (req, res) => {
 
   const vatAmount = (subtotal * data.vatPercent) / 100;
   const totalAmount = subtotal + vatAmount - data.discountBDT;
-
-  const actor = getRequestAuthUser() || currentUser;
 
   // Hard Rule 4: Paid and due are derived from payment records, starts at 0 paid
   const newInvoice: Invoice = {
@@ -7678,6 +8187,30 @@ app.patch('/api/v1/inventory/suppliers/:id', (req, res) => {
   if (raw.isActive !== undefined) supplier.isActive = Boolean(raw.isActive);
   logAuditEvent('SUPPLIER_UPDATED', 'inventory', supplier.id, `Updated supplier ${supplier.name} (${supplier.code})`);
   return sendSuccess(res, supplier);
+});
+
+app.delete('/api/v1/inventory/suppliers/:id', (req, res) => {
+  const idx = suppliers.findIndex((s) => s.id === req.params.id);
+  if (idx === -1) {
+    return sendError(res, 404, 'NOT_FOUND', 'Supplier not found');
+  }
+  const supplier = suppliers[idx];
+  const linkedPos = purchaseOrders.filter((p) => p.supplierId === supplier.id).length;
+  const linkedPayments = supplierPayments.filter((p) => p.supplierId === supplier.id).length;
+  const linkedReturns = purchaseReturns.filter((r) => r.supplierId === supplier.id).length;
+
+  if (linkedPos > 0 || linkedPayments > 0 || linkedReturns > 0 || supplier.balanceDueBDT > 0) {
+    return sendError(
+      res,
+      409,
+      'CONFLICT',
+      `Cannot permanently delete "${supplier.name}" because linked purchase orders (${linkedPos}), payments (${linkedPayments}), or balance due exist. Deactivate/Archive it instead.`
+    );
+  }
+
+  suppliers.splice(idx, 1);
+  logAuditEvent('SUPPLIER_DELETED', 'inventory', supplier.id, `Permanently deleted supplier ${supplier.name} (${supplier.code})`);
+  return sendSuccess(res, { deleted: true, id: supplier.id });
 });
 
 app.get('/api/v1/inventory/supplier-payments', (req, res) => {
@@ -9346,14 +9879,34 @@ app.get('/api/v1/integration/sms/balance', async (_req, res) => {
 });
 
 app.post('/api/v1/integration/sms/send', async (req, res) => {
-  const { recipientPhone, messageContent, messageType = 'text', label = 'transactional', senderId = smsGatewayConfig.senderId, recipientName, triggerEvent = 'manual_test_dispatch' } = req.body;
+  const {
+    recipientPhone,
+    messageContent,
+    messageType = 'text',
+    label = 'transactional',
+    senderId = smsGatewayConfig.senderId,
+    recipientName,
+    triggerEvent = 'manual_test_dispatch',
+    callTaskId,
+  } = req.body;
 
-  if (!recipientPhone || !messageContent) {
+  if (!messageContent || (!recipientPhone && !callTaskId)) {
     return sendError(res, 400, 'SMS_VALIDATION_FAILED', 'Recipient phone and message content are required');
   }
 
+  let effectivePhone = String(recipientPhone || '').trim();
+  if (callTaskId && (!effectivePhone || isMaskedPhone(effectivePhone))) {
+    const matchedTask = callTasks.find((t) => t.id === String(callTaskId));
+    if (matchedTask?.patientPhone) {
+      effectivePhone = matchedTask.patientPhone;
+    }
+  }
+  if (!effectivePhone || isMaskedPhone(effectivePhone)) {
+    return sendError(res, 400, 'SMS_VALIDATION_FAILED', 'Valid unmasked recipient phone could not be resolved');
+  }
+
   // Validate Bangladesh Mobile Number format
-  const cleanPhone = recipientPhone.replace(/[\s-]/g, '');
+  const cleanPhone = effectivePhone.replace(/[\s-]/g, '');
   const isValidBdPhone = /^(\+?8801[3-9]\d{8}|01[3-9]\d{8})$/.test(cleanPhone);
   if (!isValidBdPhone) {
     return sendError(res, 400, '1012', 'Invalid Number (Code 1012: Recipient must be a valid Bangladesh mobile number: 01XXXXXXXXX or +8801XXXXXXXXX)');
@@ -9790,6 +10343,8 @@ app.post('/api/v1/users', (req, res) => {
   staffUsers.push(newUser);
   if ((process.env.NODE_ENV !== 'production' || isHostedFallbackWithoutDb()) && !isPostgresConfigured()) {
     previewStaffPasswords.set(newUser.id, typeof password === 'string' && password.length > 0 ? password : '123456');
+    previewPasswordChangedAt.set(newUser.id, Date.now());
+    previewMustChangePassword.set(newUser.id, !(typeof password === 'string' && password.length > 0));
   }
 
   // Update role user count
@@ -9931,6 +10486,9 @@ app.post('/api/v1/users/:id/reset-password', (req, res) => {
   }
 
   const tempPassword = req.body?.tempPassword || `Suoxi@${Math.floor(1000 + Math.random() * 9000)}`;
+  previewStaffPasswords.set(user.id, tempPassword);
+  previewPasswordChangedAt.set(user.id, Date.now());
+  previewMustChangePassword.set(user.id, true);
 
   userSecurityLogs.unshift({
     id: `sec-${Date.now()}`,
@@ -10430,6 +10988,81 @@ app.put('/api/v1/settings/scheduling', (req, res) => {
   return sendSuccess(res, schedulingSettings);
 });
 
+// 3b. Safe Non-Admin Policy Summary & Live Operational Health
+app.get('/api/v1/settings/policy-summary', (_req, res) => {
+  return sendSuccess(res, {
+    allowDataExport: Boolean(securitySettings.allowDataExport),
+    maxDiscountPercentWithoutApproval: Number(securitySettings.maxDiscountPercentWithoutApproval ?? 5),
+    maskPatientMobileInCallCenter: Boolean(securitySettings.maskPatientMobileInCallCenter),
+    sessionTimeoutMinutes: Number(securitySettings.sessionTimeoutMinutes ?? 60),
+  });
+});
+
+app.get('/api/v1/settings/system-health', async (_req, res) => {
+  const [redisHealth, outboundIp] = await Promise.all([
+    checkRedisHealth(),
+    getServerOutgoingIp().catch(() => 'Unavailable'),
+  ]);
+
+  let smtpMailer: SystemHealthStatus['smtpMailer'] = {
+    status: 'not_configured',
+    label: 'SMTP NOT CONFIGURED',
+    host: emailGatewayConfig.smtpHost || '',
+    port: Number(emailGatewayConfig.smtpPort || 465),
+  };
+
+  if (emailGatewayConfig.smtpHost && emailGatewayConfig.smtpUser) {
+    const probe = await probeTcpPort(emailGatewayConfig.smtpHost, Number(emailGatewayConfig.smtpPort || 465), 2000);
+    smtpMailer = {
+      status: probe.reachable ? 'reachable' : 'unreachable',
+      label: probe.reachable
+        ? `PORT ${emailGatewayConfig.smtpPort} REACHABLE (${probe.latencyMs ?? 0}ms)`
+        : `UNREACHABLE (${probe.error || 'Timeout'})`,
+      host: emailGatewayConfig.smtpHost,
+      port: Number(emailGatewayConfig.smtpPort || 465),
+    };
+  }
+
+  const smsConfigured = Boolean(
+    smsGatewayConfig.apiKey &&
+      smsGatewayConfig.apiKey.trim().length > 0 &&
+      !smsGatewayConfig.apiKey.startsWith('mram_live_sec_') &&
+      smsGatewayConfig.isActive
+  );
+
+  const health: SystemHealthStatus = {
+    checkedAt: new Date().toISOString(),
+    mode: 'preview',
+    csrfProtection: { status: 'active', label: 'ACTIVE (TOKEN GUARD)' },
+    database: {
+      status: 'preview_memory',
+      label: 'IN-MEMORY PREVIEW STORE',
+    },
+    redis: {
+      status: redisHealth.ok ? 'connected' : redisHealth.mode !== 'disabled' ? 'error' : 'not_configured',
+      label: redisHealth.ok
+        ? `CONNECTED (${redisHealth.latencyMs ?? 0}ms)`
+        : redisHealth.mode !== 'disabled'
+        ? redisHealth.error || 'ERROR'
+        : 'NOT CONFIGURED',
+    },
+    smsGateway: {
+      status: smsConfigured ? 'configured' : 'not_configured',
+      label: smsConfigured
+        ? `CONFIGURED (${smsGatewayConfig.senderId})`
+        : smsGatewayConfig.isActive
+        ? `SANDBOX KEY (${smsGatewayConfig.senderId})`
+        : 'API KEY MISSING / INACTIVE',
+      provider: 'msg.mram.com.bd',
+      senderId: smsGatewayConfig.senderId || 'SUOXI',
+    },
+    smtpMailer,
+    serverOutboundIp: outboundIp || 'Unavailable',
+  };
+
+  return sendSuccess(res, health);
+});
+
 // 4. Security & Authentication Settings
 app.get('/api/v1/settings/security', (_req, res) => {
   return sendSuccess(res, securitySettings);
@@ -10450,15 +11083,34 @@ app.post('/api/v1/settings/backups/create', (req, res) => {
   const backupType = req.body?.backupType || 'manual';
   const now = new Date();
   const dateStr = now.toISOString().replace(/[-:T.]/g, '').slice(0, 14);
+  const id = `bkp-${Date.now()}`;
 
+  const snapshot: PrototypeBackupSnapshot = structuredClone({
+    branches,
+    staffUsers,
+    patients,
+    appointments,
+    callTasks,
+    masterPackages,
+    invoices,
+    inventoryItems,
+    suppliers,
+    generalSettings,
+    schedulingSettings,
+    securitySettings,
+    clinicalPresets,
+  });
+  prototypeSnapshots.set(id, snapshot);
+
+  const approxKb = Math.max(24, Math.round(JSON.stringify(snapshot).length / 1024));
   const newBackup: BackupRecord = {
-    id: `bkp-${Date.now()}`,
+    id,
     filename: `suoxi_crm_${backupType}_${dateStr}.sql.gz`,
-    fileSize: `${(14.0 + Math.random() * 1.5).toFixed(1)} MB`,
+    fileSize: approxKb > 1024 ? `${(approxKb / 1024).toFixed(1)} MB` : `${approxKb} KB`,
     backupType,
     status: 'completed',
-    totalRecords: patients.length + appointments.length + invoices.length + staffUsers.length + masterPackages.length,
-    tablesIncluded: ['patients', 'appointments', 'invoices', 'prescriptions', 'inventory', 'audit_logs', 'users'],
+    totalRecords: patients.length + appointments.length + invoices.length + staffUsers.length + masterPackages.length + inventoryItems.length,
+    tablesIncluded: ['branches', 'users', 'patients', 'appointments', 'invoices', 'inventory_items', 'suppliers', 'treatment_packages', 'clinic_settings'],
     createdAt: now.toISOString(),
     createdBy: `${currentUser.name} (${currentUser.role})`,
   };
@@ -10473,37 +11125,103 @@ app.get('/api/v1/settings/backups/download/:id', (req, res) => {
   const bkp = backupRecords.find((b) => b.id === req.params.id);
   if (!bkp) return sendError(res, 404, 'NOT_FOUND', 'Backup snapshot not found');
 
-  // Generate simulated SQL backup content
-  const mockContent = `-- SUOXI Skin Care & Aesthetic Center CRM Database Dump
--- Snapshot: ${bkp.filename}
--- Timestamp: ${bkp.createdAt}
--- Generated by: ${bkp.createdBy}
--- Total Records: ${bkp.totalRecords}
--- Platform: Node.js Express + SQLite/Postgres Ready
+  const lines: string[] = [
+    `-- SUOXI Skin Care & Aesthetic Center CRM — SQL Snapshot Dump`,
+    `-- Snapshot: ${bkp.filename}`,
+    `-- Created At: ${bkp.createdAt}`,
+    `-- Generated By: ${bkp.createdBy}`,
+    `-- Total Records: ${bkp.totalRecords}`,
+    `-- Exported At: ${new Date().toISOString()}`,
+    `-- Security: Staff credentials/password hashes are excluded`,
+    ``,
+    `BEGIN;`,
+    ``,
+    `-- Branches (${branches.length})`,
+    ...branches.map(
+      (b) =>
+        `INSERT INTO "branches" ("id", "name", "name_bn", "code", "address", "city", "phone", "email", "is_active") VALUES (${sqlLiteral(b.id)}, ${sqlLiteral(b.name)}, ${sqlLiteral(b.nameBn)}, ${sqlLiteral(b.code)}, ${sqlLiteral(b.address)}, ${sqlLiteral(b.city)}, ${sqlLiteral(b.phone)}, ${sqlLiteral(b.email ?? null)}, ${sqlLiteral(b.isActive)}) ON CONFLICT DO NOTHING;`
+    ),
+    ``,
+    `-- Staff Users (${staffUsers.length})`,
+    ...staffUsers.map(
+      (u) =>
+        `INSERT INTO "users" ("id", "employee_id", "name", "email", "role", "phone", "branch_id", "branch_name", "bmdc_reg_no", "status") VALUES (${sqlLiteral(u.id)}, ${sqlLiteral(u.employeeId ?? null)}, ${sqlLiteral(u.name)}, ${sqlLiteral(u.email)}, ${sqlLiteral(u.role)}, ${sqlLiteral(u.phone)}, ${sqlLiteral(u.branchId)}, ${sqlLiteral(u.branchName)}, ${sqlLiteral(u.bmdcRegNo ?? null)}, ${sqlLiteral(u.status)}) ON CONFLICT DO NOTHING;`
+    ),
+    ``,
+    `-- Patients (${patients.length})`,
+    ...patients.map(
+      (p) =>
+        `INSERT INTO "patients" ("id", "patient_id_code", "name", "phone", "gender", "age", "branch_id", "branch_name") VALUES (${sqlLiteral(p.id)}, ${sqlLiteral(p.patientIdCode)}, ${sqlLiteral(p.name)}, ${sqlLiteral(p.phone)}, ${sqlLiteral(p.gender)}, ${sqlLiteral(p.age ?? null)}, ${sqlLiteral(p.branchId)}, ${sqlLiteral(branches.find((b) => b.id === p.branchId)?.name ?? null)}) ON CONFLICT DO NOTHING;`
+    ),
+    ``,
+    `-- Appointments (${appointments.length})`,
+    ...appointments.map(
+      (a) =>
+        `INSERT INTO "appointments" ("id", "patient_id", "patient_name", "doctor_id", "doctor_name", "branch_id", "service_name", "appointment_date", "appointment_time", "status") VALUES (${sqlLiteral(a.id)}, ${sqlLiteral(a.patientId)}, ${sqlLiteral(a.patientName)}, ${sqlLiteral(a.doctorId)}, ${sqlLiteral(a.doctorName)}, ${sqlLiteral(a.branchId)}, ${sqlLiteral(a.serviceName)}, ${sqlLiteral(a.appointmentDate)}, ${sqlLiteral(a.appointmentTime)}, ${sqlLiteral(a.status)}) ON CONFLICT DO NOTHING;`
+    ),
+    ``,
+    `-- Invoices (${invoices.length})`,
+    ...invoices.map(
+      (inv) =>
+        `INSERT INTO "invoices" ("id", "invoice_number", "patient_id", "patient_name", "branch_id", "subtotal_bdt", "discount_bdt", "vat_amount_bdt", "total_amount_bdt", "paid_amount_bdt", "due_amount_bdt", "status") VALUES (${sqlLiteral(inv.id)}, ${sqlLiteral(inv.invoiceNumber)}, ${sqlLiteral(inv.patientId)}, ${sqlLiteral(inv.patientName)}, ${sqlLiteral(inv.branchId)}, ${sqlLiteral(inv.subtotalBDT)}, ${sqlLiteral(inv.discountBDT)}, ${sqlLiteral(inv.vatAmountBDT)}, ${sqlLiteral(inv.totalAmountBDT)}, ${sqlLiteral(inv.paidAmountBDT)}, ${sqlLiteral(inv.dueAmountBDT)}, ${sqlLiteral(inv.status)}) ON CONFLICT DO NOTHING;`
+    ),
+    ``,
+    `-- Inventory Items (${inventoryItems.length})`,
+    ...inventoryItems.map(
+      (item) =>
+        `INSERT INTO "inventory_items" ("id", "name", "category", "brand", "product_type", "current_stock", "unit", "unit_cost_bdt", "selling_price_bdt", "branch_id", "status") VALUES (${sqlLiteral(item.id)}, ${sqlLiteral(item.name)}, ${sqlLiteral(item.category)}, ${sqlLiteral(item.brand)}, ${sqlLiteral(item.productType)}, ${sqlLiteral(item.currentStock)}, ${sqlLiteral(item.unit)}, ${sqlLiteral(item.unitCostBDT)}, ${sqlLiteral(item.sellingPriceBDT)}, ${sqlLiteral(item.branchId)}, ${sqlLiteral(item.status)}) ON CONFLICT DO NOTHING;`
+    ),
+    ``,
+    `-- Clinic Settings`,
+    `INSERT INTO "clinic_settings" ("setting_key", "value") VALUES ('general', ${sqlLiteral(generalSettings, true)}) ON CONFLICT DO NOTHING;`,
+    `INSERT INTO "clinic_settings" ("setting_key", "value") VALUES ('scheduling', ${sqlLiteral(schedulingSettings, true)}) ON CONFLICT DO NOTHING;`,
+    `INSERT INTO "clinic_settings" ("setting_key", "value") VALUES ('security', ${sqlLiteral(securitySettings, true)}) ON CONFLICT DO NOTHING;`,
+    ``,
+    `COMMIT;`,
+    ``,
+  ];
 
-BEGIN TRANSACTION;
--- Clinics: ${branches.length}
--- Staff: ${staffUsers.length}
--- Patients: ${patients.length}
--- Appointments: ${appointments.length}
--- Invoices: ${invoices.length}
-COMMIT;
-`;
-
-  res.setHeader('Content-Type', 'application/sql');
-  res.setHeader('Content-Disposition', `attachment; filename="${bkp.filename}.sql"`);
-  return res.send(mockContent);
+  const cleanFile = bkp.filename.replace(/\.gz$/i, '').replace(/\.sql$/i, '') + '.sql';
+  res.setHeader('Content-Type', 'application/sql; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="${cleanFile}"`);
+  return res.send(lines.join('\n'));
 });
 
 app.post('/api/v1/settings/backups/restore/:id', (req, res) => {
   const bkp = backupRecords.find((b) => b.id === req.params.id);
   if (!bkp) return sendError(res, 404, 'NOT_FOUND', 'Backup snapshot not found');
 
-  logAuditEvent('BACKUP_RESTORED', 'system', bkp.id, `Database restored from snapshot ${bkp.filename}`);
+  const snap = prototypeSnapshots.get(bkp.id);
+  if (snap) {
+    branches.splice(0, branches.length, ...structuredClone(snap.branches));
+    staffUsers.splice(0, staffUsers.length, ...structuredClone(snap.staffUsers));
+    patients.splice(0, patients.length, ...structuredClone(snap.patients));
+    appointments.splice(0, appointments.length, ...structuredClone(snap.appointments));
+    callTasks.splice(0, callTasks.length, ...structuredClone(snap.callTasks));
+    masterPackages.splice(0, masterPackages.length, ...structuredClone(snap.masterPackages));
+    invoices.splice(0, invoices.length, ...structuredClone(snap.invoices));
+    inventoryItems.splice(0, inventoryItems.length, ...structuredClone(snap.inventoryItems));
+    suppliers.splice(0, suppliers.length, ...structuredClone(snap.suppliers));
+    Object.assign(generalSettings, structuredClone(snap.generalSettings));
+    Object.assign(schedulingSettings, structuredClone(snap.schedulingSettings));
+    Object.assign(securitySettings, structuredClone(snap.securitySettings));
+    clinicalPresets = structuredClone(snap.clinicalPresets);
+  }
+
+  logAuditEvent(
+    'BACKUP_RESTORED',
+    'system',
+    bkp.id,
+    snap
+      ? `Restored live state from snapshot ${bkp.filename} (${bkp.totalRecords} records)`
+      : `Recorded restore verification for archived snapshot ${bkp.filename}`
+  );
 
   return sendSuccess(res, {
     success: true,
-    message: `Database successfully restored from ${bkp.filename}`,
+    message: snap
+      ? `Live application state successfully restored from snapshot ${bkp.filename}.`
+      : `Restore audit recorded for historical archive ${bkp.filename} (create a live snapshot first for in-memory rollback).`,
     recordsRestored: bkp.totalRecords,
     restoredAt: new Date().toISOString(),
   });
