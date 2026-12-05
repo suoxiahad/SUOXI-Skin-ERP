@@ -32,27 +32,29 @@ function extractActor(req: any) {
   };
 }
 
+const COMMISSION_PERMISSION_ALIASES: Record<string, string[]> = {
+  'commission.view': ['commission.view', 'referrals:read', 'referrals:*'],
+  'commission.approve': ['commission.approve', 'referrals:update', 'referrals:*'],
+  'commission.rule_manage': ['commission.rule_manage', 'referrals:update', 'referrals:*'],
+  'commission.payout': ['commission.payout', 'referrals:payout', 'referrals:*'],
+  'commission.payout_details': ['commission.payout_details', 'referrals:payout', 'referrals:*'],
+};
+
 function checkPermission(req: any, permission: string): boolean {
-  if (req.accessContext?.hasPermission && req.accessContext.hasPermission(permission)) {
+  const ctx = req.accessContext;
+  if (!ctx) return false;
+  const roles: string[] = ctx.roles || [];
+  if (roles.includes('super_admin') && (!ctx.hasPermission || ctx.hasPermission('*'))) {
     return true;
   }
-  const roles: string[] = req.accessContext?.roles || req.user?.roles || [];
-  if (roles.includes('super_admin') || roles.includes('admin') || roles.includes('admin_manager')) {
-    return true;
+  const candidates = COMMISSION_PERMISSION_ALIASES[permission] || [permission];
+  if (ctx.hasPermission) {
+    return candidates.some((code) => ctx.hasPermission(code));
   }
-  if (
-    permission === 'commission.view' &&
-    (roles.includes('cashier') || roles.includes('accounts') || roles.includes('doctor'))
-  ) {
-    return true;
-  }
-  if (
-    (permission === 'commission.approve' || permission === 'commission.payout') &&
-    (roles.includes('cashier') || roles.includes('accounts'))
-  ) {
-    return true;
-  }
-  return false;
+  const perms: Set<string> | undefined = ctx.effectivePermissions;
+  if (!perms) return false;
+  if (perms.has('*')) return true;
+  return candidates.some((code) => perms.has(code));
 }
 
 function getRequestId(req: Request): string {
@@ -275,6 +277,9 @@ commissionsRouter.post('/payouts', requireAuth, verifyCsrf, async (req: Request,
 // 8. POST /api/v1/commissions/process-outbox - Process outbox events
 commissionsRouter.post('/process-outbox', requireAuth, async (req: Request, res: Response, next: NextFunction) => {
   try {
+    if (!checkPermission(req, 'commission.rule_manage') && !checkPermission(req, 'commission.approve')) {
+      throw new ForbiddenError('Insufficient permissions to process commission outbox');
+    }
     const result = await processOutboxDomainEvents();
     res.status(200).json({
       data: result,

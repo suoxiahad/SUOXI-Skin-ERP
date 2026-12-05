@@ -34,6 +34,7 @@ import type { Patient, Invoice, PaymentMethod } from '../../../types/index.ts';
 import type { CommissionRuleDto, ReferrerDto } from '@suoxi/shared-types';
 import { formatBDT } from '../../../utils/format.ts';
 import { A4InvoiceModal } from './A4InvoiceModal.tsx';
+import { canApproveUnlimitedDiscount } from '../../../utils/rbac.ts';
 
 interface CartItem {
   id: string;
@@ -393,8 +394,8 @@ export const POSBillingCounterView: React.FC = () => {
   }, [subtotal, discountAmount]);
 
   const isDiscountApprover = useMemo(() => {
-    return ['super_admin', 'admin_manager'].includes(currentUser?.role || '');
-  }, [currentUser?.role]);
+    return canApproveUnlimitedDiscount(currentUser);
+  }, [currentUser]);
 
   const exceedsDiscountLimit = !isDiscountApprover && discountPercent > maxDiscountPct;
 

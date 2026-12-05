@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { useApp } from '../../../context/AppContext.tsx';
 import { api } from '../../../api/client.ts';
+import { canManageClinicalPresets } from '../../../utils/rbac.ts';
 import type { ClinicalDeskPresets, PastHistoryPresetItem } from '../../../types/index.ts';
 import { DEFAULT_CLINICAL_PRESETS } from '../../../constants/clinicalPresetsDefaults.ts';
 
@@ -97,11 +98,7 @@ export const ClinicalPresetsManager: React.FC<ClinicalPresetsManagerProps> = ({
   onClose,
 }) => {
   const { currentUser, addToast } = useApp();
-  const canEdit =
-    !currentUser ||
-    currentUser.role === 'doctor' ||
-    currentUser.role === 'super_admin' ||
-    currentUser.role === 'admin_manager';
+  const canEdit = canManageClinicalPresets(currentUser);
 
   const [presets, setPresets] = useState<ClinicalDeskPresets>(DEFAULT_CLINICAL_PRESETS);
   const [isLoading, setIsLoading] = useState(true);

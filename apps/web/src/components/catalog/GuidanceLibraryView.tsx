@@ -42,6 +42,8 @@ import type {
 
 interface GuidanceLibraryViewProps {
   initialServiceId?: string;
+  canAuthorGuidance?: boolean;
+  canApproveGuidance?: boolean;
 }
 
 const SECTION_CONFIG: Record<
@@ -80,14 +82,23 @@ const SECTION_CONFIG: Record<
   },
 };
 
-export const GuidanceLibraryView: React.FC<GuidanceLibraryViewProps> = ({ initialServiceId }) => {
+export const GuidanceLibraryView: React.FC<GuidanceLibraryViewProps> = ({
+  initialServiceId,
+  canAuthorGuidance,
+  canApproveGuidance,
+}) => {
   const { lang, t } = useI18n();
   const isBn = lang === 'bn';
   const { user } = useAuth();
   const { has } = usePermissions();
 
   const isClinical = user?.roles?.includes('doctor') || user?.roles?.includes('super_admin');
-  const canApprove = (has('guidance.approve') || user?.roles?.includes('super_admin')) && isClinical;
+  const allowAuthor =
+    canAuthorGuidance ??
+    Boolean(isClinical || user?.roles?.includes('admin_manager'));
+  const canApprove =
+    canApproveGuidance ??
+    Boolean((has('guidance.approve') || user?.roles?.includes('super_admin')) && isClinical);
 
   // Services state (left column)
   const [services, setServices] = useState<TreatmentServiceDto[]>([]);
@@ -202,7 +213,7 @@ export const GuidanceLibraryView: React.FC<GuidanceLibraryViewProps> = ({ initia
 
   // Open editor for new draft
   const openNewDraftEditor = () => {
-    if (!selectedService) return;
+    if (!selectedService || !allowAuthor) return;
     setEditorMode('create');
     setEditTitleEn(`${selectedService.name} Post-Care Diet & Lifestyle`);
     setEditTitleBn(`${selectedService.name_bn || selectedService.name} পরবর্তী খাদ্য ও জীবনধারা`);
@@ -259,7 +270,7 @@ export const GuidanceLibraryView: React.FC<GuidanceLibraryViewProps> = ({ initia
 
   // Open editor for existing draft
   const openEditDraftEditor = () => {
-    if (!selectedGuidance) return;
+    if (!selectedGuidance || !allowAuthor) return;
     if (selectedGuidance.status === 'approved') {
       showToast('error', 'Approved guidance versions are immutable. Creating a new draft version instead.');
       openNewDraftEditor();
@@ -311,6 +322,7 @@ export const GuidanceLibraryView: React.FC<GuidanceLibraryViewProps> = ({ initia
 
   const handleSaveEditor = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!allowAuthor) return;
     setEditorError(null);
 
     if (!editTitleEn.trim()) {
@@ -380,7 +392,7 @@ export const GuidanceLibraryView: React.FC<GuidanceLibraryViewProps> = ({ initia
   };
 
   const handleSubmitForApproval = async () => {
-    if (!selectedGuidance) return;
+    if (!selectedGuidance || !allowAuthor) return;
     try {
       const res = await catalogApi.submitGuidance(selectedGuidance.id);
       showToast('success', `Guidance v${res.version_number} submitted for clinical approval`);
@@ -391,7 +403,7 @@ export const GuidanceLibraryView: React.FC<GuidanceLibraryViewProps> = ({ initia
   };
 
   const handleApproveGuidance = async () => {
-    if (!selectedGuidance) return;
+    if (!selectedGuidance || !canApprove) return;
     try {
       setIsApproving(true);
       const res = await catalogApi.approveGuidance(selectedGuidance.id);
@@ -550,13 +562,15 @@ export const GuidanceLibraryView: React.FC<GuidanceLibraryViewProps> = ({ initia
                 </div>
               </div>
 
-              <button
-                onClick={openNewDraftEditor}
-                className="inline-flex items-center gap-2 px-3.5 py-2 bg-[#0DA54F] hover:bg-[#0b8841] text-white rounded-lg text-xs font-semibold transition-all shadow-xs cursor-pointer whitespace-nowrap self-start sm:self-auto"
-              >
-                <Plus className="w-4 h-4" />
-                <span>{isBn ? 'নতুন সংস্করণ খসড়া' : 'New Version Draft'}</span>
-              </button>
+              {allowAuthor && (
+                <button
+                  onClick={openNewDraftEditor}
+                  className="inline-flex items-center gap-2 px-3.5 py-2 bg-[#0DA54F] hover:bg-[#0b8841] text-white rounded-lg text-xs font-semibold transition-all shadow-xs cursor-pointer whitespace-nowrap self-start sm:self-auto"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>{isBn ? 'নতুন সংস্করণ খসড়া' : 'New Version Draft'}</span>
+                </button>
+              )}
             </div>
           )}
 
@@ -576,13 +590,15 @@ export const GuidanceLibraryView: React.FC<GuidanceLibraryViewProps> = ({ initia
 
             {guidanceList.length === 0 ? (
               <div className="p-6 text-center text-xs text-slate-400 bg-slate-50 rounded-lg border border-dashed border-slate-200">
-                No guidance document created yet for this service.{' '}
-                <button
-                  onClick={openNewDraftEditor}
-                  className="text-[#0DA54F] font-semibold underline hover:text-[#0b8841] ml-1"
-                >
-                  Create Version 1
-                </button>
+                No guidance document created yet for this service.
+                {allowAuthor && (
+                  <button
+                    onClick={openNewDraftEditor}
+                    className="text-[#0DA54F] font-semibold underline hover:text-[#0b8841] ml-1"
+                  >
+                    Create Version 1
+                  </button>
+                )}
               </div>
             ) : (
               <div className="flex items-center gap-2 overflow-x-auto pb-1 scrollbar-thin">
@@ -691,7 +707,7 @@ export const GuidanceLibraryView: React.FC<GuidanceLibraryViewProps> = ({ initia
                   {/* Actions Header Bar */}
                   <div className="flex items-center gap-2 whitespace-nowrap self-start sm:self-auto">
                     {/* Edit Draft */}
-                    {selectedGuidance.status === 'draft' && (
+                    {allowAuthor && selectedGuidance.status === 'draft' && (
                       <button
                         onClick={openEditDraftEditor}
                         className="px-3 py-1.5 border border-slate-200 hover:bg-slate-100 text-slate-700 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
@@ -702,7 +718,7 @@ export const GuidanceLibraryView: React.FC<GuidanceLibraryViewProps> = ({ initia
                     )}
 
                     {/* Submit for Approval */}
-                    {selectedGuidance.status === 'draft' && (
+                    {allowAuthor && selectedGuidance.status === 'draft' && (
                       <button
                         onClick={handleSubmitForApproval}
                         className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer shadow-xs"
@@ -712,29 +728,20 @@ export const GuidanceLibraryView: React.FC<GuidanceLibraryViewProps> = ({ initia
                       </button>
                     )}
 
-                    {/* Approve (guidance.approve permission + clinical role only) */}
-                    {(selectedGuidance.status === 'draft' || selectedGuidance.status === 'pending_approval') && (
+                    {/* Approve (guidance approval permission only) */}
+                    {canApprove && (selectedGuidance.status === 'draft' || selectedGuidance.status === 'pending_approval') && (
                       <button
                         onClick={() => setIsApproveModalOpen(true)}
-                        disabled={!canApprove}
-                        className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow-xs cursor-pointer ${
-                          canApprove
-                            ? 'bg-[#0DA54F] hover:bg-[#0b8841] text-white'
-                            : 'bg-slate-100 text-slate-400 cursor-not-allowed border border-slate-200'
-                        }`}
-                        title={
-                          canApprove
-                            ? 'Approve this version (retires old approved version atomically)'
-                            : 'Only clinicians (Doctor/Super Admin) with guidance.approve permission may approve'
-                        }
+                        className="px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow-xs cursor-pointer bg-[#0DA54F] hover:bg-[#0b8841] text-white"
+                        title="Approve this version (retires old approved version atomically)"
                       >
                         <ShieldCheck className="w-3.5 h-3.5" />
                         <span>Approve Version</span>
                       </button>
                     )}
 
-                    {/* If already approved, show immutable badge */}
-                    {selectedGuidance.status === 'approved' && (
+                    {/* If already approved, show branch option only to authors */}
+                    {allowAuthor && selectedGuidance.status === 'approved' && (
                       <button
                         onClick={openNewDraftEditor}
                         className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer"

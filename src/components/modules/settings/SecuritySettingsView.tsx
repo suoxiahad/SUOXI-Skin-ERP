@@ -1069,6 +1069,20 @@ export const SecuritySettingsView: React.FC = () => {
                 <p className="text-[11px] text-slate-500">
                   Enforces SMS OTP verification on logins for Super Admin, Doctors, and Cashiers.
                 </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    try {
+                      window.sessionStorage.setItem('suoxi_sms_initial_tab', 'templates');
+                    } catch {
+                      // ignore
+                    }
+                    navigate('/integration/sms');
+                  }}
+                  className="text-[11px] font-semibold text-indigo-600 hover:text-indigo-700 underline cursor-pointer text-left"
+                >
+                  Customize Login OTP SMS Template →
+                </button>
               </div>
 
               {/* Session Inactivity Timeout */}

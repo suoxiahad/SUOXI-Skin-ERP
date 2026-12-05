@@ -798,7 +798,7 @@ export interface SmsLogRecord {
 export interface SmsTemplate {
   id: string;
   name: string;
-  category: 'appointment' | 'billing' | 'clinical' | 'promotional' | 'general';
+  category: 'appointment' | 'billing' | 'clinical' | 'security' | 'promotional' | 'general';
   type: 'text' | 'unicode';
   label: 'transactional' | 'promotional';
   content: string;

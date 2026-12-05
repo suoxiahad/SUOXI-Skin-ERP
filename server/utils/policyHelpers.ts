@@ -108,6 +108,7 @@ export function validateDiscountPolicy(params: {
   invoiceDiscount: number;
   maxDiscountPercentWithoutApproval: number;
   actorRole: string;
+  canApproveUnlimitedDiscount?: boolean;
   managerApprovalReason?: string;
 }):
   | { allowed: true; discountPercent: number }
@@ -118,7 +119,10 @@ export function validateDiscountPolicy(params: {
   const maxAllowed = Math.max(0, Number(params.maxDiscountPercentWithoutApproval ?? 5));
 
   const role = String(params.actorRole || '').toLowerCase();
-  const isApprover = role === 'super_admin' || role === 'admin_manager';
+  const isApprover =
+    params.canApproveUnlimitedDiscount !== undefined
+      ? Boolean(params.canApproveUnlimitedDiscount) || role === 'super_admin'
+      : role === 'super_admin' || role === 'admin_manager';
 
   if (discountPercent > maxAllowed && !isApprover) {
     return {

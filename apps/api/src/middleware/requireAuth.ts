@@ -23,7 +23,14 @@ declare global {
   }
 }
 
+export const PREVIEW_AUTH_BRIDGE_SYMBOL = Symbol.for('suoxi.previewAuthBridge');
+
 export async function requireAuth(req: Request, _res: Response, next: NextFunction): Promise<void> {
+  if ((req as any)[PREVIEW_AUTH_BRIDGE_SYMBOL] === true && req.accessContext) {
+    req.sessionId = 'dev-staff-session';
+    return next();
+  }
+
   const cookies = parseCookies(req.headers['cookie']);
   const sessionCookieName = getCookieName(SESSION_COOKIE_NAME);
   const rawSessionId = cookies[sessionCookieName] || cookies[SESSION_COOKIE_NAME];

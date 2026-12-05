@@ -13,8 +13,9 @@ import express, { type Request, type Response } from 'express';
 import { z } from 'zod';
 import type { User } from '../../src/types/index.ts';
 import {
+  actorHasAnyPermission,
   canUserAccessBranch,
-  requireRoles,
+  requireAnyPermission,
   resolveAuthorizedBranchScope,
   resolveRequestActor,
 } from '../auth/rbacMiddleware.ts';
@@ -107,11 +108,144 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
     return sendPgError(res, e.statusCode || 500, e.code || fallbackCode, e.message || 'Operation failed', e.details);
   };
 
+  const catalogReadGuard = requireAnyPermission(
+    [
+      'catalog:read',
+      'catalog:create',
+      'catalog:*',
+      'appointments:read',
+      'appointments:create',
+      'appointments:update',
+      'consultations:read',
+      'consultations:create',
+      'prescriptions:read',
+      'prescriptions:create',
+      'billing:read',
+      'billing:create',
+      'packages:read',
+      'sessions:create',
+      'sessions:update',
+      'sessions:*',
+    ],
+    deps.getFallbackUser
+  );
+  const catalogManageGuard = requireAnyPermission(['catalog:create', 'catalog:*'], deps.getFallbackUser);
+  const followupRuleManageGuard = requireAnyPermission(
+    ['catalog:create', 'catalog:*', 'consultations:create', 'consultations:update', 'consultations:*', 'rx_protocols:create', 'settings:update'],
+    deps.getFallbackUser
+  );
+  const guidanceManageGuard = requireAnyPermission(
+    ['consultations:create', 'consultations:update', 'consultations:*', 'rx_protocols:create', 'catalog:create', 'catalog:*'],
+    deps.getFallbackUser
+  );
+  const guidanceApproveGuard = requireAnyPermission(
+    ['consultations:create', 'consultations:*', 'rx_protocols:create', 'catalog:create', 'catalog:*'],
+    deps.getFallbackUser
+  );
+  const appointmentsReadGuard = requireAnyPermission(
+    [
+      'appointments:read',
+      'appointments:create',
+      'appointments:update',
+      'appointments:*',
+      'consultations:read',
+      'consultations:create',
+      'sessions:create',
+      'sessions:update',
+      'sessions:*',
+      'call_center:read',
+      'call_center:update',
+      'billing:read',
+      'billing:create',
+    ],
+    deps.getFallbackUser
+  );
+  const scheduleManageGuard = requireAnyPermission(
+    ['users:update', 'users:*', 'settings:update', 'settings:*', 'appointments:update'],
+    deps.getFallbackUser
+  );
+  const medicalRecordReadGuard = requireAnyPermission(
+    ['patients:read', 'patients:update', 'patients:*', 'consultations:read', 'consultations:create', 'consultations:*', 'sessions:create', 'sessions:update', 'sessions:*'],
+    deps.getFallbackUser
+  );
+  const medicalHistoryWriteGuard = requireAnyPermission(
+    ['patients:update', 'patients:*', 'consultations:create', 'consultations:update', 'consultations:*', 'sessions:create', 'sessions:update', 'sessions:*'],
+    deps.getFallbackUser
+  );
+  const patientNoteWriteGuard = requireAnyPermission(
+    ['patients:update', 'patients:*', 'consultations:create', 'consultations:update', 'consultations:*', 'sessions:create', 'sessions:update', 'sessions:*'],
+    deps.getFallbackUser
+  );
+  const treatmentPlanCreateGuard = requireAnyPermission(
+    ['consultations:create', 'consultations:update', 'consultations:*', 'prescriptions:create', 'prescriptions:*'],
+    deps.getFallbackUser
+  );
+  const consentCreateGuard = requireAnyPermission(
+    ['files:upload', 'files:*', 'patients:update', 'consultations:create', 'consultations:*', 'sessions:create', 'sessions:*'],
+    deps.getFallbackUser
+  );
+  const sessionsReadGuard = requireAnyPermission(
+    ['sessions:create', 'sessions:update', 'sessions:*', 'packages:read', 'patients:read', 'consultations:read', 'consultations:create'],
+    deps.getFallbackUser
+  );
+  const sessionsWriteGuard = requireAnyPermission(['sessions:create', 'sessions:update', 'sessions:*'], deps.getFallbackUser);
+  const sessionPhotoWriteGuard = requireAnyPermission(
+    ['files:upload', 'files:*', 'sessions:create', 'sessions:update', 'sessions:*'],
+    deps.getFallbackUser
+  );
+  const refundsReadGuard = requireAnyPermission(
+    ['refunds:request', 'refunds:approve', 'refunds:*', 'billing:read', 'billing:create', 'billing:*', 'invoices:read', 'invoices:*'],
+    deps.getFallbackUser
+  );
+  const refundsApproveGuard = requireAnyPermission(
+    ['refunds:approve', 'refunds:*', 'invoices:void', 'billing:*'],
+    deps.getFallbackUser
+  );
+  const commissionOutboxGuard = requireAnyPermission(
+    ['referrals:update', 'referrals:payout', 'referrals:*', 'billing:create', 'billing:*'],
+    deps.getFallbackUser
+  );
+  const portalProvisionGuard = requireAnyPermission(['portal_accounts:create', 'portal_accounts:*'], deps.getFallbackUser);
+  const portalPreviewGuard = requireAnyPermission(
+    ['portal_accounts:read', 'portal_accounts:create', 'portal_accounts:*', 'patients:read'],
+    deps.getFallbackUser
+  );
+  const notificationsReadGuard = requireAnyPermission(
+    ['notifications:read', 'notifications:send', 'notifications:manage', 'notifications:*', 'call_center:read'],
+    deps.getFallbackUser
+  );
+  const notificationsEnqueueGuard = requireAnyPermission(
+    ['notifications:send', 'notifications:manage', 'notifications:*', 'appointments:create', 'call_center:update'],
+    deps.getFallbackUser
+  );
+  const staffAlertsCreateGuard = requireAnyPermission(
+    ['settings:update', 'settings:*', 'notifications:manage', 'notifications:*', 'users:update'],
+    deps.getFallbackUser
+  );
+  const callCenterUpdateGuard = requireAnyPermission(['call_center:update', 'call_center:*'], deps.getFallbackUser);
+  const reportsReadGuard = requireAnyPermission(
+    ['reports:read', 'reports:*', 'billing:read', 'inventory:read', 'call_center:read', 'referrals:read'],
+    deps.getFallbackUser
+  );
+  const reportsExportGuard = requireAnyPermission(['patients:export', 'reports:read', 'reports:*'], deps.getFallbackUser);
+  const receptionReadGuard = requireAnyPermission(
+    ['appointments:read', 'appointments:create', 'appointments:update', 'appointments:*', 'consultations:read', 'consultations:create', 'billing:read', 'billing:create'],
+    deps.getFallbackUser
+  );
+  const receptionCreateGuard = requireAnyPermission(
+    ['appointments:create', 'appointments:update', 'appointments:*'],
+    deps.getFallbackUser
+  );
+  const receptionUpdateGuard = requireAnyPermission(
+    ['appointments:update', 'appointments:*', 'consultations:create', 'consultations:update', 'billing:create', 'sessions:create', 'sessions:update'],
+    deps.getFallbackUser
+  );
+
   // ===========================================================================
   // 1. TREATMENT CATALOG & GUIDANCE LIBRARY
   // ===========================================================================
 
-  router.get('/api/v1/catalog/categories', async (_req, res) => {
+  router.get('/api/v1/catalog/categories', catalogReadGuard, async (_req, res) => {
     try {
       return sendPgSuccess(res, await pgListCatalogCategories());
     } catch (err) {
@@ -121,7 +255,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
 
   router.post(
     '/api/v1/catalog/categories',
-    requireRoles(['super_admin', 'admin_manager'], deps.getFallbackUser),
+    catalogManageGuard,
     async (req, res) => {
       const body = req.body || {};
       const rawName = String(body.name || '').trim();
@@ -161,7 +295,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
 
   router.patch(
     '/api/v1/catalog/categories/:id',
-    requireRoles(['super_admin', 'admin_manager'], deps.getFallbackUser),
+    catalogManageGuard,
     async (req, res) => {
       try {
         const body = req.body || {};
@@ -186,7 +320,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
 
   router.delete(
     '/api/v1/catalog/categories/:id',
-    requireRoles(['super_admin', 'admin_manager'], deps.getFallbackUser),
+    catalogManageGuard,
     async (req, res) => {
       try {
         const removed = await pgDeleteCatalogCategory(
@@ -202,7 +336,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
     }
   );
 
-  router.get('/api/v1/catalog/treatments', async (req, res) => {
+  router.get('/api/v1/catalog/treatments', catalogReadGuard, async (req, res) => {
     try {
       const items = await pgListTreatmentServices({
         categoryId: req.query.categoryId ? String(req.query.categoryId) : undefined,
@@ -217,7 +351,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
 
   router.post(
     '/api/v1/catalog/treatments',
-    requireRoles(['super_admin', 'admin_manager'], deps.getFallbackUser),
+    catalogManageGuard,
     async (req, res) => {
       const body = req.body || {};
       const normalized = {
@@ -261,7 +395,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
 
   router.patch(
     '/api/v1/catalog/treatments/:id',
-    requireRoles(['super_admin', 'admin_manager'], deps.getFallbackUser),
+    catalogManageGuard,
     async (req, res) => {
       try {
         const body = req.body || {};
@@ -290,7 +424,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
 
   router.delete(
     '/api/v1/catalog/treatments/:id',
-    requireRoles(['super_admin', 'admin_manager'], deps.getFallbackUser),
+    catalogManageGuard,
     async (req, res) => {
       try {
         const removed = await pgDeleteTreatmentService(param(req.params.id), actorOf(req), extractClientIp(req.headers, req.ip));
@@ -304,6 +438,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
 
   router.get(
     ['/api/v1/catalog/treatments/:id/follow-up-rules', '/api/v1/catalog/treatments/:id/followup-rules'],
+    catalogReadGuard,
     async (req, res) => {
       try {
         return sendPgSuccess(res, await pgListTreatmentFollowUpRules(param(req.params.id)));
@@ -315,7 +450,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
 
   router.post(
     ['/api/v1/catalog/treatments/:id/follow-up-rules', '/api/v1/catalog/treatments/:id/followup-rules'],
-    requireRoles(['super_admin', 'admin_manager', 'doctor'], deps.getFallbackUser),
+    followupRuleManageGuard,
     async (req, res) => {
       try {
         const body = req.body || {};
@@ -342,7 +477,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
       '/api/v1/catalog/treatments/:id/follow-up-rules/:ruleId',
       '/api/v1/catalog/treatments/:id/followup-rules/:ruleId',
     ],
-    requireRoles(['super_admin', 'admin_manager', 'doctor'], deps.getFallbackUser),
+    followupRuleManageGuard,
     async (req, res) => {
       try {
         const removed = await pgDeleteTreatmentFollowUpRule(
@@ -358,7 +493,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
     }
   );
 
-  router.get('/api/v1/catalog/guidance-templates', async (req, res) => {
+  router.get('/api/v1/catalog/guidance-templates', catalogReadGuard, async (req, res) => {
     try {
       const status = req.query.status ? String(req.query.status) : undefined;
       return sendPgSuccess(res, await pgListGuidanceTemplates(status));
@@ -369,7 +504,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
 
   router.post(
     '/api/v1/catalog/guidance-templates',
-    requireRoles(['super_admin', 'admin_manager', 'doctor'], deps.getFallbackUser),
+    guidanceManageGuard,
     async (req, res) => {
       try {
         const created = await pgCreateGuidanceTemplate(req.body || {}, actorOf(req), extractClientIp(req.headers, req.ip));
@@ -382,7 +517,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
 
   router.post(
     '/api/v1/catalog/guidance-templates/:id/submit',
-    requireRoles(['super_admin', 'admin_manager', 'doctor'], deps.getFallbackUser),
+    guidanceManageGuard,
     async (req, res) => {
       try {
         const updated = await pgTransitionGuidanceTemplateStatus(param(req.params.id), 'pending_approval', actorOf(req), extractClientIp(req.headers, req.ip));
@@ -396,7 +531,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
 
   router.post(
     '/api/v1/catalog/guidance-templates/:id/approve',
-    requireRoles(['super_admin', 'doctor'], deps.getFallbackUser),
+    guidanceApproveGuard,
     async (req, res) => {
       try {
         const updated = await pgTransitionGuidanceTemplateStatus(param(req.params.id), 'approved', actorOf(req), extractClientIp(req.headers, req.ip));
@@ -412,7 +547,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
   // 2. CALENDAR, PROVIDER SCHEDULES, SOURCES, RESOURCES & AVAILABILITY
   // ===========================================================================
 
-  router.get('/api/v1/appointment-sources', async (_req, res) => {
+  router.get('/api/v1/appointment-sources', appointmentsReadGuard, async (_req, res) => {
     try {
       return sendPgSuccess(res, await pgListAppointmentSources());
     } catch (err) {
@@ -420,7 +555,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
     }
   });
 
-  router.get('/api/v1/resources', async (req, res) => {
+  router.get('/api/v1/resources', appointmentsReadGuard, async (req, res) => {
     try {
       const scope = await resolveAuthorizedBranchScope(actorOf(req), req.query.branchId ? String(req.query.branchId) : undefined);
       if (!scope.allowed) return sendPgError(res, 403, 'FORBIDDEN', 'Cross-branch resource access denied');
@@ -430,7 +565,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
     }
   });
 
-  router.get('/api/v1/provider-schedules', async (req, res) => {
+  router.get('/api/v1/provider-schedules', appointmentsReadGuard, async (req, res) => {
     try {
       const scope = await resolveAuthorizedBranchScope(actorOf(req), req.query.branchId ? String(req.query.branchId) : undefined);
       if (!scope.allowed) return sendPgError(res, 403, 'FORBIDDEN', 'Cross-branch schedule access denied');
@@ -448,7 +583,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
 
   router.post(
     '/api/v1/provider-schedules',
-    requireRoles(['super_admin', 'admin_manager'], deps.getFallbackUser),
+    scheduleManageGuard,
     async (req, res) => {
       try {
         const created = await pgUpsertProviderSchedule(req.body, actorOf(req), extractClientIp(req.headers, req.ip));
@@ -459,7 +594,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
     }
   );
 
-  router.get('/api/v1/calendar', async (req, res) => {
+  router.get('/api/v1/calendar', appointmentsReadGuard, async (req, res) => {
     try {
       const startDate = String(req.query.startDate || new Date().toISOString().slice(0, 10));
       const endDate = String(req.query.endDate || startDate);
@@ -477,7 +612,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
     }
   });
 
-  router.get('/api/v1/appointments/availability', async (req, res) => {
+  router.get('/api/v1/appointments/availability', appointmentsReadGuard, async (req, res) => {
     try {
       const requestedBranchId = req.query.branchId ? String(req.query.branchId) : actorOf(req).branchId;
       const resolvedBranch = await pgResolveBranch(requestedBranchId);
@@ -509,7 +644,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
   // 3. PATIENT MEDICAL RECORDS, TREATMENT PLANS, CONSENTS & SESSIONS
   // ===========================================================================
 
-  router.get('/api/v1/patients/:id/medical-history', async (req, res) => {
+  router.get('/api/v1/patients/:id/medical-history', medicalRecordReadGuard, async (req, res) => {
     try {
       return sendPgSuccess(res, await pgGetPatientMedicalHistory(param(req.params.id)));
     } catch (err) {
@@ -519,7 +654,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
 
   router.put(
     '/api/v1/patients/:id/medical-history',
-    requireRoles(['super_admin', 'doctor', 'therapist'], deps.getFallbackUser),
+    medicalHistoryWriteGuard,
     async (req, res) => {
       try {
         const updated = await pgUpsertPatientMedicalHistory(
@@ -535,22 +670,41 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
     }
   );
 
-  router.get('/api/v1/patients/:id/notes', async (req, res) => {
+  router.get('/api/v1/patients/:id/notes', medicalRecordReadGuard, async (req, res) => {
     try {
       const actor = actorOf(req);
-      const includeClinical = ['super_admin', 'doctor', 'therapist'].includes(actor.role);
+      const includeClinical = await actorHasAnyPermission(actor, [
+        'consultations:read',
+        'consultations:create',
+        'consultations:update',
+        'consultations:*',
+        'sessions:create',
+        'sessions:update',
+        'sessions:*',
+        'rx_protocols:read',
+      ]);
       return sendPgSuccess(res, await pgListPatientNotes(param(req.params.id), includeClinical));
     } catch (err) {
       return handleErr(res, err);
     }
   });
 
-  router.post('/api/v1/patients/:id/notes', async (req, res) => {
+  router.post('/api/v1/patients/:id/notes', patientNoteWriteGuard, async (req, res) => {
     try {
       const actor = actorOf(req);
       const isClinical = Boolean(req.body?.isClinical);
-      if (isClinical && !['super_admin', 'doctor', 'therapist'].includes(actor.role)) {
-        return sendPgError(res, 403, 'FORBIDDEN', 'Only clinical staff can record clinical notes');
+      if (
+        isClinical &&
+        !(await actorHasAnyPermission(actor, [
+          'consultations:create',
+          'consultations:update',
+          'consultations:*',
+          'sessions:create',
+          'sessions:update',
+          'sessions:*',
+        ]))
+      ) {
+        return sendPgError(res, 403, 'FORBIDDEN', 'Missing clinical authorization to record clinical notes');
       }
       const created = await pgCreatePatientNote(param(req.params.id), req.body, actor, extractClientIp(req.headers, req.ip));
       return sendPgSuccess(res, created, {}, 201);
@@ -559,7 +713,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
     }
   });
 
-  router.get('/api/v1/patients/:id/treatment-plans', async (req, res) => {
+  router.get('/api/v1/patients/:id/treatment-plans', medicalRecordReadGuard, async (req, res) => {
     try {
       return sendPgSuccess(res, await pgListTreatmentPlans(param(req.params.id)));
     } catch (err) {
@@ -569,7 +723,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
 
   router.post(
     '/api/v1/treatment-plans',
-    requireRoles(['super_admin', 'doctor'], deps.getFallbackUser),
+    treatmentPlanCreateGuard,
     async (req, res) => {
       try {
         const created = await pgCreateTreatmentPlan(req.body, actorOf(req), extractClientIp(req.headers, req.ip));
@@ -582,7 +736,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
 
   router.post(
     '/api/v1/consents',
-    requireRoles(['super_admin', 'admin_manager', 'doctor', 'therapist', 'receptionist'], deps.getFallbackUser),
+    consentCreateGuard,
     async (req, res) => {
       try {
         const created = await pgCreateConsentRecord(req.body, actorOf(req), extractClientIp(req.headers, req.ip));
@@ -593,7 +747,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
     }
   );
 
-  router.get('/api/v1/sessions', async (req, res) => {
+  router.get('/api/v1/sessions', sessionsReadGuard, async (req, res) => {
     try {
       const scope = await resolveAuthorizedBranchScope(actorOf(req), req.query.branchId ? String(req.query.branchId) : undefined);
       if (!scope.allowed) return sendPgError(res, 403, 'FORBIDDEN', 'Cross-branch session access denied');
@@ -610,7 +764,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
 
   router.post(
     '/api/v1/sessions',
-    requireRoles(['super_admin', 'admin_manager', 'doctor', 'therapist'], deps.getFallbackUser),
+    sessionsWriteGuard,
     async (req, res) => {
       try {
         const created = await pgStartTreatmentSession(req.body, actorOf(req), extractClientIp(req.headers, req.ip));
@@ -623,7 +777,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
 
   router.post(
     '/api/v1/sessions/:id/consumables',
-    requireRoles(['super_admin', 'admin_manager', 'doctor', 'therapist'], deps.getFallbackUser),
+    sessionsWriteGuard,
     async (req, res) => {
       try {
         const result = await pgAddSessionConsumable(
@@ -645,7 +799,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
 
   router.post(
     '/api/v1/sessions/:id/complete',
-    requireRoles(['super_admin', 'admin_manager', 'doctor', 'therapist'], deps.getFallbackUser),
+    sessionsWriteGuard,
     async (req, res) => {
       try {
         const updated = await pgCompleteTreatmentSession(
@@ -664,7 +818,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
 
   router.post(
     '/api/v1/sessions/:id/photos',
-    requireRoles(['super_admin', 'doctor', 'therapist'], deps.getFallbackUser),
+    sessionPhotoWriteGuard,
     async (req, res) => {
       try {
         const created = await pgAddTreatmentPhoto(param(req.params.id), req.body, actorOf(req), extractClientIp(req.headers, req.ip));
@@ -681,7 +835,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
 
   router.get(
     '/api/v1/refunds',
-    requireRoles(['super_admin', 'admin_manager', 'cashier'], deps.getFallbackUser),
+    refundsReadGuard,
     async (req, res) => {
       try {
         const invoiceId = req.query.invoiceId ? String(req.query.invoiceId) : undefined;
@@ -694,7 +848,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
 
   router.post(
     '/api/v1/refunds',
-    requireRoles(['super_admin', 'admin_manager'], deps.getFallbackUser),
+    refundsApproveGuard,
     async (req, res) => {
       const schema = z.object({
         invoiceId: z.string().min(1),
@@ -739,7 +893,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
 
   router.post(
     '/api/v1/commissions/process-outbox',
-    requireRoles(['super_admin', 'admin_manager'], deps.getFallbackUser),
+    commissionOutboxGuard,
     async (_req, res) => {
       try {
         return sendPgSuccess(res, await pgCallCenterReferralsRepo.processCommissionOutbox());
@@ -755,7 +909,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
 
   router.post(
     '/api/v1/patients/:id/portal-account',
-    requireRoles(['super_admin', 'admin_manager', 'receptionist'], deps.getFallbackUser),
+    portalProvisionGuard,
     async (req, res) => {
       try {
         const provisioned = await pgProvisionPortalAccount(
@@ -823,7 +977,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
   router.get('/portal/summary', handlePortalMe);
 
   // Staff preview of a patient's portal data (protected by staff auth + branch check)
-  router.get('/api/v1/patient-portal/:patientId', async (req, res) => {
+  router.get('/api/v1/patient-portal/:patientId', portalPreviewGuard, async (req, res) => {
     try {
       const bundle = await pgGetPortalPatientBundle(param(req.params.patientId));
       if (!bundle) return sendPgError(res, 404, 'NOT_FOUND', 'Patient not found');
@@ -865,7 +1019,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
   // 6. NOTIFICATIONS, WEBHOOKS, STAFF ALERTS, CALL LOGS & REPORTS HUB
   // ===========================================================================
 
-  router.get('/api/v1/notifications', async (req, res) => {
+  router.get('/api/v1/notifications', notificationsReadGuard, async (req, res) => {
     try {
       const scope = await resolveAuthorizedBranchScope(actorOf(req), req.query.branchId ? String(req.query.branchId) : undefined);
       if (!scope.allowed) return sendPgError(res, 403, 'FORBIDDEN', 'Cross-branch notification access denied');
@@ -882,7 +1036,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
     }
   });
 
-  router.post('/api/v1/notifications/enqueue', async (req, res) => {
+  router.post('/api/v1/notifications/enqueue', notificationsEnqueueGuard, async (req, res) => {
     try {
       const created = await pgEnqueueNotification({
         idempotencyKey: req.body?.idempotencyKey,
@@ -926,7 +1080,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
     }
   });
 
-  router.post('/api/v1/staff-alerts', requireRoles(['super_admin', 'admin_manager'], deps.getFallbackUser), async (req, res) => {
+  router.post('/api/v1/staff-alerts', staffAlertsCreateGuard, async (req, res) => {
     try {
       return sendPgSuccess(res, await pgCreateStaffAlert(req.body), {}, 201);
     } catch (err) {
@@ -944,7 +1098,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
     }
   });
 
-  router.post('/api/v1/call-center/contact-logs', async (req, res) => {
+  router.post('/api/v1/call-center/contact-logs', callCenterUpdateGuard, async (req, res) => {
     try {
       const created = await pgLogCallContact(req.body, actorOf(req), extractClientIp(req.headers, req.ip));
       return sendPgSuccess(res, created, {}, 201);
@@ -955,7 +1109,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
 
   router.get(
     '/api/v1/reports/:type',
-    requireRoles(['super_admin', 'admin_manager', 'cashier', 'inventory_manager', 'doctor'], deps.getFallbackUser),
+    reportsReadGuard,
     async (req, res) => {
       const allowedTypes = new Set(['revenue', 'collections', 'appointments', 'inventory', 'commissions', 'call_center']);
       const reportType = String(req.params.type);
@@ -980,7 +1134,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
 
   router.get(
     '/api/v1/reports/:type/export.csv',
-    requireRoles(['super_admin', 'admin_manager', 'cashier', 'inventory_manager'], deps.getFallbackUser),
+    reportsExportGuard,
     async (req, res) => {
       const allowedTypes = new Set(['revenue', 'collections', 'appointments', 'inventory', 'commissions', 'call_center']);
       const reportType = String(req.params.type);
@@ -1021,7 +1175,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
   // 8. LIVE RECEPTION CHECK-IN QUEUE
   // ===========================================================================
 
-  router.get('/api/v1/reception/queue', async (req, res) => {
+  router.get('/api/v1/reception/queue', receptionReadGuard, async (req, res) => {
     try {
       const scope = await resolveAuthorizedBranchScope(
         actorOf(req),
@@ -1040,7 +1194,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
 
   router.post(
     '/api/v1/reception/queue',
-    requireRoles(['super_admin', 'admin_manager', 'receptionist', 'doctor', 'call_center_agent'], deps.getFallbackUser),
+    receptionCreateGuard,
     async (req, res) => {
       const schema = z.object({
         branchId: z.string().min(1).optional(),
@@ -1081,7 +1235,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
 
   router.patch(
     '/api/v1/reception/queue/:id/status',
-    requireRoles(['super_admin', 'admin_manager', 'receptionist', 'doctor', 'cashier'], deps.getFallbackUser),
+    receptionUpdateGuard,
     async (req, res) => {
       const schema = z.object({
         status: z.enum([

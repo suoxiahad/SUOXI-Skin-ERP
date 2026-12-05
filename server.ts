@@ -51,7 +51,9 @@ import {
 import { getPrivateStorageHealth, savePrivateDataUrl } from './server/storage/localFileStorage.ts';
 import {
   hasLiveMramApiKey,
+  hasOtpPlaceholder,
   normalizeBdSmsPhone,
+  renderLoginOtpSms,
   resolveSafeMramApiUrl,
 } from './server/services/smsDispatchService.ts';
 import {
@@ -131,6 +133,7 @@ import { portalApiRouter } from './apps/api/src/routes/portalApi.js';
 import { portalService } from './apps/api/src/services/portalService.js';
 import { referralsRouter } from './apps/api/src/routes/referrals.js';
 import { commissionsRouter } from './apps/api/src/routes/commissions.js';
+import { PREVIEW_AUTH_BRIDGE_SYMBOL } from './apps/api/src/middleware/requireAuth.js';
 import { errorHandlerMiddleware } from './apps/api/src/middleware/errorHandler.js';
 
 export const app = express();
@@ -4072,17 +4075,25 @@ app.use(
                 });
 
                 const hasRealKey = hasLiveMramApiKey(smsGatewayConfig.apiKey);
-                const otpMessage = `SUOXI Clinic Login OTP: ${otp}. Valid for 5 minutes. Do not share.`;
-                const redactedOtpMessage = `SUOXI Clinic Login OTP: ****** (Valid for 5 minutes)`;
+                const activeOtpTemplate =
+                  [...smsTemplates]
+                    .filter((t) => t.category === 'security')
+                    .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())[0] || null;
+                const renderedOtp = renderLoginOtpSms(activeOtpTemplate, {
+                  otpCode: otp,
+                  expiresInMinutes: 5,
+                  staffName: staff.name,
+                  clinicName: generalSettings.clinicName || 'SUOXI Clinic',
+                });
 
                 if (hasRealKey) {
                   const smsRes = await dispatchPreviewSms({
                     recipientPhone: phoneCheck.normalizedPhone,
                     recipientName: staff.name,
-                    messageContent: otpMessage,
-                    logMessageContent: redactedOtpMessage,
-                    messageType: 'text',
-                    label: 'transactional',
+                    messageContent: renderedOtp.messageContent,
+                    logMessageContent: renderedOtp.logMessageContent,
+                    messageType: renderedOtp.messageType,
+                    label: renderedOtp.label,
                     triggerEvent: 'staff_2fa_otp',
                   });
                   if (!smsRes.body.success) {
@@ -4105,13 +4116,13 @@ app.use(
                     id: `sms-2fa-${Date.now()}`,
                     recipientPhone: phoneCheck.normalizedPhone,
                     recipientName: staff.name,
-                    messageContent: redactedOtpMessage,
-                    messageType: 'text',
-                    label: 'transactional',
+                    messageContent: renderedOtp.logMessageContent,
+                    messageType: renderedOtp.messageType,
+                    label: renderedOtp.label,
                     senderId: smsGatewayConfig.senderId || 'SUOXI',
                     shootId: `2FA-${Date.now().toString().slice(-6)}`,
                     status: 'delivered',
-                    charsCount: otpMessage.length,
+                    charsCount: renderedOtp.messageContent.length,
                     smsCount: 1,
                     costBDT: 0.35,
                     sentAt: new Date().toISOString(),
@@ -4321,6 +4332,28 @@ app.use(['/api', '/portal'], (req: Request, res: Response, next: NextFunction) =
   return next();
 });
 
+function getActorPermissions(user: User): string[] {
+  return resolvePreviewPermissionsSync(user);
+}
+
+function actorHasAnyPerm(actor: User, codes: string[]): boolean {
+  const granted = getActorPermissions(actor);
+  return codes.some((c) => hasPermissionCode(granted, c));
+}
+
+function checkPreviewPermission(res: Response, codes: string[], message?: string): User | null {
+  const actor = getRequestAuthUser() || currentUser;
+  if (!actor) {
+    sendError(res, 401, 'AUTH_REQUIRED', 'Authentication required');
+    return null;
+  }
+  if (!actorHasAnyPerm(actor, codes)) {
+    sendError(res, 403, 'FORBIDDEN', message || `Missing required permission (${codes.join(' or ')})`);
+    return null;
+  }
+  return actor;
+}
+
 // Branches
 app.get('/api/v1/branches', (req, res) => {
   const activeOnly = req.query.activeOnly === 'true';
@@ -4341,6 +4374,7 @@ app.get('/api/v1/branches/:id', (req, res) => {
 // -------------------------------------------------------------
 
 app.get('/api/v1/patients', (req, res) => {
+  if (!checkPreviewPermission(res, ['patients:read', 'patients:*'], 'Missing patients:read permission')) return;
   const query = ((req.query.q as string) || '').toLowerCase().trim();
   let list = [...patients];
 
@@ -4468,6 +4502,8 @@ function resolvePatientRecord(id: string): Patient {
 }
 
 app.get('/api/v1/patients/:id', (req, res) => {
+  const actor = checkPreviewPermission(res, ['patients:read', 'patients:*'], 'Missing patients:read permission');
+  if (!actor) return;
   const patient = resolvePatientRecord(req.params.id);
 
   // Cross-reference IDs for history
@@ -4519,14 +4555,26 @@ app.get('/api/v1/patients/:id', (req, res) => {
   const patientPackageDeductions = packageDeductions.filter((d) => matchIds.has(d.patientId));
   const patientInvoices = invoices.filter((i) => matchIds.has(i.patientId) || i.patientName === patient.name);
   const patientFollowUpTasks = callTasks.filter((t) => matchIds.has(t.patientId) || t.patientName === patient.name);
-  const actor = getRequestAuthUser() || currentUser;
-  const canViewConfidential = ['super_admin', 'admin_manager', 'doctor', 'therapist'].includes(actor.role);
-  const patientDocuments = medicalDocuments.filter(
-    (d) =>
-      !d.deletedAt &&
-      (canViewConfidential || !d.isConfidential) &&
-      (matchIds.has(d.patientId) || d.patientName === patient.name)
-  );
+  const canReadFiles = actorHasAnyPerm(actor, ['files:read', 'files:*']);
+  const canViewConfidential = actorHasAnyPerm(actor, [
+    'files:*',
+    'consultations:read',
+    'consultations:create',
+    'consultations:update',
+    'consultations:*',
+    'sessions:create',
+    'sessions:update',
+    'sessions:*',
+    'settings:update',
+  ]);
+  const patientDocuments = canReadFiles
+    ? medicalDocuments.filter(
+        (d) =>
+          !d.deletedAt &&
+          (canViewConfidential || !d.isConfidential) &&
+          (matchIds.has(d.patientId) || d.patientName === patient.name)
+      )
+    : [];
 
   return sendSuccess(res, {
     patient,
@@ -4542,6 +4590,7 @@ app.get('/api/v1/patients/:id', (req, res) => {
 });
 
 app.post('/api/v1/patients', (req, res) => {
+  if (!checkPreviewPermission(res, ['patients:create', 'patients:*'], 'Missing patients:create permission')) return;
   const schema = z.object({
     name: z.string().min(2, 'Name must be at least 2 characters'),
     nameBn: z.string().optional(),
@@ -4631,6 +4680,7 @@ app.post('/api/v1/patients', (req, res) => {
 
 // Update / Edit Patient Endpoint
 function updatePatientHandler(req: Request, res: Response) {
+  if (!checkPreviewPermission(res, ['patients:update', 'patients:*'], 'Missing patients:update permission')) return;
   const patientId = String(req.params.id || '').trim();
   const targetPatient = resolvePatientRecord(patientId);
 
@@ -4759,6 +4809,31 @@ app.patch(['/api/v1/patients/:id', '/patients/:id'], (req, res) => {
 // -------------------------------------------------------------
 
 app.get('/api/v1/appointments', (req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      [
+        'appointments:read',
+        'appointments:create',
+        'appointments:update',
+        'appointments:*',
+        'consultations:read',
+        'consultations:create',
+        'consultations:*',
+        'sessions:create',
+        'sessions:update',
+        'sessions:*',
+        'billing:read',
+        'billing:create',
+        'billing:*',
+        'call_center:read',
+        'call_center:update',
+      ],
+      'Missing appointments:read permission'
+    )
+  ) {
+    return;
+  }
   const { branchId, patientId, providerId, status, sourceId, startDate, endDate, tab, search, page, limit, date } = req.query;
 
   const effStartDate = (date as string) || (startDate as string);
@@ -4819,6 +4894,25 @@ app.get('/api/v1/appointments', (req, res) => {
 });
 
 app.get('/api/v1/appointments/availability', (req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      [
+        'appointments:read',
+        'appointments:create',
+        'appointments:update',
+        'appointments:*',
+        'consultations:read',
+        'consultations:create',
+        'consultations:*',
+        'call_center:read',
+        'call_center:update',
+      ],
+      'Missing appointments:read permission'
+    )
+  ) {
+    return;
+  }
   const providerId = (req.query.providerId as string) || 'usr-101';
   const date = (req.query.date as string) || getDhakaTodayIso();
   const duration = req.query.duration ? parseInt(req.query.duration as string, 10) : schedulingSettings.defaultSlotDurationMinutes;
@@ -4837,6 +4931,27 @@ app.get('/api/v1/appointments/availability', (req, res) => {
 });
 
 app.get(['/api/v1/calendar', '/calendar'], (req, res) => {
+  const actor = checkPreviewPermission(
+    res,
+    [
+      'appointments:read',
+      'appointments:create',
+      'appointments:update',
+      'appointments:*',
+      'consultations:read',
+      'consultations:create',
+      'sessions:create',
+      'sessions:update',
+      'sessions:*',
+      'call_center:read',
+      'call_center:update',
+      'billing:read',
+      'billing:create',
+    ],
+    'Missing appointments:read permission'
+  );
+  if (!actor) return;
+
   const from = req.query.from as string;
   const to = req.query.to as string;
   const providerId = req.query.providerId as string | undefined;
@@ -4871,7 +4986,9 @@ app.get(['/api/v1/calendar', '/calendar'], (req, res) => {
     filtered = filtered.filter((a) => a.resource_id === resourceId);
   }
 
-  const isCallCenter = currentUser.role === 'call_center';
+  const maskRestrictedFields =
+    Boolean(securitySettings.maskPatientMobileInCallCenter) &&
+    !actorHasAnyPerm(actor, ['patients:read', 'patients:*', 'consultations:create', 'consultations:read', 'appointments:*']);
 
   const calendarAppointments = filtered.map((apt) => ({
     id: apt.id,
@@ -4879,7 +4996,7 @@ app.get(['/api/v1/calendar', '/calendar'], (req, res) => {
     branch_id: apt.branch_id,
     patient_id: apt.patient_id,
     patient_name: apt.patient_name,
-    patient_mobile: isCallCenter ? undefined : apt.patient_mobile,
+    patient_mobile: maskRestrictedFields ? undefined : apt.patient_mobile,
     provider_id: apt.provider_id,
     provider_name: apt.provider_name,
     resource_id: apt.resource_id,
@@ -4893,7 +5010,7 @@ app.get(['/api/v1/calendar', '/calendar'], (req, res) => {
     status: apt.status,
     set_by_clinician: apt.set_by_clinician,
     is_walk_in: apt.is_walk_in,
-    notes: isCallCenter ? null : apt.notes,
+    notes: maskRestrictedFields ? null : apt.notes,
   }));
 
   const schedules = scheduleRepository.getAllSchedules(
@@ -4922,11 +5039,57 @@ app.get(['/api/v1/calendar', '/calendar'], (req, res) => {
 });
 
 app.get('/api/v1/appointment-sources', (_req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      [
+        'appointments:read',
+        'appointments:create',
+        'appointments:update',
+        'appointments:*',
+        'consultations:read',
+        'consultations:create',
+        'sessions:create',
+        'sessions:update',
+        'sessions:*',
+        'call_center:read',
+        'call_center:update',
+        'billing:read',
+        'billing:create',
+      ],
+      'Missing appointments:read permission'
+    )
+  ) {
+    return;
+  }
   const sources = appointmentService.getSources();
   return sendSuccess(res, sources, { total: sources.length });
 });
 
 app.get('/api/v1/resources', (req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      [
+        'appointments:read',
+        'appointments:create',
+        'appointments:update',
+        'appointments:*',
+        'consultations:read',
+        'consultations:create',
+        'sessions:create',
+        'sessions:update',
+        'sessions:*',
+        'call_center:read',
+        'call_center:update',
+        'billing:read',
+        'billing:create',
+      ],
+      'Missing appointments:read permission'
+    )
+  ) {
+    return;
+  }
   const branchId = req.query.branchId as string | undefined;
   const baseResources = appointmentService.getResources(branchId && branchId !== 'all' ? branchId : undefined);
   const branchFilteredInstruments = storeInstruments.filter(
@@ -4972,6 +5135,24 @@ app.get('/api/v1/resources', (req, res) => {
 // -------------------------------------------------------------
 
 app.get('/api/v1/reception/queue', (req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      [
+        'appointments:read',
+        'appointments:create',
+        'appointments:update',
+        'appointments:*',
+        'consultations:read',
+        'consultations:create',
+        'billing:read',
+        'billing:create',
+      ],
+      'Missing appointments:read permission'
+    )
+  ) {
+    return;
+  }
   const branchId = req.query.branchId as string | undefined;
   const targetDate = (req.query.date as string | undefined) || getDhakaTodayIso();
   const list = receptionQueue.filter((item) => {
@@ -4983,6 +5164,13 @@ app.get('/api/v1/reception/queue', (req, res) => {
 });
 
 app.post('/api/v1/reception/queue', async (req, res) => {
+  const actor = checkPreviewPermission(
+    res,
+    ['appointments:create', 'appointments:update', 'appointments:*'],
+    'Missing appointments:update permission'
+  );
+  if (!actor) return;
+
   const schema = z.object({
     branchId: z.string().optional(),
     patientId: z.string().min(1),
@@ -5001,7 +5189,6 @@ app.post('/api/v1/reception/queue', async (req, res) => {
     return sendError(res, 400, 'VALIDATION_ERROR', 'Invalid check-in payload', parsed.error.format());
   }
 
-  const actor = getRequestAuthUser() || currentUser;
   const branch = resolvePrototypeBranch(parsed.data.branchId || actor.branchId);
   const queueDate = getDhakaTodayIso();
   const branchCount = receptionQueue.filter(
@@ -5066,6 +5253,21 @@ app.post('/api/v1/reception/queue', async (req, res) => {
 });
 
 app.patch('/api/v1/reception/queue/:id/status', async (req, res) => {
+  const actor = checkPreviewPermission(
+    res,
+    [
+      'appointments:update',
+      'appointments:*',
+      'consultations:create',
+      'consultations:update',
+      'billing:create',
+      'sessions:create',
+      'sessions:update',
+    ],
+    'Missing appointments:update permission'
+  );
+  if (!actor) return;
+
   const schema = z.object({
     status: z.enum([
       'Waiting in Lounge',
@@ -5092,7 +5294,6 @@ app.patch('/api/v1/reception/queue/:id/status', async (req, res) => {
       localApt.updatedAt = new Date().toISOString();
     }
     try {
-      const actor = getRequestAuthUser() || currentUser;
       await appointmentService.changeStatus(
         item.appointmentId,
         'visited',
@@ -5118,12 +5319,33 @@ app.patch('/api/v1/reception/queue/:id/status', async (req, res) => {
 // Catalog & Guidance Endpoints (Prompt 8)
 // -------------------------------------------------------------
 
+const PREVIEW_CATALOG_READ_PERMS = [
+  'catalog:read',
+  'catalog:create',
+  'catalog:*',
+  'appointments:read',
+  'appointments:create',
+  'appointments:update',
+  'consultations:read',
+  'consultations:create',
+  'prescriptions:read',
+  'prescriptions:create',
+  'billing:read',
+  'billing:create',
+  'packages:read',
+  'sessions:create',
+  'sessions:update',
+  'sessions:*',
+];
+
 app.get(['/api/v1/catalog/categories', '/catalog/categories'], (_req, res) => {
+  if (!checkPreviewPermission(res, PREVIEW_CATALOG_READ_PERMS, 'Missing catalog:read permission')) return;
   const categories = catalogService.listCategories();
   return sendSuccess(res, categories, { total: categories.length });
 });
 
 app.post(['/api/v1/catalog/categories', '/catalog/categories'], (req, res) => {
+  if (!checkPreviewPermission(res, ['catalog:create', 'catalog:*'], 'Missing catalog:create permission')) return;
   const { name, name_bn, nameBn, code, description } = req.body || {};
   if (!name || typeof name !== 'string') {
     return sendError(res, 400, 'BAD_REQUEST', 'Category name is required');
@@ -5133,6 +5355,7 @@ app.post(['/api/v1/catalog/categories', '/catalog/categories'], (req, res) => {
 });
 
 app.patch(['/api/v1/catalog/categories/:id', '/catalog/categories/:id'], (req, res) => {
+  if (!checkPreviewPermission(res, ['catalog:create', 'catalog:*'], 'Missing catalog:create permission')) return;
   try {
     const body = req.body || {};
     const updated = catalogService.updateCategory(String(req.params.id), {
@@ -5149,6 +5372,7 @@ app.patch(['/api/v1/catalog/categories/:id', '/catalog/categories/:id'], (req, r
 });
 
 app.delete(['/api/v1/catalog/categories/:id', '/catalog/categories/:id'], (req, res) => {
+  if (!checkPreviewPermission(res, ['catalog:create', 'catalog:*'], 'Missing catalog:create permission')) return;
   try {
     const removed = catalogService.deleteCategory(String(req.params.id));
     return sendSuccess(res, removed);
@@ -5159,6 +5383,7 @@ app.delete(['/api/v1/catalog/categories/:id', '/catalog/categories/:id'], (req, 
 });
 
 app.get(['/api/v1/catalog/treatments', '/catalog/treatments'], (req, res) => {
+  if (!checkPreviewPermission(res, PREVIEW_CATALOG_READ_PERMS, 'Missing catalog:read permission')) return;
   const categoryId = req.query.categoryId as string | undefined;
   const activeOnly = req.query.activeOnly === 'true';
   const search = req.query.search as string | undefined;
@@ -5167,6 +5392,7 @@ app.get(['/api/v1/catalog/treatments', '/catalog/treatments'], (req, res) => {
 });
 
 app.get(['/api/v1/catalog/treatments/:id', '/catalog/treatments/:id'], (req, res) => {
+  if (!checkPreviewPermission(res, PREVIEW_CATALOG_READ_PERMS, 'Missing catalog:read permission')) return;
   try {
     const srv = catalogService.getServiceById(String(req.params.id));
     return sendSuccess(res, srv);
@@ -5176,8 +5402,10 @@ app.get(['/api/v1/catalog/treatments/:id', '/catalog/treatments/:id'], (req, res
 });
 
 app.post(['/api/v1/catalog/treatments', '/catalog/treatments'], async (req, res) => {
+  const actor = checkPreviewPermission(res, ['catalog:create', 'catalog:*'], 'Missing catalog:create permission');
+  if (!actor) return;
   try {
-    const srv = await catalogService.createService(req.body, { id: currentUser.id, role: currentUser.role });
+    const srv = await catalogService.createService(req.body, { id: actor.id, role: actor.role });
     return sendSuccess(res, srv, {}, 201);
   } catch (err: any) {
     const status = err.statusCode || 400;
@@ -5186,8 +5414,10 @@ app.post(['/api/v1/catalog/treatments', '/catalog/treatments'], async (req, res)
 });
 
 app.patch(['/api/v1/catalog/treatments/:id', '/catalog/treatments/:id'], async (req, res) => {
+  const actor = checkPreviewPermission(res, ['catalog:create', 'catalog:*'], 'Missing catalog:create permission');
+  if (!actor) return;
   try {
-    const srv = await catalogService.updateService(String(req.params.id), req.body, { id: currentUser.id, role: currentUser.role });
+    const srv = await catalogService.updateService(String(req.params.id), req.body, { id: actor.id, role: actor.role });
     return sendSuccess(res, srv);
   } catch (err: any) {
     const status = err.statusCode || 400;
@@ -5196,8 +5426,10 @@ app.patch(['/api/v1/catalog/treatments/:id', '/catalog/treatments/:id'], async (
 });
 
 app.delete(['/api/v1/catalog/treatments/:id', '/catalog/treatments/:id'], async (req, res) => {
+  const actor = checkPreviewPermission(res, ['catalog:create', 'catalog:*'], 'Missing catalog:create permission');
+  if (!actor) return;
   try {
-    const removed = await catalogService.deleteService(String(req.params.id), { id: currentUser.id, role: currentUser.role });
+    const removed = await catalogService.deleteService(String(req.params.id), { id: actor.id, role: actor.role });
     return sendSuccess(res, removed);
   } catch (err: any) {
     const status = err.statusCode || 404;
@@ -5213,6 +5445,7 @@ app.get(
     '/catalog/treatments/:id/follow-up-rules',
   ],
   (req, res) => {
+    if (!checkPreviewPermission(res, PREVIEW_CATALOG_READ_PERMS, 'Missing catalog:read permission')) return;
     try {
       const rules = catalogService.getFollowupRules(String(req.params.id));
       return sendSuccess(res, rules);
@@ -5230,11 +5463,18 @@ app.post(
     '/catalog/treatments/:id/follow-up-rules',
   ],
   async (req, res) => {
+    const actor = checkPreviewPermission(
+      res,
+      ['catalog:create', 'catalog:*', 'consultations:create', 'consultations:update', 'consultations:*', 'rx_protocols:create', 'settings:update'],
+      'Missing permission to manage follow-up rules'
+    );
+    if (!actor) return;
     try {
       const rule = await catalogService.createFollowupRule(String(req.params.id), req.body, {
-        id: currentUser.id,
-        role: currentUser.role,
-        fullName: currentUser.name,
+        id: actor.id,
+        role: actor.role,
+        fullName: actor.name,
+        permissions: getActorPermissions(actor),
       });
       return sendSuccess(res, rule, {}, 201);
     } catch (err: any) {
@@ -5252,11 +5492,17 @@ app.delete(
     '/catalog/treatments/:id/follow-up-rules/:ruleId',
   ],
   async (req, res) => {
+    const actor = checkPreviewPermission(
+      res,
+      ['catalog:create', 'catalog:*', 'consultations:create', 'consultations:update', 'consultations:*', 'rx_protocols:create', 'settings:update'],
+      'Missing permission to manage follow-up rules'
+    );
+    if (!actor) return;
     try {
       const removed = await catalogService.deleteFollowupRule(
         String(req.params.id),
         String(req.params.ruleId),
-        { id: currentUser.id, role: currentUser.role }
+        { id: actor.id, role: actor.role }
       );
       return sendSuccess(res, removed);
     } catch (err: any) {
@@ -5267,6 +5513,7 @@ app.delete(
 );
 
 app.get(['/api/v1/catalog/guidance', '/catalog/guidance'], (req, res) => {
+  if (!checkPreviewPermission(res, PREVIEW_CATALOG_READ_PERMS, 'Missing catalog:read permission')) return;
   const serviceId = req.query.serviceId as string | undefined;
   const status = req.query.status as any;
   const list = catalogService.listGuidance({ serviceId, status });
@@ -5274,6 +5521,7 @@ app.get(['/api/v1/catalog/guidance', '/catalog/guidance'], (req, res) => {
 });
 
 app.get(['/api/v1/catalog/guidance/:id', '/catalog/guidance/:id'], (req, res) => {
+  if (!checkPreviewPermission(res, PREVIEW_CATALOG_READ_PERMS, 'Missing catalog:read permission')) return;
   try {
     const g = catalogService.getGuidanceById(String(req.params.id));
     return sendSuccess(res, g);
@@ -5283,11 +5531,17 @@ app.get(['/api/v1/catalog/guidance/:id', '/catalog/guidance/:id'], (req, res) =>
 });
 
 app.post(['/api/v1/catalog/guidance', '/catalog/guidance'], async (req, res) => {
+  const actor = checkPreviewPermission(
+    res,
+    ['consultations:create', 'consultations:update', 'consultations:*', 'rx_protocols:create', 'catalog:create', 'catalog:*'],
+    'Missing permission to create guidance'
+  );
+  if (!actor) return;
   try {
     const g = await catalogService.createGuidance(req.body, {
-      id: currentUser.id,
-      role: currentUser.role,
-      fullName: currentUser.name,
+      id: actor.id,
+      role: actor.role,
+      fullName: actor.name,
     });
     return sendSuccess(res, g, {}, 201);
   } catch (err: any) {
@@ -5297,10 +5551,16 @@ app.post(['/api/v1/catalog/guidance', '/catalog/guidance'], async (req, res) => 
 });
 
 app.patch(['/api/v1/catalog/guidance/:id', '/catalog/guidance/:id'], async (req, res) => {
+  const actor = checkPreviewPermission(
+    res,
+    ['consultations:create', 'consultations:update', 'consultations:*', 'rx_protocols:create', 'catalog:create', 'catalog:*'],
+    'Missing permission to update guidance'
+  );
+  if (!actor) return;
   try {
     const g = await catalogService.updateGuidance(String(req.params.id), req.body, {
-      id: currentUser.id,
-      role: currentUser.role,
+      id: actor.id,
+      role: actor.role,
     });
     return sendSuccess(res, g);
   } catch (err: any) {
@@ -5310,10 +5570,16 @@ app.patch(['/api/v1/catalog/guidance/:id', '/catalog/guidance/:id'], async (req,
 });
 
 app.post(['/api/v1/catalog/guidance/:id/submit', '/catalog/guidance/:id/submit'], async (req, res) => {
+  const actor = checkPreviewPermission(
+    res,
+    ['consultations:create', 'consultations:update', 'consultations:*', 'rx_protocols:create', 'catalog:create', 'catalog:*'],
+    'Missing permission to submit guidance'
+  );
+  if (!actor) return;
   try {
     const g = await catalogService.submitGuidance(String(req.params.id), {
-      id: currentUser.id,
-      role: currentUser.role,
+      id: actor.id,
+      role: actor.role,
     });
     return sendSuccess(res, g);
   } catch (err: any) {
@@ -5324,15 +5590,17 @@ app.post(['/api/v1/catalog/guidance/:id/submit', '/catalog/guidance/:id/submit']
 
 app.post(['/api/v1/catalog/guidance/:id/approve', '/catalog/guidance/:id/approve'], async (req, res) => {
   try {
-    const actor = getRequestAuthUser() || currentUser;
-    const granted = getActorPermissions(actor);
-    if (!hasPermissionCode(granted, 'consultations:create') && !hasPermissionCode(granted, 'catalog:create')) {
-      return sendError(res, 403, 'FORBIDDEN', 'Non-clinical staff cannot approve clinical food & lifestyle guidance');
-    }
+    const actor = checkPreviewPermission(
+      res,
+      ['consultations:create', 'consultations:*', 'rx_protocols:create', 'catalog:create', 'catalog:*'],
+      'Non-clinical staff cannot approve clinical food & lifestyle guidance'
+    );
+    if (!actor) return;
     const g = await catalogService.approveGuidance(String(req.params.id), {
-      id: currentUser.id,
-      role: currentUser.role,
-      fullName: currentUser.name,
+      id: actor.id,
+      role: actor.role,
+      fullName: actor.name,
+      permissions: getActorPermissions(actor),
     });
     return sendSuccess(res, g);
   } catch (err: any) {
@@ -5342,6 +5610,28 @@ app.post(['/api/v1/catalog/guidance/:id/approve', '/catalog/guidance/:id/approve
 });
 
 app.get('/api/v1/appointments/:id', (req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      [
+        'appointments:read',
+        'appointments:create',
+        'appointments:update',
+        'appointments:*',
+        'consultations:read',
+        'consultations:create',
+        'sessions:create',
+        'sessions:update',
+        'billing:read',
+        'billing:create',
+        'call_center:read',
+        'call_center:update',
+      ],
+      'Missing appointments:read permission'
+    )
+  ) {
+    return;
+  }
   const detail = appointmentService.getAppointmentDetail(req.params.id);
   if (!detail) {
     return sendError(res, 404, 'NOT_FOUND', 'Appointment not found');
@@ -5350,6 +5640,8 @@ app.get('/api/v1/appointments/:id', (req, res) => {
 });
 
 app.post('/api/v1/appointments', checkIdempotency, async (req, res) => {
+  const actor = checkPreviewPermission(res, ['appointments:create', 'appointments:*'], 'Missing appointments:create permission');
+  if (!actor) return;
   try {
     const raw = req.body;
     const patientId = raw.patient_id || raw.patientId;
@@ -5438,9 +5730,9 @@ app.post('/api/v1/appointments', checkIdempotency, async (req, res) => {
     };
 
     const user = {
-      id: currentUser.id,
-      name: currentUser.name,
-      role: currentUser.role,
+      id: actor.id,
+      name: actor.name,
+      role: actor.role,
       branchId,
     };
 
@@ -5538,6 +5830,8 @@ app.post('/api/v1/appointments', checkIdempotency, async (req, res) => {
 });
 
 app.patch('/api/v1/appointments/:id', async (req, res) => {
+  const actor = checkPreviewPermission(res, ['appointments:update', 'appointments:*'], 'Missing appointments:update permission');
+  if (!actor) return;
   try {
     const existingApt = appointmentService.getAppointmentById(req.params.id);
     if (existingApt && (req.body?.appointment_date || req.body?.start_time || req.body?.duration_minutes)) {
@@ -5552,9 +5846,9 @@ app.patch('/api/v1/appointments/:id', async (req, res) => {
       }
     }
     const user = {
-      id: currentUser.id,
-      name: currentUser.name,
-      role: currentUser.role,
+      id: actor.id,
+      name: actor.name,
+      role: actor.role,
     };
     const updated = await appointmentService.updateAppointment(req.params.id, req.body, user, {
       bufferMinutes: schedulingSettings.patientBufferMinutes,
@@ -5575,12 +5869,18 @@ app.patch('/api/v1/appointments/:id', async (req, res) => {
 });
 
 app.post('/api/v1/appointments/:id/status', async (req, res) => {
+  const actor = checkPreviewPermission(
+    res,
+    ['appointments:update', 'appointments:*', 'consultations:create', 'consultations:update', 'sessions:create', 'sessions:update', 'call_center:update'],
+    'Missing appointments:update permission'
+  );
+  if (!actor) return;
   try {
     const { status, reason } = req.body;
     const user = {
-      id: currentUser.id,
-      name: currentUser.name,
-      role: currentUser.role,
+      id: actor.id,
+      name: actor.name,
+      role: actor.role,
     };
     const updated = await appointmentService.changeStatus(req.params.id, status, reason, user);
     if (updated && status === 'confirmed') {
@@ -5614,15 +5914,21 @@ app.post('/api/v1/appointments/:id/status', async (req, res) => {
 });
 
 app.post('/api/v1/appointments/:id/cancel', async (req, res) => {
+  const actor = checkPreviewPermission(
+    res,
+    ['appointments:cancel', 'appointments:update', 'appointments:*'],
+    'Missing appointments:cancel permission'
+  );
+  if (!actor) return;
   try {
     const { reason } = req.body;
     if (!reason || reason.trim().length === 0) {
       return sendError(res, 400, 'BAD_REQUEST', 'Cancellation reason is mandatory');
     }
     const user = {
-      id: currentUser.id,
-      name: currentUser.name,
-      role: currentUser.role,
+      id: actor.id,
+      name: actor.name,
+      role: actor.role,
     };
     const updated = await appointmentService.cancelAppointment(req.params.id, { reason }, user);
     return sendSuccess(res, updated);
@@ -5638,6 +5944,8 @@ app.post('/api/v1/appointments/:id/cancel', async (req, res) => {
 });
 
 app.post('/api/v1/appointments/:id/reschedule', checkIdempotency, async (req, res) => {
+  const actor = checkPreviewPermission(res, ['appointments:update', 'appointments:*'], 'Missing appointments:update permission');
+  if (!actor) return;
   try {
     const existingApt = appointmentService.getAppointmentById(String(req.params.id));
     if (existingApt && (req.body?.appointment_date || req.body?.start_time)) {
@@ -5652,9 +5960,9 @@ app.post('/api/v1/appointments/:id/reschedule', checkIdempotency, async (req, re
       }
     }
     const user = {
-      id: currentUser.id,
-      name: currentUser.name,
-      role: currentUser.role,
+      id: actor.id,
+      name: actor.name,
+      role: actor.role,
     };
     const result = await appointmentService.rescheduleAppointment(String(req.params.id), req.body, user, {
       bufferMinutes: schedulingSettings.patientBufferMinutes,
@@ -5678,6 +5986,15 @@ app.post('/api/v1/appointments/:id/reschedule', checkIdempotency, async (req, re
 // -------------------------------------------------------------
 
 app.get('/api/v1/call-center/tomorrow-calls', (_req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      ['call_center:read', 'call_center:update', 'call_center:*', 'appointments:read', 'appointments:create'],
+      'Missing call_center:read permission'
+    )
+  ) {
+    return;
+  }
   const sorted = [...callTasks]
     .sort((a, b) => {
       const da = a.nextFollowupDate || a.appointmentDate || '';
@@ -5696,6 +6013,9 @@ app.get('/api/v1/call-center/tomorrow-calls', (_req, res) => {
 });
 
 app.patch('/api/v1/call-center/calls/:id', (req, res) => {
+  const actor = checkPreviewPermission(res, ['call_center:update', 'call_center:*'], 'Missing call_center:update permission');
+  if (!actor) return;
+
   const schema = z.object({
     callStatus: z.enum([
       'pending',
@@ -5755,8 +6075,8 @@ app.patch('/api/v1/call-center/calls/:id', (req, res) => {
     task.callAttempts += 1;
     task.lastCalledAt = new Date().toISOString();
   }
-  task.agentId = currentUser.id;
-  task.agentName = currentUser.name;
+  task.agentId = actor.id;
+  task.agentName = actor.name;
 
   // Sync appointment status if confirmed/cancelled
   // Hard Rule 2: Call center records call outcomes but NEVER overwrites doctor's schedule
@@ -5920,6 +6240,15 @@ app.post('/api/v1/call-center/calls/:id/book-appointment', async (req, res) => {
 // -------------------------------------------------------------
 
 app.get('/api/v1/consultations', (req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      ['consultations:read', 'consultations:create', 'consultations:update', 'consultations:*', 'patients:read', 'reports:read'],
+      'Missing consultations:read permission'
+    )
+  ) {
+    return;
+  }
   const { patientId } = req.query;
   let list = [...consultations];
   if (patientId) {
@@ -5930,10 +6259,8 @@ app.get('/api/v1/consultations', (req, res) => {
 
 app.post('/api/v1/consultations', (req, res) => {
   // Hard Rule 8: Server-side RBAC validation
-  const actor = getRequestAuthUser() || currentUser;
-  if (!hasPermissionCode(getActorPermissions(actor), 'consultations:create')) {
-    return sendError(res, 403, 'FORBIDDEN', 'Missing consultations:create permission');
-  }
+  const actor = checkPreviewPermission(res, ['consultations:create', 'consultations:*'], 'Missing consultations:create permission');
+  if (!actor) return;
 
   const schema = z.object({
     patientId: z.string(),
@@ -5971,8 +6298,8 @@ app.post('/api/v1/consultations', (req, res) => {
     id: `cons-${consultations.length + 1}`,
     patientId: patient.id,
     patientName: patient.name,
-    doctorId: currentUser.id,
-    doctorName: currentUser.name,
+    doctorId: actor.id,
+    doctorName: actor.name,
     appointmentId: data.appointmentId,
     visitType: data.visitType || 'New',
     previousPrescriptionId: data.previousPrescriptionId,
@@ -6003,8 +6330,8 @@ app.post('/api/v1/consultations', (req, res) => {
       patientId: patient.id,
       patientName: patient.name,
       patientPhone: patient.phone,
-      branchId: patient.branchId || currentUser.branchId,
-      doctorName: currentUser.name,
+      branchId: patient.branchId || actor.branchId,
+      doctorName: actor.name,
       serviceName:
         (newConsultation.recommendedProcedures && newConsultation.recommendedProcedures.length > 0
           ? newConsultation.recommendedProcedures[0]
@@ -6024,7 +6351,7 @@ app.post('/api/v1/consultations', (req, res) => {
     'CONSULTATION_CREATED',
     'consultation',
     newConsultation.id,
-    `Dr. ${currentUser.name} completed consultation for ${patient.name}. Next Session Date: ${newConsultation.nextSessionDate || 'None'}`
+    `Dr. ${actor.name} completed consultation for ${patient.name}. Next Session Date: ${newConsultation.nextSessionDate || 'None'}`
   );
 
   return sendSuccess(res, newConsultation, {}, 201);
@@ -6035,6 +6362,15 @@ app.post('/api/v1/consultations', (req, res) => {
 // -------------------------------------------------------------
 
 app.get('/api/v1/prescriptions', (req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      ['prescriptions:read', 'prescriptions:create', 'prescriptions:*', 'patients:read'],
+      'Missing prescriptions:read permission'
+    )
+  ) {
+    return;
+  }
   const { patientId } = req.query;
   let list = prescriptions.map((rx) => {
     const pt = patients.find((p) => p.id === rx.patientId);
@@ -6060,10 +6396,8 @@ app.get('/api/v1/prescriptions', (req, res) => {
 
 app.post('/api/v1/prescriptions', (req, res) => {
   // Hard Rule 8: Server-side RBAC
-  const actor = getRequestAuthUser() || currentUser;
-  if (!hasPermissionCode(getActorPermissions(actor), 'prescriptions:create')) {
-    return sendError(res, 403, 'FORBIDDEN', 'Missing prescriptions:create permission');
-  }
+  const actor = checkPreviewPermission(res, ['prescriptions:create', 'prescriptions:*'], 'Missing prescriptions:create permission');
+  if (!actor) return;
 
   const schema = z.object({
     patientId: z.string(),
@@ -6141,10 +6475,10 @@ app.post('/api/v1/prescriptions', (req, res) => {
     patientGender: patient.gender,
     patientPhone: patient.phone,
     patientAddress: patient.address || patient.city,
-    doctorId: currentUser.id,
-    doctorName: currentUser.name,
-    doctorCredentials: currentUser.specialization
-      ? `${currentUser.specialization} (${currentUser.bmdcRegNo || 'BMDC Reg'})`
+    doctorId: actor.id,
+    doctorName: actor.name,
+    doctorCredentials: actor.specialization
+      ? `${actor.specialization} (${actor.bmdcRegNo || 'BMDC Reg'})`
       : 'Consultant Aesthetic Dermatologist',
     consultationId: data.consultationId,
     visitType: data.visitType || 'New',
@@ -6181,8 +6515,8 @@ app.post('/api/v1/prescriptions', (req, res) => {
       patientId: patient.id,
       patientName: patient.name,
       patientPhone: patient.phone,
-      branchId: patient.branchId || currentUser.branchId,
-      doctorName: currentUser.name,
+      branchId: patient.branchId || actor.branchId,
+      doctorName: actor.name,
       serviceName:
         (newRx.recommendedProcedures && newRx.recommendedProcedures.length > 0
           ? newRx.recommendedProcedures[0]
@@ -6199,7 +6533,7 @@ app.post('/api/v1/prescriptions', (req, res) => {
     'PRESCRIPTION_FINALIZED',
     'prescription',
     newRx.id,
-    `Dr. ${currentUser.name} finalized prescription ${newRx.prescriptionCode} with frozen Food & Lifestyle snapshot for ${patient.name}`
+    `Dr. ${actor.name} finalized prescription ${newRx.prescriptionCode} with frozen Food & Lifestyle snapshot for ${patient.name}`
   );
 
   return sendSuccess(res, newRx, {}, 201);
@@ -6252,16 +6586,33 @@ const rxProtocolSchema = z.object({
 });
 
 app.get('/api/v1/rx-protocols', (req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      [
+        'rx_protocols:read',
+        'rx_protocols:create',
+        'rx_protocols:*',
+        'consultations:read',
+        'consultations:create',
+        'consultations:update',
+        'consultations:*',
+        'prescriptions:read',
+        'prescriptions:create',
+      ],
+      'Missing rx_protocols:read permission'
+    )
+  ) {
+    return;
+  }
   const activeOnly = req.query.activeOnly === 'true';
   const list = activeOnly ? rxProtocols.filter((p) => p.isActive) : rxProtocols;
   return sendSuccess(res, list, { total: list.length });
 });
 
 app.post('/api/v1/rx-protocols', (req, res) => {
-  const actor = getRequestAuthUser() || currentUser;
-  if (!hasPermissionCode(getActorPermissions(actor), 'rx_protocols:create')) {
-    return sendError(res, 403, 'FORBIDDEN', 'Missing rx_protocols:create permission');
-  }
+  const actor = checkPreviewPermission(res, ['rx_protocols:create', 'rx_protocols:*'], 'Missing rx_protocols:create permission');
+  if (!actor) return;
 
   const parsed = rxProtocolSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -6278,7 +6629,7 @@ app.post('/api/v1/rx-protocols', (req, res) => {
   const newProto: RxProtocol = {
     id: `proto-${Date.now()}`,
     ...data,
-    createdBy: currentUser.name,
+    createdBy: actor.name,
     updatedAt: new Date().toISOString(),
   };
 
@@ -6288,17 +6639,15 @@ app.post('/api/v1/rx-protocols', (req, res) => {
     'RX_PROTOCOL_CREATED',
     'rx_protocol',
     newProto.id,
-    `${currentUser.name} created Rx protocol "${newProto.name}"`
+    `${actor.name} created Rx protocol "${newProto.name}"`
   );
 
   return sendSuccess(res, newProto, {}, 201);
 });
 
 app.put('/api/v1/rx-protocols/:id', (req, res) => {
-  const actor = getRequestAuthUser() || currentUser;
-  if (!hasPermissionCode(getActorPermissions(actor), 'rx_protocols:create')) {
-    return sendError(res, 403, 'FORBIDDEN', 'Missing rx_protocols:create permission');
-  }
+  const actor = checkPreviewPermission(res, ['rx_protocols:create', 'rx_protocols:*'], 'Missing rx_protocols:create permission');
+  if (!actor) return;
 
   const protoId = String(req.params.id);
   const idx = rxProtocols.findIndex((p) => p.id === protoId);
@@ -6329,17 +6678,15 @@ app.put('/api/v1/rx-protocols/:id', (req, res) => {
     'RX_PROTOCOL_UPDATED',
     'rx_protocol',
     updated.id,
-    `${currentUser.name} updated Rx protocol "${updated.name}"`
+    `${actor.name} updated Rx protocol "${updated.name}"`
   );
 
   return sendSuccess(res, updated);
 });
 
 app.delete('/api/v1/rx-protocols/:id', (req, res) => {
-  const actor = getRequestAuthUser() || currentUser;
-  if (!hasPermissionCode(getActorPermissions(actor), 'rx_protocols:create')) {
-    return sendError(res, 403, 'FORBIDDEN', 'Missing rx_protocols:create permission');
-  }
+  const actor = checkPreviewPermission(res, ['rx_protocols:create', 'rx_protocols:*'], 'Missing rx_protocols:create permission');
+  if (!actor) return;
 
   const protoId = String(req.params.id);
   const idx = rxProtocols.findIndex((p) => p.id === protoId);
@@ -6357,7 +6704,7 @@ app.delete('/api/v1/rx-protocols/:id', (req, res) => {
     'RX_PROTOCOL_DELETED',
     'rx_protocol',
     removed.id,
-    `${currentUser.name} deleted Rx protocol "${removed.name}"`
+    `${actor.name} deleted Rx protocol "${removed.name}"`
   );
 
   return sendSuccess(res, { deleted: true, id: removed.id });
@@ -6382,6 +6729,29 @@ const clinicalPresetsUpdateSchema = z.object({
 });
 
 app.get('/api/v1/clinical-presets', (_req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      [
+        'rx_protocols:read',
+        'rx_protocols:create',
+        'rx_protocols:*',
+        'consultations:read',
+        'consultations:create',
+        'consultations:update',
+        'consultations:*',
+        'prescriptions:read',
+        'prescriptions:create',
+        'prescriptions:*',
+        'settings:read',
+        'settings:update',
+        'settings:*',
+      ],
+      'Missing permission to read clinical presets'
+    )
+  ) {
+    return;
+  }
   return sendSuccess(res, clinicalPresets);
 });
 
@@ -6476,7 +6846,17 @@ app.get('/api/v1/medical-documents', async (req, res) => {
     return sendError(res, 403, 'FORBIDDEN', 'Cross-branch clinical documents access denied');
   }
 
-  const canViewConfidential = ['super_admin', 'admin_manager', 'doctor', 'therapist'].includes(actor.role);
+  const canViewConfidential = actorHasAnyPerm(actor, [
+    'files:*',
+    'consultations:read',
+    'consultations:create',
+    'consultations:update',
+    'consultations:*',
+    'sessions:create',
+    'sessions:update',
+    'sessions:*',
+    'settings:update',
+  ]);
   const { patientId, type, category } = req.query;
 
   let list = medicalDocuments.filter((d) => !d.deletedAt);
@@ -6822,6 +7202,28 @@ function computePackageFinancials(pkg: TreatmentPackage): TreatmentPackage {
 // -------------------------------------------------------------
 
 app.get('/api/v1/packages', (req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      [
+        'packages:read',
+        'packages:create',
+        'packages:payment',
+        'packages:deduct',
+        'packages:*',
+        'sessions:create',
+        'sessions:update',
+        'sessions:*',
+        'billing:read',
+        'billing:create',
+        'billing:*',
+        'reports:read',
+      ],
+      'Missing packages:read permission'
+    )
+  ) {
+    return;
+  }
   const { patientId } = req.query;
   let list = [...packages];
   if (patientId) {
@@ -6832,10 +7234,36 @@ app.get('/api/v1/packages', (req, res) => {
 });
 
 app.get('/api/v1/packages/master', (_req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      [
+        'packages:read',
+        'packages:create',
+        'packages:payment',
+        'packages:deduct',
+        'packages:*',
+        'sessions:create',
+        'sessions:update',
+        'sessions:*',
+        'billing:read',
+        'billing:create',
+        'billing:*',
+        'catalog:read',
+        'reports:read',
+      ],
+      'Missing packages:read permission'
+    )
+  ) {
+    return;
+  }
   return sendSuccess(res, masterPackages);
 });
 
 app.post('/api/v1/packages/master', (req, res) => {
+  if (!checkPreviewPermission(res, ['packages:create', 'packages:*'], 'Missing packages:create permission')) {
+    return;
+  }
   const {
     name,
     nameBn,
@@ -6877,6 +7305,9 @@ app.post('/api/v1/packages/master', (req, res) => {
 });
 
 app.patch('/api/v1/packages/master/:id', (req, res) => {
+  if (!checkPreviewPermission(res, ['packages:create', 'packages:*'], 'Missing packages:create permission')) {
+    return;
+  }
   const pkg = masterPackages.find((p) => p.id === req.params.id);
   if (!pkg) {
     return sendError(res, 404, 'NOT_FOUND', 'Master package not found');
@@ -6903,6 +7334,9 @@ app.patch('/api/v1/packages/master/:id', (req, res) => {
 });
 
 app.delete('/api/v1/packages/master/:id', (req, res) => {
+  if (!checkPreviewPermission(res, ['packages:create', 'packages:*'], 'Missing packages:create permission')) {
+    return;
+  }
   const idx = masterPackages.findIndex((p) => p.id === req.params.id);
   if (idx === -1) {
     return sendError(res, 404, 'NOT_FOUND', 'Master package not found');
@@ -6913,6 +7347,28 @@ app.delete('/api/v1/packages/master/:id', (req, res) => {
 });
 
 app.get('/api/v1/packages/deductions', (req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      [
+        'packages:read',
+        'packages:create',
+        'packages:payment',
+        'packages:deduct',
+        'packages:*',
+        'sessions:create',
+        'sessions:update',
+        'sessions:*',
+        'billing:read',
+        'billing:create',
+        'billing:*',
+        'reports:read',
+      ],
+      'Missing packages:read permission'
+    )
+  ) {
+    return;
+  }
   const { packageId } = req.query;
   let list = [...packageDeductions];
   if (packageId) {
@@ -6922,6 +7378,12 @@ app.get('/api/v1/packages/deductions', (req, res) => {
 });
 
 app.post('/api/v1/packages', (req, res) => {
+  const actor = checkPreviewPermission(
+    res,
+    ['packages:create', 'billing:create', 'billing:*', 'packages:*'],
+    'Missing packages:create permission'
+  );
+  if (!actor) return;
   const {
     patientId,
     patientName,
@@ -6946,7 +7408,7 @@ app.post('/api/v1/packages', (req, res) => {
   let linkedInvoice = invoices.find((inv) => inv.id === invId);
 
   if (!linkedInvoice) {
-    const pkgBranch = resolvePrototypeBranch(currentUser.branchId);
+    const pkgBranch = resolvePrototypeBranch(actor.branchId);
     const invNumber = `INV-2026-${(600 + invoices.length + 1).toString().padStart(4, '0')}`;
     linkedInvoice = {
       id: invId,
@@ -6975,7 +7437,7 @@ app.post('/api/v1/packages', (req, res) => {
       status: 'unpaid',
       payments: [],
       createdAt: new Date().toISOString(),
-      createdBy: currentUser.name,
+      createdBy: actor.name,
     };
     invoices.unshift(linkedInvoice);
   }
@@ -6991,7 +7453,7 @@ app.post('/api/v1/packages', (req, res) => {
       method: initialPayment.method || 'cash',
       transactionRef: initialPayment.transactionRef || `ADV-${Math.floor(1000 + Math.random() * 9000)}`,
       paidAt: new Date().toISOString(),
-      receivedBy: currentUser.name,
+      receivedBy: actor.name,
       status: 'valid',
     };
     paymentRecords.push(payRec);
@@ -7023,6 +7485,13 @@ app.post('/api/v1/packages', (req, res) => {
 
 // Record Package Installment / Advance Payment
 app.post('/api/v1/packages/:id/payments', checkIdempotency, (req, res) => {
+  const actor = checkPreviewPermission(
+    res,
+    ['packages:payment', 'payments:create', 'billing:create', 'billing:*', 'packages:*'],
+    'Missing packages:payment permission'
+  );
+  if (!actor) return;
+
   const schema = z.object({
     amountBDT: z.number().positive('Payment amount must be greater than zero'),
     method: z.enum(['cash', 'card', 'bkash', 'nagad', 'bank_transfer']),
@@ -7042,7 +7511,7 @@ app.post('/api/v1/packages/:id/payments', checkIdempotency, (req, res) => {
   // Find or create linked invoice
   let invoice = invoices.find((inv) => inv.id === pkg.invoiceId || inv.invoiceNumber === pkg.invoiceId);
   if (!invoice) {
-    const pkgBranch = resolvePrototypeBranch(currentUser.branchId);
+    const pkgBranch = resolvePrototypeBranch(actor.branchId);
     const invNumber = `INV-2026-${(600 + invoices.length + 1).toString().padStart(4, '0')}`;
     invoice = {
       id: pkg.invoiceId || `inv-${Date.now().toString().slice(-4)}`,
@@ -7071,7 +7540,7 @@ app.post('/api/v1/packages/:id/payments', checkIdempotency, (req, res) => {
       status: 'unpaid',
       payments: [],
       createdAt: new Date().toISOString(),
-      createdBy: currentUser.name,
+      createdBy: actor.name,
     };
     pkg.invoiceId = invoice.id;
     invoices.unshift(invoice);
@@ -7102,7 +7571,7 @@ app.post('/api/v1/packages/:id/payments', checkIdempotency, (req, res) => {
       parsed.data.transactionRef ||
       `${parsed.data.method.toUpperCase()}-${Math.floor(1000 + Math.random() * 9000)}`,
     paidAt: new Date().toISOString(),
-    receivedBy: currentUser.name,
+    receivedBy: actor.name,
     status: 'valid',
   };
 
@@ -7132,11 +7601,18 @@ app.post('/api/v1/packages/:id/payments', checkIdempotency, (req, res) => {
 });
 
 app.post('/api/v1/packages/deduct-session', checkIdempotency, (req, res) => {
+  const actor = checkPreviewPermission(
+    res,
+    ['packages:deduct', 'sessions:create', 'sessions:update', 'sessions:*'],
+    'Missing packages:deduct or sessions:create permission'
+  );
+  if (!actor) return;
+
   const schema = z.object({
     packageId: z.string(),
     treatmentNotes: z.string().min(3),
     machineSettings: z.string().optional(),
-    therapistName: z.string().default(currentUser.name),
+    therapistName: z.string().default(actor.name),
     nextSessionDate: z.string().optional(),
     nextSessionNotes: z.string().optional(),
   });
@@ -7221,7 +7697,7 @@ app.post('/api/v1/packages/deduct-session', checkIdempotency, (req, res) => {
     patientId: pkg.patientId,
     sessionNumber: nextSessionNumber,
     deductedAt: new Date().toISOString(),
-    therapistId: currentUser.id,
+    therapistId: actor.id,
     therapistName: data.therapistName,
     treatmentNotes: data.treatmentNotes,
     machineSettings: data.machineSettings,
@@ -7237,8 +7713,8 @@ app.post('/api/v1/packages/deduct-session', checkIdempotency, (req, res) => {
       patientId: pkg.patientId,
       patientName: pt?.name || pkg.patientName,
       patientPhone: pt?.phone || '',
-      branchId: pt?.branchId || currentUser.branchId,
-      doctorName: data.therapistName || currentUser.name,
+      branchId: pt?.branchId || actor.branchId,
+      doctorName: data.therapistName || actor.name,
       serviceName: `${pkg.packageName} (Next Session #${nextSessionNumber + 1})`,
       targetDate: cleanNextDate,
       followupPurpose: 'Package Session Reminder',
@@ -7267,6 +7743,15 @@ app.post('/api/v1/packages/deduct-session', checkIdempotency, (req, res) => {
 // -------------------------------------------------------------
 
 app.get('/api/v1/invoices', (req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      ['invoices:read', 'invoices:void', 'invoices:*', 'billing:read', 'billing:create', 'billing:*', 'payments:create', 'reports:read'],
+      'Missing invoices:read permission'
+    )
+  ) {
+    return;
+  }
   const { patientId, status } = req.query;
   let list = invoices.map((inv) => {
     // Populate associated payments
@@ -7285,9 +7770,16 @@ app.get('/api/v1/invoices', (req, res) => {
 });
 
 app.post('/api/v1/invoices', checkIdempotency, (req, res) => {
+  const actor = checkPreviewPermission(
+    res,
+    ['billing:create', 'payments:create', 'billing:*', 'invoices:*'],
+    'Missing billing:create permission'
+  );
+  if (!actor) return;
+
   const schema = z.object({
     patientId: z.string(),
-    branchId: z.string().default(resolvePrototypeBranch(currentUser.branchId).id),
+    branchId: z.string().default(resolvePrototypeBranch(actor.branchId).id),
     items: z
       .array(
         z.object({
@@ -7354,7 +7846,6 @@ app.post('/api/v1/invoices', checkIdempotency, (req, res) => {
 
   const grossSubtotal = data.items.reduce((sum, it) => sum + Number(it.quantity) * Number(it.unitPriceBDT), 0);
   const totalLineDiscount = data.items.reduce((sum, it) => sum + Number(it.discountBDT || 0), 0);
-  const actor = getRequestAuthUser() || currentUser;
 
   const discountCheck = validateDiscountPolicy({
     grossSubtotal,
@@ -7362,6 +7853,7 @@ app.post('/api/v1/invoices', checkIdempotency, (req, res) => {
     invoiceDiscount: Number(data.discountBDT || 0),
     maxDiscountPercentWithoutApproval: securitySettings.maxDiscountPercentWithoutApproval ?? 5,
     actorRole: actor.role,
+    canApproveUnlimitedDiscount: actorHasAnyPerm(actor, ['billing:discount_unlimited', 'billing:*']),
   });
   if (!discountCheck.allowed) {
     return sendError(res, 403, discountCheck.code, discountCheck.message);
@@ -7461,6 +7953,13 @@ app.post('/api/v1/invoices', checkIdempotency, (req, res) => {
 
 // Record Payment & DERIVE Paid and Due (Hard Rule 4)
 app.post('/api/v1/invoices/:id/payments', checkIdempotency, (req, res) => {
+  const actor = checkPreviewPermission(
+    res,
+    ['payments:create', 'billing:create', 'billing:*', 'invoices:*'],
+    'Missing payments:create permission'
+  );
+  if (!actor) return;
+
   const schema = z.object({
     amountBDT: z.number().positive('Payment amount must be greater than zero'),
     method: z.enum(['cash', 'card', 'bkash', 'nagad', 'bank_transfer']),
@@ -7504,7 +8003,7 @@ app.post('/api/v1/invoices/:id/payments', checkIdempotency, (req, res) => {
     method: parsed.data.method,
     transactionRef: parsed.data.transactionRef || `${parsed.data.method.toUpperCase()}-${Math.floor(1000 + Math.random() * 9000)}`,
     paidAt: new Date().toISOString(),
-    receivedBy: currentUser.name,
+    receivedBy: actor.name,
     status: 'valid',
   };
 
@@ -7628,16 +8127,12 @@ app.post('/api/v1/invoices/:id/void', (req, res) => {
 
 // Daily Shift Closing Reports
 app.get('/api/v1/daily-closings', (req, res) => {
-  const actor = getRequestAuthUser() || currentUser;
-  const actorPerms = getActorPermissions(actor);
-  if (
-    !hasPermissionCode(actorPerms, 'billing:read') &&
-    !hasPermissionCode(actorPerms, 'daily_closing:read') &&
-    !hasPermissionCode(actorPerms, 'reports:read') &&
-    !hasPermissionCode(actorPerms, 'billing:*')
-  ) {
-    return sendError(res, 403, 'FORBIDDEN', 'Missing permission to view daily closing reports');
-  }
+  const actor = checkPreviewPermission(
+    res,
+    ['daily_closing:manage', 'daily_closing:*', 'daily_closing:read', 'billing:read', 'billing:create', 'reports:read', 'billing:*'],
+    'Missing permission to view daily closing reports'
+  );
+  if (!actor) return;
   const branchId = req.query.branchId as string | undefined;
   let list = [...dailyClosingReports];
   if (branchId && branchId !== 'all') {
@@ -7648,15 +8143,12 @@ app.get('/api/v1/daily-closings', (req, res) => {
 });
 
 app.post('/api/v1/daily-closings', (req, res) => {
-  const actor = getRequestAuthUser() || currentUser;
-  const actorPerms = getActorPermissions(actor);
-  if (
-    !hasPermissionCode(actorPerms, 'billing:create') &&
-    !hasPermissionCode(actorPerms, 'daily_closing:create') &&
-    !hasPermissionCode(actorPerms, 'billing:*')
-  ) {
-    return sendError(res, 403, 'FORBIDDEN', 'Missing permission to submit daily closing report');
-  }
+  const actor = checkPreviewPermission(
+    res,
+    ['daily_closing:manage', 'daily_closing:*', 'daily_closing:create', 'billing:create', 'billing:*'],
+    'Missing permission to submit daily closing report'
+  );
+  if (!actor) return;
 
   const schema = z.object({
     closingDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
@@ -7717,32 +8209,24 @@ app.post('/api/v1/daily-closings', (req, res) => {
 
 // Refunds (Immutable Ledger)
 app.get('/api/v1/refunds', (req, res) => {
-  const actor = getRequestAuthUser() || currentUser;
-  const actorPerms = getActorPermissions(actor);
-  if (
-    !hasPermissionCode(actorPerms, 'billing:read') &&
-    !hasPermissionCode(actorPerms, 'invoices:read') &&
-    !hasPermissionCode(actorPerms, 'billing:*')
-  ) {
-    return sendError(res, 403, 'FORBIDDEN', 'Missing permission to view refunds');
-  }
+  const actor = checkPreviewPermission(
+    res,
+    ['refunds:request', 'refunds:approve', 'refunds:*', 'billing:read', 'billing:create', 'invoices:read', 'invoices:*', 'billing:*'],
+    'Missing permission to view refunds'
+  );
+  if (!actor) return;
   const invoiceId = req.query.invoiceId ? String(req.query.invoiceId) : undefined;
   const list = invoiceId ? paymentRefunds.filter((r) => r.invoiceId === invoiceId) : [...paymentRefunds];
   return sendSuccess(res, list, { total: list.length });
 });
 
 app.post('/api/v1/refunds', checkIdempotency, (req, res) => {
-  const actor = getRequestAuthUser() || currentUser;
-  const actorPerms = getActorPermissions(actor);
-  if (
-    !hasPermissionCode(actorPerms, 'billing:refund') &&
-    !hasPermissionCode(actorPerms, 'invoices:void') &&
-    !hasPermissionCode(actorPerms, 'billing:*') &&
-    actor.role !== 'super_admin' &&
-    actor.role !== 'admin_manager'
-  ) {
-    return sendError(res, 403, 'FORBIDDEN', 'Only Super Admin or Clinic Manager can authorize refunds');
-  }
+  const actor = checkPreviewPermission(
+    res,
+    ['refunds:approve', 'refunds:*', 'billing:refund', 'invoices:void', 'billing:*'],
+    'Missing refunds:approve permission'
+  );
+  if (!actor) return;
 
   const schema = z.object({
     invoiceId: z.string().min(1),
@@ -7836,16 +8320,12 @@ app.post('/api/v1/refunds', checkIdempotency, (req, res) => {
 // -------------------------------------------------------------
 
 app.get('/api/v1/expenses', (req, res) => {
-  const actor = getRequestAuthUser() || currentUser;
-  const actorPerms = getActorPermissions(actor);
-  if (
-    !hasPermissionCode(actorPerms, 'billing:read') &&
-    !hasPermissionCode(actorPerms, 'invoices:read') &&
-    !hasPermissionCode(actorPerms, 'reports:read') &&
-    !hasPermissionCode(actorPerms, 'daily_closing:read')
-  ) {
-    return sendError(res, 403, 'FORBIDDEN', 'Missing permission to view clinic expenses');
-  }
+  const actor = checkPreviewPermission(
+    res,
+    ['billing:read', 'billing:*', 'invoices:read', 'reports:read', 'daily_closing:manage', 'daily_closing:read', 'daily_closing:*'],
+    'Missing permission to view clinic expenses'
+  );
+  if (!actor) return;
 
   const { branchId, category, fromDate, toDate } = req.query as Record<string, string | undefined>;
   let list = [...clinicExpenses];
@@ -7866,15 +8346,12 @@ app.get('/api/v1/expenses', (req, res) => {
 });
 
 app.post('/api/v1/expenses', (req, res) => {
-  const actor = getRequestAuthUser() || currentUser;
-  const actorPerms = getActorPermissions(actor);
-  if (
-    !hasPermissionCode(actorPerms, 'billing:create') &&
-    !hasPermissionCode(actorPerms, 'daily_closing:create') &&
-    !hasPermissionCode(actorPerms, 'reports:create')
-  ) {
-    return sendError(res, 403, 'FORBIDDEN', 'Missing permission to record clinic expenses');
-  }
+  const actor = checkPreviewPermission(
+    res,
+    ['billing:create', 'billing:*', 'daily_closing:manage', 'daily_closing:create', 'daily_closing:*', 'reports:create', 'reports:*'],
+    'Missing permission to record clinic expenses'
+  );
+  if (!actor) return;
 
   const schema = z.object({
     branchId: z.string().optional(),
@@ -7927,15 +8404,12 @@ app.post('/api/v1/expenses', (req, res) => {
 });
 
 app.delete('/api/v1/expenses/:id', (req, res) => {
-  const actor = getRequestAuthUser() || currentUser;
-  const actorPerms = getActorPermissions(actor);
-  if (
-    !hasPermissionCode(actorPerms, 'billing:create') &&
-    !hasPermissionCode(actorPerms, 'daily_closing:create') &&
-    !hasPermissionCode(actorPerms, 'reports:create')
-  ) {
-    return sendError(res, 403, 'FORBIDDEN', 'Missing permission to delete clinic expenses');
-  }
+  const actor = checkPreviewPermission(
+    res,
+    ['billing:create', 'billing:*', 'daily_closing:manage', 'daily_closing:create', 'daily_closing:*', 'reports:create', 'reports:*'],
+    'Missing permission to delete clinic expenses'
+  );
+  if (!actor) return;
 
   const idx = clinicExpenses.findIndex((e) => e.id === req.params.id);
   if (idx === -1) {
@@ -7956,6 +8430,38 @@ app.delete('/api/v1/expenses/:id', (req, res) => {
 // -------------------------------------------------------------
 
 app.get('/api/v1/inventory', (req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      [
+        'inventory:read',
+        'inventory:create',
+        'inventory:adjust',
+        'inventory:*',
+        'suppliers:manage',
+        'purchase_orders:manage',
+        'billing:read',
+        'billing:create',
+        'billing:*',
+        'consultations:read',
+        'consultations:create',
+        'consultations:*',
+        'prescriptions:read',
+        'prescriptions:create',
+        'prescriptions:*',
+        'rx_protocols:read',
+        'rx_protocols:create',
+        'rx_protocols:*',
+        'sessions:create',
+        'sessions:update',
+        'sessions:*',
+        'reports:read',
+      ],
+      'Missing inventory:read permission'
+    )
+  ) {
+    return;
+  }
   const { branchId, category, productType, status, search } = req.query;
   let list = [...inventoryItems];
 
@@ -7985,6 +8491,9 @@ app.get('/api/v1/inventory', (req, res) => {
 });
 
 app.post('/api/v1/inventory', (req, res) => {
+  const actor = checkPreviewPermission(res, ['inventory:create', 'inventory:*'], 'Missing inventory:create permission');
+  if (!actor) return;
+
   const schema = z.object({
     name: z.string().min(2),
     category: z.enum(['Serums & Peels', 'Laser Consumables', 'Injectables', 'Post-Care Creams', 'Disposables']),
@@ -8011,7 +8520,7 @@ app.post('/api/v1/inventory', (req, res) => {
   }
 
   const d = parsed.data;
-  const targetBranch = resolvePrototypeBranch(d.branchId || currentUser.branchId);
+  const targetBranch = resolvePrototypeBranch(d.branchId || actor.branchId);
   const newId = `inv-item-${Date.now()}`;
   const codeSeq = (inventoryItems.length + 1).toString().padStart(3, '0');
   const catPrefix = d.category.slice(0, 3).toUpperCase();
@@ -8063,6 +8572,9 @@ app.post('/api/v1/inventory', (req, res) => {
 });
 
 app.patch('/api/v1/inventory/:id', (req, res) => {
+  if (!checkPreviewPermission(res, ['inventory:create', 'inventory:*'], 'Missing inventory:create permission')) {
+    return;
+  }
   const item = inventoryItems.find((i) => i.id === req.params.id);
   if (!item) {
     return sendError(res, 404, 'NOT_FOUND', 'Product not found');
@@ -8086,6 +8598,15 @@ app.patch('/api/v1/inventory/:id', (req, res) => {
 
 // Stock Adjustments
 app.get('/api/v1/inventory/adjustments', (req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      ['inventory:read', 'inventory:create', 'inventory:adjust', 'inventory:*', 'reports:read'],
+      'Missing inventory:read permission'
+    )
+  ) {
+    return;
+  }
   const branchId = req.query.branchId as string | undefined;
   let list = [...stockAdjustments];
   if (branchId && branchId !== 'all') {
@@ -8099,6 +8620,9 @@ app.get('/api/v1/inventory/adjustments', (req, res) => {
 });
 
 app.post('/api/v1/inventory/adjust', checkIdempotency, (req, res) => {
+  const actor = checkPreviewPermission(res, ['inventory:adjust', 'inventory:*'], 'Missing inventory:adjust permission');
+  if (!actor) return;
+
   const schema = z.object({
     itemId: z.string(),
     adjustmentType: z.enum(['damaged', 'expired', 'clinic_use', 'restock', 'tester', 'audit_correction']),
@@ -8127,7 +8651,6 @@ app.post('/api/v1/inventory/adjust', checkIdempotency, (req, res) => {
     );
   }
 
-  const actor = getRequestAuthUser() || currentUser;
   item.currentStock = newStock;
   item.status =
     parsed.data.adjustmentType === 'expired' && newStock === 0
@@ -8169,10 +8692,22 @@ app.post('/api/v1/inventory/adjust', checkIdempotency, (req, res) => {
 
 // Suppliers
 app.get('/api/v1/inventory/suppliers', (_req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      ['suppliers:manage', 'suppliers:*', 'purchase_orders:manage', 'inventory:read', 'inventory:create', 'inventory:*'],
+      'Missing suppliers permission'
+    )
+  ) {
+    return;
+  }
   return sendSuccess(res, suppliers, { total: suppliers.length });
 });
 
 app.post('/api/v1/inventory/suppliers', (req, res) => {
+  if (!checkPreviewPermission(res, ['suppliers:manage', 'suppliers:*', 'inventory:*'], 'Missing suppliers:manage permission')) {
+    return;
+  }
   const schema = z.object({
     name: z.string().min(2),
     contactPerson: z.string().min(2),
@@ -8218,6 +8753,9 @@ app.post('/api/v1/inventory/suppliers', (req, res) => {
 });
 
 app.patch('/api/v1/inventory/suppliers/:id', (req, res) => {
+  if (!checkPreviewPermission(res, ['suppliers:manage', 'suppliers:*', 'inventory:*'], 'Missing suppliers:manage permission')) {
+    return;
+  }
   const supplier = suppliers.find((s) => s.id === req.params.id);
   if (!supplier) {
     return sendError(res, 404, 'NOT_FOUND', 'Supplier not found');
@@ -8236,6 +8774,9 @@ app.patch('/api/v1/inventory/suppliers/:id', (req, res) => {
 });
 
 app.delete('/api/v1/inventory/suppliers/:id', (req, res) => {
+  if (!checkPreviewPermission(res, ['suppliers:manage', 'suppliers:*', 'inventory:*'], 'Missing suppliers:manage permission')) {
+    return;
+  }
   const idx = suppliers.findIndex((s) => s.id === req.params.id);
   if (idx === -1) {
     return sendError(res, 404, 'NOT_FOUND', 'Supplier not found');
@@ -8260,12 +8801,23 @@ app.delete('/api/v1/inventory/suppliers/:id', (req, res) => {
 });
 
 app.get('/api/v1/inventory/supplier-payments', (req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      ['suppliers:manage', 'suppliers:*', 'purchase_orders:manage', 'inventory:read', 'inventory:create', 'inventory:*'],
+      'Missing suppliers permission'
+    )
+  ) {
+    return;
+  }
   const supplierId = req.query.supplierId ? String(req.query.supplierId) : undefined;
   const list = supplierId ? supplierPayments.filter((p) => p.supplierId === supplierId) : [...supplierPayments];
   return sendSuccess(res, list, { total: list.length });
 });
 
 app.post('/api/v1/inventory/suppliers/:id/payments', checkIdempotency, (req, res) => {
+  const actor = checkPreviewPermission(res, ['suppliers:manage', 'suppliers:*', 'inventory:*'], 'Missing suppliers:manage permission');
+  if (!actor) return;
   const schema = z.object({
     amountBDT: z.number().positive(),
     method: z.enum(['cash', 'card', 'bkash', 'nagad', 'bank_transfer']).default('bank_transfer'),
@@ -8283,7 +8835,6 @@ app.post('/api/v1/inventory/suppliers/:id/payments', checkIdempotency, (req, res
   if (!supplier) {
     return sendError(res, 404, 'NOT_FOUND', 'Supplier not found');
   }
-  const actor = getRequestAuthUser() || currentUser;
   const d = parsed.data;
   const amount = Number(d.amountBDT.toFixed(2));
   supplier.balanceDueBDT = Math.max(0, Number((supplier.balanceDueBDT - amount).toFixed(2)));
@@ -8331,14 +8882,38 @@ app.post('/api/v1/inventory/suppliers/:id/payments', checkIdempotency, (req, res
 
 // Purchase Orders & GRN
 app.get('/api/v1/inventory/purchases', (_req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      ['purchase_orders:manage', 'purchase_orders:*', 'inventory:read', 'inventory:create', 'inventory:*'],
+      'Missing purchase_orders permission'
+    )
+  ) {
+    return;
+  }
   return sendSuccess(res, purchaseOrders, { total: purchaseOrders.length });
 });
 
 app.get('/api/v1/inventory/grns', (_req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      ['purchase_orders:manage', 'purchase_orders:*', 'inventory:read', 'inventory:create', 'inventory:*'],
+      'Missing purchase_orders permission'
+    )
+  ) {
+    return;
+  }
   return sendSuccess(res, goodsReceivedNotes, { total: goodsReceivedNotes.length });
 });
 
 app.post('/api/v1/inventory/purchases', (req, res) => {
+  const actor = checkPreviewPermission(
+    res,
+    ['purchase_orders:manage', 'purchase_orders:*', 'inventory:*'],
+    'Missing purchase_orders:manage permission'
+  );
+  if (!actor) return;
   const schema = z.object({
     supplierId: z.string(),
     expectedDeliveryDate: z.string(),
@@ -8381,7 +8956,6 @@ app.post('/api/v1/inventory/purchases', (req, res) => {
     };
   });
 
-  const actor = getRequestAuthUser() || currentUser;
   const poNumber = `PO-2026-${(80 + purchaseOrders.length + 1).toString().padStart(3, '0')}`;
   const newPO: PurchaseOrder = {
     id: `po-${Date.now()}`,
@@ -8417,6 +8991,12 @@ app.post('/api/v1/inventory/purchases', (req, res) => {
 });
 
 app.post('/api/v1/inventory/purchases/:id/payments', checkIdempotency, (req, res) => {
+  const actor = checkPreviewPermission(
+    res,
+    ['purchase_orders:manage', 'purchase_orders:*', 'inventory:*'],
+    'Missing purchase_orders:manage permission'
+  );
+  if (!actor) return;
   const schema = z.object({
     amountBDT: z.number().positive(),
     method: z.enum(['cash', 'card', 'bkash', 'nagad', 'bank_transfer']).default('bank_transfer'),
@@ -8452,7 +9032,6 @@ app.post('/api/v1/inventory/purchases/:id/payments', checkIdempotency, (req, res
   po.paymentStatus = po.dueBDT <= 0.01 ? 'paid' : po.paidBDT > 0 ? 'partial' : 'unpaid';
   supplier.balanceDueBDT = Math.max(0, Number((supplier.balanceDueBDT - amount).toFixed(2)));
 
-  const actor = getRequestAuthUser() || currentUser;
   const branch = resolvePrototypeBranch(d.branchId || actor.branchId);
   const paidDate = d.paidDate || new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dhaka' }).format(new Date());
   const payNum = `SPAY-${new Date().getFullYear()}-${String(supplierPayments.length + 101).padStart(4, '0')}`;
@@ -8497,6 +9076,12 @@ app.post('/api/v1/inventory/purchases/:id/payments', checkIdempotency, (req, res
 });
 
 app.post('/api/v1/inventory/purchases/:id/return', checkIdempotency, (req, res) => {
+  const actor = checkPreviewPermission(
+    res,
+    ['purchase_orders:manage', 'purchase_orders:*', 'inventory:*'],
+    'Missing purchase_orders:manage permission'
+  );
+  if (!actor) return;
   const schema = z.object({
     reason: z.string().min(3),
     items: z
@@ -8517,7 +9102,6 @@ app.post('/api/v1/inventory/purchases/:id/return', checkIdempotency, (req, res) 
     return sendError(res, 404, 'NOT_FOUND', 'Purchase order not found');
   }
 
-  const actor = getRequestAuthUser() || currentUser;
   const returnLines: PurchaseReturn['items'] = [];
   let totalReturn = 0;
 
@@ -8597,6 +9181,12 @@ app.post('/api/v1/inventory/purchases/:id/return', checkIdempotency, (req, res) 
 
 // Receive GRN
 app.post('/api/v1/inventory/purchases/:id/receive', (req, res) => {
+  const actor = checkPreviewPermission(
+    res,
+    ['purchase_orders:manage', 'purchase_orders:*', 'inventory:*'],
+    'Missing purchase_orders:manage permission'
+  );
+  if (!actor) return;
   const po = purchaseOrders.find((p) => p.id === req.params.id);
   if (!po) {
     return sendError(res, 404, 'NOT_FOUND', 'Purchase order not found');
@@ -8621,7 +9211,6 @@ app.post('/api/v1/inventory/purchases/:id/receive', (req, res) => {
     return sendError(res, 400, 'VALIDATION_ERROR', 'Invalid GRN payload', parsed.error.format());
   }
 
-  const actor = getRequestAuthUser() || currentUser;
   let totalReceivedCost = 0;
   const grnItems: any[] = [];
 
@@ -8723,10 +9312,6 @@ app.post('/api/v1/inventory/purchases/:id/receive', (req, res) => {
 // -------------------------------------------------------------
 // Endpoints: Standalone Clinic Store (Preview Fallback)
 // -------------------------------------------------------------
-
-function getActorPermissions(user: User): string[] {
-  return resolvePreviewPermissionsSync(user);
-}
 
 function requirePreviewStorePermission(codes: string[]) {
   return (req: Request, res: Response, next: NextFunction) => {
@@ -9478,14 +10063,39 @@ app.get(
 // Endpoints: Referrals and Commission Management (Prompt 19)
 // -------------------------------------------------------------
 
-app.use('/api/v1/referrals', referralsRouter as unknown as express.RequestHandler);
-app.use('/api/v1/commissions', commissionsRouter as unknown as express.RequestHandler);
+function previewReferralsBridge(req: Request, _res: Response, next: NextFunction) {
+  if (!isPostgresConfigured() && !String(req.headers.cookie || '').includes('suoxi_staff_sid=')) {
+    const actor = getRequestAuthUser() || currentUser;
+    if (actor) {
+      const granted = getActorPermissions(actor);
+      (req as any)[PREVIEW_AUTH_BRIDGE_SYMBOL] = true;
+      (req as any).accessContext = {
+        userId: actor.id,
+        roles: [actor.role],
+        effectivePermissions: new Set<string>(granted),
+        user: {
+          id: actor.id,
+          fullName: actor.name,
+          branchId: actor.branchId,
+        },
+        hasPermission: (code: string) => hasPermissionCode(granted, code),
+      };
+    }
+  }
+  return next();
+}
+
+app.use('/api/v1/referrals', previewReferralsBridge, referralsRouter as unknown as express.RequestHandler);
+app.use('/api/v1/commissions', previewReferralsBridge, commissionsRouter as unknown as express.RequestHandler);
 
 // -------------------------------------------------------------
 // Endpoints: Audit Events (Rule 7)
 // -------------------------------------------------------------
 
 app.get('/api/v1/audit-events', (_req, res) => {
+  if (!checkPreviewPermission(res, ['audit:read', 'audit:*'], 'Missing audit:read permission')) {
+    return;
+  }
   return sendSuccess(res, auditEvents);
 });
 
@@ -9564,6 +10174,17 @@ let smsTemplates: SmsTemplate[] = [
     content: 'প্রিয় {{patient_name}}, সুঅক্সি ক্লিনিকে হাইড্রোফেসিয়াল ও লেজার সেশনে পাচ্ছেন ২০% ছাড়! অ্যাপয়েন্টমেন্ট বুকিং করতে কল করুন +৮৮০১৭১১২২৩৩৪৪ অথবা ভিজিট করুন suoxiclinic.com',
     variables: ['{{patient_name}}'],
     isDefault: false,
+    updatedAt: new Date().toISOString(),
+  },
+  {
+    id: 'tmpl-sms-login-otp',
+    name: 'Staff 2FA Login OTP',
+    category: 'security',
+    type: 'text',
+    label: 'transactional',
+    content: '{{clinic_name}} Login OTP: {{otp_code}}. Valid for {{expires_in_minutes}} minutes. Do not share.',
+    variables: ['{{clinic_name}}', '{{otp_code}}', '{{expires_in_minutes}}', '{{staff_name}}'],
+    isDefault: true,
     updatedAt: new Date().toISOString(),
   },
 ];
@@ -9871,15 +10492,42 @@ const MRAM_ERROR_CODES: Record<string, { title: string; desc: string; fix: strin
 
 // SMS Gateway Endpoints (msg.mram.com.bd — preview fallback masks secrets)
 app.get('/api/v1/integration/sms/config', (_req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      ['notifications:manage', 'notifications:*', 'settings:read', 'settings:update', 'settings:*'],
+      'Missing notifications:manage permission'
+    )
+  ) {
+    return;
+  }
   return sendSuccess(res, { ...smsGatewayConfig, apiKey: maskSecret(smsGatewayConfig.apiKey) });
 });
 
 app.get('/api/v1/integration/sms/server-ip', async (_req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      ['notifications:manage', 'notifications:*', 'settings:read', 'settings:update', 'settings:*'],
+      'Missing notifications:manage permission'
+    )
+  ) {
+    return;
+  }
   const ip = await getServerOutgoingIp();
   return sendSuccess(res, { serverIp: ip });
 });
 
 app.put('/api/v1/integration/sms/config', (req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      ['notifications:manage', 'notifications:*', 'settings:update', 'settings:*'],
+      'Missing notifications:manage permission'
+    )
+  ) {
+    return;
+  }
   const nextBody = { ...(req.body || {}) };
   if (typeof nextBody.apiKey === 'string' && (nextBody.apiKey.includes('••••') || nextBody.apiKey === '')) {
     nextBody.apiKey = smsGatewayConfig.apiKey;
@@ -9897,6 +10545,15 @@ app.put('/api/v1/integration/sms/config', (req, res) => {
 });
 
 app.get('/api/v1/integration/sms/balance', async (_req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      ['notifications:read', 'notifications:send', 'notifications:manage', 'notifications:*', 'call_center:read', 'call_center:update', 'call_center:*'],
+      'Missing notifications:read permission'
+    )
+  ) {
+    return;
+  }
   // If user provided a real msg.mram.com.bd API key, attempt real lookup, or return current balance
   try {
     if (hasLiveMramApiKey(smsGatewayConfig.apiKey)) {
@@ -10125,6 +10782,15 @@ async function dispatchPreviewSms(input: {
 }
 
 app.post('/api/v1/integration/sms/send', async (req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      ['notifications:send', 'notifications:manage', 'notifications:*', 'call_center:update', 'call_center:*'],
+      'Missing notifications:send permission'
+    )
+  ) {
+    return;
+  }
   const {
     recipientPhone,
     messageContent,
@@ -10174,22 +10840,57 @@ app.post('/api/v1/integration/sms/send', async (req, res) => {
 });
 
 app.get('/api/v1/integration/sms/logs', (_req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      ['notifications:read', 'notifications:send', 'notifications:manage', 'notifications:*', 'call_center:read', 'call_center:update', 'call_center:*'],
+      'Missing notifications:read permission'
+    )
+  ) {
+    return;
+  }
   return sendSuccess(res, smsLogs);
 });
 
 app.get('/api/v1/integration/sms/templates', (_req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      ['notifications:read', 'notifications:send', 'notifications:manage', 'notifications:*', 'call_center:read', 'call_center:update', 'call_center:*'],
+      'Missing notifications:read permission'
+    )
+  ) {
+    return;
+  }
   return sendSuccess(res, smsTemplates);
 });
 
 app.put('/api/v1/integration/sms/templates/:id', (req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      ['notifications:manage', 'notifications:*', 'settings:update', 'settings:*'],
+      'Missing notifications:manage permission'
+    )
+  ) {
+    return;
+  }
   const tmpl = smsTemplates.find((t) => t.id === req.params.id);
   if (!tmpl) return sendError(res, 404, 'NOT_FOUND', 'Template not found');
 
   const body = req.body || {};
   const nextName = body.name !== undefined ? String(body.name).trim() : tmpl.name;
   const nextContent = body.content !== undefined ? String(body.content).trim() : tmpl.content;
+  const nextCategory = body.category ?? tmpl.category;
+  const allowedCategories = ['appointment', 'billing', 'clinical', 'security', 'promotional', 'general'];
+  if (!allowedCategories.includes(nextCategory)) {
+    return sendError(res, 400, 'SMS_TEMPLATE_VALIDATION_FAILED', 'Invalid SMS template category');
+  }
   if (!nextName || !nextContent) {
     return sendError(res, 400, 'SMS_TEMPLATE_VALIDATION_FAILED', 'Template name and message content are required');
+  }
+  if (nextCategory === 'security' && !hasOtpPlaceholder(nextContent)) {
+    return sendError(res, 400, 'SMS_TEMPLATE_VALIDATION_FAILED', 'Security / Login OTP templates must include the {{otp_code}} placeholder.');
   }
 
   const extractedVars = Array.from(
@@ -10197,7 +10898,7 @@ app.put('/api/v1/integration/sms/templates/:id', (req, res) => {
   );
 
   tmpl.name = nextName;
-  tmpl.category = body.category ?? tmpl.category;
+  tmpl.category = nextCategory;
   tmpl.type = body.type ?? tmpl.type;
   tmpl.label = body.label ?? tmpl.label;
   tmpl.content = nextContent;
@@ -10213,11 +10914,28 @@ app.put('/api/v1/integration/sms/templates/:id', (req, res) => {
 });
 
 app.post('/api/v1/integration/sms/templates', (req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      ['notifications:manage', 'notifications:*', 'settings:update', 'settings:*'],
+      'Missing notifications:manage permission'
+    )
+  ) {
+    return;
+  }
   const body = req.body || {};
   const name = String(body.name || '').trim();
   const content = String(body.content || '').trim();
+  const category = body.category || 'general';
+  const allowedCategories = ['appointment', 'billing', 'clinical', 'security', 'promotional', 'general'];
+  if (!allowedCategories.includes(category)) {
+    return sendError(res, 400, 'SMS_TEMPLATE_VALIDATION_FAILED', 'Invalid SMS template category');
+  }
   if (!name || !content) {
     return sendError(res, 400, 'SMS_TEMPLATE_VALIDATION_FAILED', 'Template name and message content are required');
+  }
+  if (category === 'security' && !hasOtpPlaceholder(content)) {
+    return sendError(res, 400, 'SMS_TEMPLATE_VALIDATION_FAILED', 'Security / Login OTP templates must include the {{otp_code}} placeholder.');
   }
 
   const extractedVars = Array.from(
@@ -10227,7 +10945,7 @@ app.post('/api/v1/integration/sms/templates', (req, res) => {
   const newTmpl: SmsTemplate = {
     id: `tmpl-sms-${Date.now()}`,
     name,
-    category: body.category || 'general',
+    category,
     type: body.type || 'text',
     label: body.label || 'transactional',
     content,
@@ -10241,6 +10959,15 @@ app.post('/api/v1/integration/sms/templates', (req, res) => {
 });
 
 app.delete('/api/v1/integration/sms/templates/:id', (req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      ['notifications:manage', 'notifications:*', 'settings:update', 'settings:*'],
+      'Missing notifications:manage permission'
+    )
+  ) {
+    return;
+  }
   const idx = smsTemplates.findIndex((t) => t.id === req.params.id);
   if (idx === -1) return sendError(res, 404, 'NOT_FOUND', 'Template not found');
 
@@ -10251,10 +10978,28 @@ app.delete('/api/v1/integration/sms/templates/:id', (req, res) => {
 
 // Email Gateway Endpoints (cPanel SMTP — preview fallback masks secrets)
 app.get('/api/v1/integration/email/config', (_req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      ['notifications:manage', 'notifications:*', 'settings:read', 'settings:update', 'settings:*'],
+      'Missing notifications:manage permission'
+    )
+  ) {
+    return;
+  }
   return sendSuccess(res, { ...emailGatewayConfig, smtpPass: maskSecret(emailGatewayConfig.smtpPass) });
 });
 
 app.put('/api/v1/integration/email/config', (req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      ['notifications:manage', 'notifications:*', 'settings:update', 'settings:*'],
+      'Missing notifications:manage permission'
+    )
+  ) {
+    return;
+  }
   const nextBody = { ...(req.body || {}) };
   if (typeof nextBody.smtpPass === 'string' && (nextBody.smtpPass.includes('••••') || nextBody.smtpPass === '')) {
     nextBody.smtpPass = emailGatewayConfig.smtpPass;
@@ -10268,6 +11013,15 @@ app.put('/api/v1/integration/email/config', (req, res) => {
 });
 
 app.post('/api/v1/integration/email/send-test', (req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      ['notifications:manage', 'notifications:*', 'settings:update', 'settings:*'],
+      'Missing notifications:manage permission'
+    )
+  ) {
+    return;
+  }
   const { recipientEmail, subject = 'Test Verification Email from SUOXI Clinic', content } = req.body;
 
   if (!recipientEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipientEmail)) {
@@ -10312,14 +11066,41 @@ app.post('/api/v1/integration/email/send-test', (req, res) => {
 });
 
 app.get('/api/v1/integration/email/logs', (_req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      ['notifications:read', 'notifications:manage', 'notifications:*', 'settings:read', 'settings:update', 'settings:*'],
+      'Missing notifications:manage permission'
+    )
+  ) {
+    return;
+  }
   return sendSuccess(res, emailLogs);
 });
 
 app.get('/api/v1/integration/email/templates', (_req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      ['notifications:read', 'notifications:manage', 'notifications:*', 'settings:read', 'settings:update', 'settings:*'],
+      'Missing notifications:manage permission'
+    )
+  ) {
+    return;
+  }
   return sendSuccess(res, emailTemplates);
 });
 
 app.put('/api/v1/integration/email/templates/:id', (req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      ['notifications:manage', 'notifications:*', 'settings:update', 'settings:*'],
+      'Missing notifications:manage permission'
+    )
+  ) {
+    return;
+  }
   const tmpl = emailTemplates.find((t) => t.id === req.params.id);
   if (!tmpl) return sendError(res, 404, 'NOT_FOUND', 'Email template not found');
 
@@ -10336,15 +11117,30 @@ app.use('/api/v1/portal/auth', portalAuthRouter as unknown as express.RequestHan
 app.use('/portal', portalApiRouter as unknown as express.RequestHandler);
 app.use('/api/v1/portal', portalApiRouter as unknown as express.RequestHandler);
 
-// Staff-side portal management endpoints (portal.manage)
+// Staff-side portal management endpoints (portal_accounts.*)
 app.get('/api/v1/patients/:id/portal-account', async (req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      ['portal_accounts:read', 'portal_accounts:create', 'portal_accounts:*', 'notifications:manage', 'notifications:*'],
+      'Missing portal_accounts:read permission'
+    )
+  ) {
+    return;
+  }
   const account = await portalService.getAccountByPatientId(req.params.id);
   return sendSuccess(res, account);
 });
 
 app.post('/api/v1/patients/:id/portal-account', async (req, res) => {
+  const actor = checkPreviewPermission(
+    res,
+    ['portal_accounts:create', 'portal_accounts:*', 'notifications:manage', 'notifications:*'],
+    'Missing portal_accounts:create permission'
+  );
+  if (!actor) return;
   try {
-    const result = await portalService.createPortalAccount(req.params.id, req.body?.loginIdentifier, { id: currentUser.id });
+    const result = await portalService.createPortalAccount(req.params.id, req.body?.loginIdentifier, { id: actor.id });
     return sendSuccess(res, result, {}, 201);
   } catch (err: any) {
     return sendError(res, err.statusCode || 400, err.code || 'BAD_REQUEST', err.message);
@@ -10352,10 +11148,16 @@ app.post('/api/v1/patients/:id/portal-account', async (req, res) => {
 });
 
 app.post('/api/v1/patients/:id/portal-account/send-link', async (req, res) => {
+  const actor = checkPreviewPermission(
+    res,
+    ['portal_accounts:create', 'portal_accounts:*', 'notifications:manage', 'notifications:*'],
+    'Missing portal_accounts:create permission'
+  );
+  if (!actor) return;
   try {
     const channel = req.body?.channel === 'email' ? 'email' : 'sms';
     const tokenType = req.body?.tokenType === 'reset' ? 'reset' : 'setup';
-    const result = await portalService.generateSetupOrResetLink(req.params.id, tokenType, channel, { id: currentUser.id });
+    const result = await portalService.generateSetupOrResetLink(req.params.id, tokenType, channel, { id: actor.id });
     return sendSuccess(res, result);
   } catch (err: any) {
     return sendError(res, err.statusCode || 400, err.code || 'BAD_REQUEST', err.message);
@@ -10363,8 +11165,14 @@ app.post('/api/v1/patients/:id/portal-account/send-link', async (req, res) => {
 });
 
 app.post('/api/v1/patients/:id/portal-account/deactivate', async (req, res) => {
+  const actor = checkPreviewPermission(
+    res,
+    ['portal_accounts:create', 'portal_accounts:*', 'notifications:manage', 'notifications:*'],
+    'Missing portal_accounts:create permission'
+  );
+  if (!actor) return;
   try {
-    await portalService.deactivateAccount(req.params.id, { id: currentUser.id });
+    await portalService.deactivateAccount(req.params.id, { id: actor.id });
     return sendSuccess(res, { success: true, message: 'Portal account deactivated' });
   } catch (err: any) {
     return sendError(res, err.statusCode || 400, err.code || 'BAD_REQUEST', err.message);
@@ -10375,8 +11183,43 @@ app.post('/api/v1/patients/:id/portal-account/deactivate', async (req, res) => {
 // Endpoints: User Management & Access Control (RBAC)
 // -------------------------------------------------------------
 
-// 1. List users with filtering
+// 1. List users with filtering (full directory for users:read|create|update|roles|*, or masked clinician dropdown for operational modules)
 app.get('/api/v1/users', (req, res) => {
+  const actor = getRequestAuthUser() || currentUser;
+  if (!actor) return sendError(res, 401, 'AUTH_REQUIRED', 'Authentication required');
+  const canViewFullUsers = actorHasAnyPerm(actor, [
+    'users:read',
+    'users:create',
+    'users:update',
+    'users:roles',
+    'users:*',
+  ]);
+  const canLookupStaffDropdown =
+    canViewFullUsers ||
+    actorHasAnyPerm(actor, [
+      'appointments:read',
+      'appointments:create',
+      'appointments:update',
+      'appointments:*',
+      'patients:read',
+      'packages:read',
+      'packages:create',
+      'sessions:create',
+      'sessions:update',
+      'sessions:*',
+      'store:read',
+      'store:request',
+      'store:manage',
+      'reports:read',
+      'settings:read',
+      'consultations:read',
+      'consultations:create',
+      'call_center:read',
+    ]);
+  if (!canLookupStaffDropdown) {
+    return sendError(res, 403, 'FORBIDDEN', 'Missing permission to list staff directory');
+  }
+
   const { branchId, role, status, search } = req.query as Record<string, string>;
   let list = [...staffUsers];
 
@@ -10396,18 +11239,34 @@ app.get('/api/v1/users', (req, res) => {
         u.name.toLowerCase().includes(q) ||
         (u.employeeId && u.employeeId.toLowerCase().includes(q)) ||
         (u.nameBn && u.nameBn.includes(q)) ||
-        u.email.toLowerCase().includes(q) ||
-        u.phone.includes(q) ||
+        (canViewFullUsers && u.email.toLowerCase().includes(q)) ||
+        (canViewFullUsers && u.phone.includes(q)) ||
         (u.specialization && u.specialization.toLowerCase().includes(q)) ||
         (u.bmdcRegNo && u.bmdcRegNo.toLowerCase().includes(q))
     );
   }
 
-  return sendSuccess(res, list, { total: list.length });
+  const payload = canViewFullUsers
+    ? list
+    : list.map((u) => ({
+        ...u,
+        email: '',
+        phone: '',
+      }));
+
+  return sendSuccess(res, payload, { total: payload.length });
 });
 
 // 2. Get user by ID
 app.get('/api/v1/users/:id', (req, res) => {
+  const actor = getRequestAuthUser() || currentUser;
+  if (!actor) return sendError(res, 401, 'AUTH_REQUIRED', 'Authentication required');
+  const canReadUser =
+    actor.id === req.params.id ||
+    actorHasAnyPerm(actor, ['users:read', 'users:create', 'users:update', 'users:roles', 'users:*']);
+  if (!canReadUser) {
+    return sendError(res, 403, 'FORBIDDEN', 'Missing users:read permission');
+  }
   const user = staffUsers.find((u) => u.id === req.params.id);
   if (!user) {
     return sendError(res, 404, 'NOT_FOUND', 'User not found');
@@ -10899,6 +11758,25 @@ app.delete('/api/v1/users-roles/:id', (req, res) => {
 
 // 8. Duty Rosters
 app.get('/api/v1/users-rosters', (req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      [
+        'users:read',
+        'users:create',
+        'users:update',
+        'users:*',
+        'appointments:read',
+        'sessions:create',
+        'sessions:update',
+        'sessions:*',
+        'reports:read',
+      ],
+      'Missing permission to view staff duty rosters'
+    )
+  ) {
+    return;
+  }
   const { branchId, date, role } = req.query as Record<string, string>;
   let list = [...staffRosters];
 
@@ -10916,6 +11794,9 @@ app.get('/api/v1/users-rosters', (req, res) => {
 });
 
 app.post('/api/v1/users-rosters', (req, res) => {
+  if (!checkPreviewPermission(res, ['users:update', 'users:*'], 'Missing users:update permission')) {
+    return;
+  }
   const { staffId, branchId, date, shift, roomNumber, notes, assignedDoctorName } = req.body || {};
   if (!staffId || !date || !shift) {
     return sendError(res, 400, 'BAD_REQUEST', 'Staff ID, date, and shift are required');
@@ -10991,6 +11872,9 @@ app.get('/api/v1/users-security-logs', (req, res) => {
 
 // 1. Branch Management CRUD
 app.post('/api/v1/branches', (req, res) => {
+  if (!checkPreviewPermission(res, ['settings:update', 'settings:*'], 'Missing settings:update permission')) {
+    return;
+  }
   const { id, name, nameBn, code, address, city, phone, email, managerName, managerPhone, operatingHours, isActive } =
     req.body || {};
   const trimmedName = typeof name === 'string' ? name.trim() : '';
@@ -11030,6 +11914,9 @@ app.post('/api/v1/branches', (req, res) => {
 });
 
 function handlePrototypeBranchUpdate(req: Request, res: Response) {
+  if (!checkPreviewPermission(res, ['settings:update', 'settings:*'], 'Missing settings:update permission')) {
+    return;
+  }
   const branch = branches.find((b) => b.id === req.params.id);
   if (!branch) {
     return sendError(res, 404, 'NOT_FOUND', 'Branch not found');
@@ -11075,6 +11962,9 @@ app.put('/api/v1/branches/:id', handlePrototypeBranchUpdate);
 app.patch('/api/v1/branches/:id', handlePrototypeBranchUpdate);
 
 app.post('/api/v1/branches/:id/activate', (req, res) => {
+  if (!checkPreviewPermission(res, ['settings:update', 'settings:*'], 'Missing settings:update permission')) {
+    return;
+  }
   const branch = branches.find((b) => b.id === req.params.id);
   if (!branch) return sendError(res, 404, 'NOT_FOUND', 'Branch not found');
   branch.isActive = true;
@@ -11084,6 +11974,9 @@ app.post('/api/v1/branches/:id/activate', (req, res) => {
 });
 
 app.post('/api/v1/branches/:id/deactivate', (req, res) => {
+  if (!checkPreviewPermission(res, ['settings:update', 'settings:*'], 'Missing settings:update permission')) {
+    return;
+  }
   const branch = branches.find((b) => b.id === req.params.id);
   if (!branch) return sendError(res, 404, 'NOT_FOUND', 'Branch not found');
   branch.isActive = false;
@@ -11093,6 +11986,9 @@ app.post('/api/v1/branches/:id/deactivate', (req, res) => {
 });
 
 app.patch('/api/v1/branches/:id/status', (req, res) => {
+  if (!checkPreviewPermission(res, ['settings:update', 'settings:*'], 'Missing settings:update permission')) {
+    return;
+  }
   const branch = branches.find((b) => b.id === req.params.id);
   if (!branch) return sendError(res, 404, 'NOT_FOUND', 'Branch not found');
   if (typeof req.body?.isActive !== 'boolean') {
@@ -11105,6 +12001,9 @@ app.patch('/api/v1/branches/:id/status', (req, res) => {
 });
 
 app.post('/api/v1/branches/:id/toggle-status', (req, res) => {
+  if (!checkPreviewPermission(res, ['settings:update', 'settings:*'], 'Missing settings:update permission')) {
+    return;
+  }
   const branch = branches.find((b) => b.id === req.params.id);
   if (!branch) {
     return sendError(res, 404, 'NOT_FOUND', 'Branch not found');
@@ -11119,10 +12018,16 @@ app.post('/api/v1/branches/:id/toggle-status', (req, res) => {
 
 // 2. General CRM & Clinic Settings
 app.get('/api/v1/settings/general', (_req, res) => {
+  if (!checkPreviewPermission(res, ['settings:read', 'settings:update', 'settings:*'], 'Missing settings:read permission')) {
+    return;
+  }
   return sendSuccess(res, generalSettings);
 });
 
 app.put('/api/v1/settings/general', (req, res) => {
+  if (!checkPreviewPermission(res, ['settings:update', 'settings:*'], 'Missing settings:update permission')) {
+    return;
+  }
   Object.assign(generalSettings, req.body);
   logAuditEvent('GENERAL_SETTINGS_UPDATED', 'settings', 'general', 'Updated clinic profile, tax/VAT, and financial formats');
   return sendSuccess(res, generalSettings);
@@ -11130,10 +12035,32 @@ app.put('/api/v1/settings/general', (req, res) => {
 
 // 3. Appointment Slot & Clinical Scheduling Settings
 app.get('/api/v1/settings/scheduling', (_req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      [
+        'settings:read',
+        'settings:update',
+        'settings:*',
+        'appointments:read',
+        'appointments:create',
+        'appointments:update',
+        'appointments:*',
+        'call_center:read',
+        'call_center:update',
+      ],
+      'Missing permission to read scheduling settings'
+    )
+  ) {
+    return;
+  }
   return sendSuccess(res, schedulingSettings);
 });
 
 app.put('/api/v1/settings/scheduling', (req, res) => {
+  if (!checkPreviewPermission(res, ['settings:update', 'settings:*'], 'Missing settings:update permission')) {
+    return;
+  }
   Object.assign(schedulingSettings, req.body);
   logAuditEvent('SCHEDULING_SETTINGS_UPDATED', 'settings', 'scheduling', 'Updated appointment slot duration and clinic buffer rules');
   return sendSuccess(res, schedulingSettings);
@@ -11150,6 +12077,9 @@ app.get('/api/v1/settings/policy-summary', (_req, res) => {
 });
 
 app.get('/api/v1/settings/system-health', async (_req, res) => {
+  if (!checkPreviewPermission(res, ['settings:read', 'settings:update', 'settings:*'], 'Missing settings:read permission')) {
+    return;
+  }
   const [redisHealth, outboundIp] = await Promise.all([
     checkRedisHealth(),
     getServerOutgoingIp().catch(() => 'Unavailable'),
@@ -11216,10 +12146,16 @@ app.get('/api/v1/settings/system-health', async (_req, res) => {
 
 // 4. Security & Authentication Settings
 app.get('/api/v1/settings/security', (_req, res) => {
+  if (!checkPreviewPermission(res, ['settings:read', 'settings:update', 'settings:*'], 'Missing settings:read permission')) {
+    return;
+  }
   return sendSuccess(res, securitySettings);
 });
 
 app.put('/api/v1/settings/security', (req, res) => {
+  if (!checkPreviewPermission(res, ['settings:update', 'settings:*'], 'Missing settings:update permission')) {
+    return;
+  }
   Object.assign(securitySettings, req.body);
   logAuditEvent('SECURITY_SETTINGS_UPDATED', 'settings', 'security', 'Updated 2FA enforcement, session timeout and cashier discount threshold');
   return sendSuccess(res, securitySettings);
@@ -11227,10 +12163,15 @@ app.put('/api/v1/settings/security', (req, res) => {
 
 // 5. Database Backup & Disaster Recovery
 app.get('/api/v1/settings/backups', (_req, res) => {
+  if (!checkPreviewPermission(res, ['settings:read', 'settings:update', 'settings:*'], 'Missing settings:read permission')) {
+    return;
+  }
   return sendSuccess(res, backupRecords, { total: backupRecords.length });
 });
 
 app.post('/api/v1/settings/backups/create', (req, res) => {
+  const actor = checkPreviewPermission(res, ['settings:update', 'settings:*'], 'Missing settings:update permission');
+  if (!actor) return;
   const backupType = req.body?.backupType || 'manual';
   const now = new Date();
   const dateStr = now.toISOString().replace(/[-:T.]/g, '').slice(0, 14);
@@ -11263,7 +12204,7 @@ app.post('/api/v1/settings/backups/create', (req, res) => {
     totalRecords: patients.length + appointments.length + invoices.length + staffUsers.length + masterPackages.length + inventoryItems.length,
     tablesIncluded: ['branches', 'users', 'patients', 'appointments', 'invoices', 'inventory_items', 'suppliers', 'treatment_packages', 'clinic_settings'],
     createdAt: now.toISOString(),
-    createdBy: `${currentUser.name} (${currentUser.role})`,
+    createdBy: `${actor.name} (${actor.role})`,
   };
 
   backupRecords.unshift(newBackup);
@@ -11273,6 +12214,9 @@ app.post('/api/v1/settings/backups/create', (req, res) => {
 });
 
 app.get('/api/v1/settings/backups/download/:id', (req, res) => {
+  if (!checkPreviewPermission(res, ['settings:read', 'settings:update', 'settings:*'], 'Missing settings:read permission')) {
+    return;
+  }
   const bkp = backupRecords.find((b) => b.id === req.params.id);
   if (!bkp) return sendError(res, 404, 'NOT_FOUND', 'Backup snapshot not found');
 
@@ -11339,6 +12283,9 @@ app.get('/api/v1/settings/backups/download/:id', (req, res) => {
 });
 
 app.post('/api/v1/settings/backups/restore/:id', (req, res) => {
+  if (!checkPreviewPermission(res, ['settings:update', 'settings:*'], 'Missing settings:update permission')) {
+    return;
+  }
   const bkp = backupRecords.find((b) => b.id === req.params.id);
   if (!bkp) return sendError(res, 404, 'NOT_FOUND', 'Backup snapshot not found');
 
@@ -11380,10 +12327,28 @@ app.post('/api/v1/settings/backups/restore/:id', (req, res) => {
 
 // 6. Live Active Sessions
 app.get('/api/v1/settings/sessions', (_req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      ['settings:read', 'settings:update', 'settings:*', 'users:security', 'users:roles', 'users:*'],
+      'Missing settings:read permission'
+    )
+  ) {
+    return;
+  }
   return sendSuccess(res, activeSessions, { total: activeSessions.length });
 });
 
 app.post('/api/v1/settings/sessions/revoke/:id', (req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      ['settings:update', 'settings:*', 'users:security', 'users:*'],
+      'Missing settings:update permission'
+    )
+  ) {
+    return;
+  }
   const idx = activeSessions.findIndex((s) => s.id === req.params.id);
   if (idx === -1) return sendError(res, 404, 'NOT_FOUND', 'Session not found');
 
@@ -11394,12 +12359,18 @@ app.post('/api/v1/settings/sessions/revoke/:id', (req, res) => {
 });
 
 app.post('/api/v1/settings/sessions/revoke-all', (req, res) => {
+  const actor = checkPreviewPermission(
+    res,
+    ['settings:update', 'settings:*', 'users:security', 'users:*'],
+    'Missing settings:update permission'
+  );
+  if (!actor) return;
   // Keep only current session
   const current = activeSessions.find((s) => s.isCurrentSession) || activeSessions[0];
   const count = activeSessions.length - 1;
   activeSessions = [current];
 
-  logAuditEvent('ALL_SESSIONS_REVOKED', 'security', currentUser.id, `Revoked ${count} other active terminal sessions across all branches`);
+  logAuditEvent('ALL_SESSIONS_REVOKED', 'security', actor.id, `Revoked ${count} other active terminal sessions across all branches`);
 
   return sendSuccess(res, { success: true, message: `Terminated ${count} concurrent sessions across all terminals` });
 });

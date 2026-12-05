@@ -8,7 +8,7 @@
  */
 
 import crypto from 'node:crypto';
-import type { SmsGatewayConfig, SmsLogRecord, User } from '../../src/types/index.ts';
+import type { SmsGatewayConfig, SmsLogRecord, SmsTemplate, User } from '../../src/types/index.ts';
 import { decryptSecret, encryptSecret, maskSecret } from '../config/securityConfig.ts';
 import { pgQuery } from '../db/pgPool.ts';
 import { pgLogAuditEvent, toIsoString, toNumber } from '../repositories/pgHelpers.ts';
@@ -256,6 +256,149 @@ export async function getPgSmsGatewayConfig(options?: { revealSecrets?: boolean 
     apiUrl: resolveSafeMramApiUrl(raw.apiUrl),
     apiKey: options?.revealSecrets ? decrypted : maskSecret(decrypted),
   };
+}
+
+export const DEFAULT_LOGIN_OTP_TEMPLATE_CONTENT =
+  '{{clinic_name}} Login OTP: {{otp_code}}. Valid for {{expires_in_minutes}} minutes. Do not share.';
+
+const OTP_PLACEHOLDER_REGEX = /\{\{\s*(?:otp_code|otp|otpCode|code)\s*\}\}/i;
+
+export function hasOtpPlaceholder(content: string): boolean {
+  return OTP_PLACEHOLDER_REGEX.test(String(content || ''));
+}
+
+function interpolateOtpTemplate(
+  rawTemplate: string,
+  values: { otpValue: string; expiresInMinutes: number; staffName: string; clinicName: string }
+): string {
+  const replaceMap: Record<string, string> = {
+    otp_code: values.otpValue,
+    otp: values.otpValue,
+    otpcode: values.otpValue,
+    code: values.otpValue,
+    expires_in_minutes: String(values.expiresInMinutes),
+    expiry_minutes: String(values.expiresInMinutes),
+    valid_minutes: String(values.expiresInMinutes),
+    expiresinminutes: String(values.expiresInMinutes),
+    expiry: String(values.expiresInMinutes),
+    staff_name: values.staffName,
+    staffname: values.staffName,
+    user_name: values.staffName,
+    username: values.staffName,
+    name: values.staffName,
+    clinic_name: values.clinicName,
+    clinicname: values.clinicName,
+  };
+
+  return rawTemplate.replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (match, key: string) => {
+    const normalized = key.toLowerCase();
+    return Object.prototype.hasOwnProperty.call(replaceMap, normalized)
+      ? replaceMap[normalized]
+      : match;
+  });
+}
+
+export function renderLoginOtpSms(
+  template: Partial<SmsTemplate> | null | undefined,
+  vars: {
+    otpCode: string;
+    expiresInMinutes: number;
+    staffName?: string;
+    clinicName?: string;
+  }
+): {
+  messageContent: string;
+  logMessageContent: string;
+  messageType: 'text' | 'unicode';
+  label: 'transactional' | 'promotional';
+  templateId: string;
+  templateName: string;
+} {
+  const rawContent =
+    typeof template?.content === 'string' && template.content.trim()
+      ? template.content.trim()
+      : DEFAULT_LOGIN_OTP_TEMPLATE_CONTENT;
+
+  const staffName = (vars.staffName || 'Staff Member').trim();
+  const clinicName = (vars.clinicName || 'SUOXI Clinic').trim();
+  const containsOtpToken = hasOtpPlaceholder(rawContent);
+
+  let messageContent = interpolateOtpTemplate(rawContent, {
+    otpValue: vars.otpCode,
+    expiresInMinutes: vars.expiresInMinutes,
+    staffName,
+    clinicName,
+  });
+  let logMessageContent = interpolateOtpTemplate(rawContent, {
+    otpValue: '******',
+    expiresInMinutes: vars.expiresInMinutes,
+    staffName,
+    clinicName,
+  });
+
+  if (!containsOtpToken) {
+    messageContent = `${messageContent} OTP: ${vars.otpCode}`.trim();
+    logMessageContent = `${logMessageContent} OTP: ******`.trim();
+  }
+
+  const hasNonAscii = /[^\x00-\x7F]/.test(messageContent);
+  const messageType: 'text' | 'unicode' =
+    template?.type === 'unicode' || hasNonAscii ? 'unicode' : 'text';
+  const label: 'transactional' | 'promotional' =
+    template?.label === 'promotional' ? 'promotional' : 'transactional';
+
+  return {
+    messageContent,
+    logMessageContent,
+    messageType,
+    label,
+    templateId: template?.id || 'tmpl-sms-login-otp',
+    templateName: template?.name || 'Staff 2FA Login OTP',
+  };
+}
+
+export async function getActivePgLoginOtpSmsTemplate(): Promise<SmsTemplate | null> {
+  try {
+    const res = await pgQuery<Record<string, unknown>>(
+      `
+      SELECT id, name, category, msg_type, label, content, variables, is_default, updated_at
+      FROM sms_templates
+      WHERE category = 'security'
+      ORDER BY updated_at DESC
+      LIMIT 1
+      `
+    );
+    if (res.rowCount === 0) return null;
+    const row = res.rows[0];
+    return {
+      id: String(row.id),
+      name: String(row.name),
+      category: 'security',
+      type: (row.msg_type as 'text' | 'unicode') || 'text',
+      label: (row.label as 'transactional' | 'promotional') || 'transactional',
+      content: String(row.content),
+      variables: Array.isArray(row.variables) ? (row.variables as string[]) : [],
+      isDefault: Boolean(row.is_default),
+      updatedAt: toIsoString(row.updated_at),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function getPgClinicNameForSms(): Promise<string> {
+  try {
+    const res = await pgQuery<{ value: { clinicName?: string } }>(
+      "SELECT value FROM clinic_settings WHERE setting_key = 'general' LIMIT 1"
+    );
+    const name = res.rows[0]?.value?.clinicName;
+    if (typeof name === 'string' && name.trim()) {
+      return name.trim();
+    }
+  } catch {
+    // ignore and use safe default
+  }
+  return 'SUOXI Clinic';
 }
 
 export async function updatePgSmsGatewayConfig(

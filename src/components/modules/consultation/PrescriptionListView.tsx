@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import { useApp } from '../../../context/AppContext.tsx';
 import { api } from '../../../api/client.ts';
+import { canAccessView, canCreateConsultation, canCreatePrescription } from '../../../utils/rbac.ts';
 import type { Prescription } from '../../../types/index.ts';
 import { formatDateDhaka } from '../../../utils/format.ts';
 import { TableSkeleton } from '../../common/Skeleton.tsx';
@@ -30,8 +31,11 @@ import { EmptyState } from '../../common/EmptyState.tsx';
 import { PrescriptionSheetTemplate } from '../doctor/PrescriptionSheetTemplate.tsx';
 
 export const PrescriptionListView: React.FC = () => {
-  const { language, addToast, setActivePrescriptionPrintId, navigate } = useApp();
+  const { currentUser, language, addToast, setActivePrescriptionPrintId, navigate } = useApp();
   const isBn = language === 'bn';
+  const canOpenDesk =
+    canAccessView(currentUser, 'consultation-desk') &&
+    (canCreateConsultation(currentUser) || canCreatePrescription(currentUser));
 
   const [prescriptions, setPrescriptions] = useState<Prescription[]>([]);
   const [isLoading, setIsLoading] = useState(true);
@@ -138,13 +142,15 @@ export const PrescriptionListView: React.FC = () => {
           </div>
         </div>
 
-        <button
-          onClick={() => navigate('/consultation/desk')}
-          className="inline-flex items-center gap-2 px-4 py-2.5 bg-[#0DA54F] hover:bg-[#0b8841] text-white rounded-xl text-xs font-semibold transition-all shadow-xs cursor-pointer self-start md:self-auto shrink-0"
-        >
-          <Stethoscope className="w-4 h-4" />
-          <span>{isBn ? 'নতুন প্রেসক্রিপশন তৈরি (ডেস্ক)' : 'Create Prescription (Desk)'}</span>
-        </button>
+        {canOpenDesk && (
+          <button
+            onClick={() => navigate('/consultation/desk')}
+            className="inline-flex items-center gap-2 px-4 py-2.5 bg-[#0DA54F] hover:bg-[#0b8841] text-white rounded-xl text-xs font-semibold transition-all shadow-xs cursor-pointer self-start md:self-auto shrink-0"
+          >
+            <Stethoscope className="w-4 h-4" />
+            <span>{isBn ? 'নতুন প্রেসক্রিপশন তৈরি (ডেস্ক)' : 'Create Prescription (Desk)'}</span>
+          </button>
+        )}
       </div>
 
       {/* Search & Filter Toolbar */}

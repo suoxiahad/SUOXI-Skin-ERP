@@ -18,6 +18,7 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import { z } from 'zod';
 import type { User } from '../../src/types/index.ts';
 import {
+  actorHasAnyPermission,
   canUserAccessBranch,
   requireAnyPermission,
   resolveAuthorizedBranchScope,
@@ -147,12 +148,103 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     ['rx_protocols:create', 'rx_protocols:*', 'consultations:create', 'consultations:*', 'settings:update', 'settings:*'],
     deps.getCurrentUser
   );
+  const inventoryReadGuard = requireAnyPermission(
+    [
+      'inventory:read',
+      'inventory:create',
+      'inventory:adjust',
+      'inventory:*',
+      'suppliers:manage',
+      'purchase_orders:manage',
+      'billing:read',
+      'billing:create',
+      'billing:*',
+      'consultations:read',
+      'consultations:create',
+      'consultations:*',
+      'prescriptions:read',
+      'prescriptions:create',
+      'prescriptions:*',
+      'rx_protocols:read',
+      'rx_protocols:create',
+      'rx_protocols:*',
+      'sessions:create',
+      'sessions:update',
+      'sessions:*',
+      'reports:read',
+    ],
+    deps.getCurrentUser
+  );
+  const inventoryAuditReadGuard = requireAnyPermission(
+    ['inventory:read', 'inventory:create', 'inventory:adjust', 'inventory:*', 'reports:read'],
+    deps.getCurrentUser
+  );
+  const suppliersReadGuard = requireAnyPermission(
+    ['suppliers:manage', 'suppliers:*', 'purchase_orders:manage', 'inventory:read', 'inventory:create', 'inventory:*'],
+    deps.getCurrentUser
+  );
+  const purchaseOrdersReadGuard = requireAnyPermission(
+    ['purchase_orders:manage', 'purchase_orders:*', 'inventory:read', 'inventory:create', 'inventory:*'],
+    deps.getCurrentUser
+  );
+  const callCenterReadGuard = requireAnyPermission(
+    ['call_center:read', 'call_center:update', 'call_center:*', 'appointments:read', 'appointments:create'],
+    deps.getCurrentUser
+  );
+  const callCenterWriteGuard = requireAnyPermission(['call_center:update', 'call_center:*'], deps.getCurrentUser);
+  const callCenterBookGuard = requireAnyPermission(
+    ['call_center:update', 'call_center:*', 'appointments:create', 'appointments:*'],
+    deps.getCurrentUser
+  );
+  const referralsReadGuard = requireAnyPermission(
+    ['referrals:read', 'referrals:create', 'referrals:update', 'referrals:payout', 'referrals:*', 'billing:read', 'billing:create', 'billing:*'],
+    deps.getCurrentUser
+  );
+  const referralsCreateGuard = requireAnyPermission(['referrals:create', 'referrals:update', 'referrals:*'], deps.getCurrentUser);
+  const referralsAssignGuard = requireAnyPermission(
+    ['referrals:create', 'referrals:update', 'referrals:*', 'billing:create', 'billing:*'],
+    deps.getCurrentUser
+  );
+  const referralsHistoryReadGuard = requireAnyPermission(
+    ['referrals:read', 'referrals:create', 'referrals:update', 'referrals:*', 'patients:read', 'patients:*'],
+    deps.getCurrentUser
+  );
+  const referralsOutboxGuard = requireAnyPermission(
+    ['referrals:update', 'referrals:payout', 'referrals:*', 'billing:create', 'billing:*'],
+    deps.getCurrentUser
+  );
+  const smsReadGuard = requireAnyPermission(
+    ['notifications:read', 'notifications:send', 'notifications:manage', 'notifications:*', 'call_center:read', 'call_center:update', 'call_center:*'],
+    deps.getCurrentUser
+  );
+  const smsSendGuard = requireAnyPermission(
+    ['notifications:send', 'notifications:manage', 'notifications:*', 'call_center:update', 'call_center:*'],
+    deps.getCurrentUser
+  );
+  const clinicalPresetsReadGuard = requireAnyPermission(
+    [
+      'rx_protocols:read',
+      'rx_protocols:create',
+      'rx_protocols:*',
+      'consultations:read',
+      'consultations:create',
+      'consultations:update',
+      'consultations:*',
+      'prescriptions:read',
+      'prescriptions:create',
+      'prescriptions:*',
+      'settings:read',
+      'settings:update',
+      'settings:*',
+    ],
+    deps.getCurrentUser
+  );
 
   // ===========================================================================
   // 1. INVENTORY, STOCK ADJUSTMENTS, SUPPLIERS, PURCHASE ORDERS & GRN
   // ===========================================================================
 
-  router.get('/api/v1/inventory', async (req, res) => {
+  router.get('/api/v1/inventory', inventoryReadGuard, async (req, res) => {
     try {
       const actor = deps.getCurrentUser();
       const scope = await resolveAuthorizedBranchScope(actor, req.query.branchId as string | undefined);
@@ -219,7 +311,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.get('/api/v1/inventory/adjustments', async (req, res) => {
+  router.get('/api/v1/inventory/adjustments', inventoryAuditReadGuard, async (req, res) => {
     try {
       const actor = deps.getCurrentUser();
       const scope = await resolveAuthorizedBranchScope(actor, req.query.branchId as string | undefined);
@@ -261,7 +353,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.get('/api/v1/inventory/suppliers', async (_req, res) => {
+  router.get('/api/v1/inventory/suppliers', suppliersReadGuard, async (_req, res) => {
     try {
       const list = await pgInventoryRepo.listSuppliers();
       return sendPgSuccess(res, list, { total: list.length });
@@ -342,7 +434,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.get('/api/v1/inventory/supplier-payments', async (req, res) => {
+  router.get('/api/v1/inventory/supplier-payments', suppliersReadGuard, async (req, res) => {
     try {
       const supplierId = req.query.supplierId ? String(req.query.supplierId) : undefined;
       const list = await pgInventoryRepo.listSupplierPayments(supplierId);
@@ -390,7 +482,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   );
 
-  router.get('/api/v1/inventory/purchases', async (_req, res) => {
+  router.get('/api/v1/inventory/purchases', purchaseOrdersReadGuard, async (_req, res) => {
     try {
       const list = await pgInventoryRepo.listPurchaseOrders();
       return sendPgSuccess(res, list, { total: list.length });
@@ -546,7 +638,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.get('/api/v1/inventory/grns', async (_req, res) => {
+  router.get('/api/v1/inventory/grns', purchaseOrdersReadGuard, async (_req, res) => {
     try {
       const list = await pgInventoryRepo.listGoodsReceivedNotes();
       return sendPgSuccess(res, list, { total: list.length });
@@ -576,7 +668,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
   // 2. CALL CENTER "TOMORROW'S SESSIONS" WORKBENCH
   // ===========================================================================
 
-  router.get('/api/v1/call-center/tomorrow-calls', async (_req, res) => {
+  router.get('/api/v1/call-center/tomorrow-calls', callCenterReadGuard, async (_req, res) => {
     try {
       const [list, sec] = await Promise.all([
         pgCallCenterReferralsRepo.listTomorrowCalls(),
@@ -591,7 +683,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.patch('/api/v1/call-center/calls/:id', async (req, res) => {
+  router.patch('/api/v1/call-center/calls/:id', callCenterWriteGuard, async (req, res) => {
     const schema = z.object({
       callStatus: z
         .enum([
@@ -643,7 +735,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
 
   router.post(
     '/api/v1/call-center/calls/:id/book-appointment',
-    requireAnyPermission(['call_center:update', 'appointments:create']),
+    callCenterBookGuard,
     async (req, res) => {
       const schema = z.object({
         appointmentDate: z.string().min(8).optional(),
@@ -684,7 +776,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
   // 3. REFERRALS & COMMISSION MANAGEMENT
   // ===========================================================================
 
-  router.get('/api/v1/referrals', async (req, res) => {
+  router.get('/api/v1/referrals', referralsReadGuard, async (req, res) => {
     try {
       const page = req.query.page ? parseInt(req.query.page as string, 10) : 1;
       const limit = req.query.limit ? parseInt(req.query.limit as string, 10) : 20;
@@ -705,7 +797,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.post('/api/v1/referrals', async (req, res) => {
+  router.post('/api/v1/referrals', referralsCreateGuard, async (req, res) => {
     const parsed = createReferrerSchema.safeParse(req.body);
     if (!parsed.success) {
       return sendPgError(res, 400, 'VALIDATION_ERROR', 'Invalid referrer payload', parsed.error.format());
@@ -723,7 +815,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.post('/api/v1/referrals/patients/:patientId/assign', async (req, res) => {
+  router.post('/api/v1/referrals/patients/:patientId/assign', referralsAssignGuard, async (req, res) => {
     const parsed = assignPatientReferrerSchema.safeParse(req.body);
     if (!parsed.success) {
       return sendPgError(res, 400, 'VALIDATION_ERROR', 'Invalid referral attribution payload', parsed.error.format());
@@ -742,7 +834,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.get('/api/v1/referrals/patients/:patientId/history', async (req, res) => {
+  router.get('/api/v1/referrals/patients/:patientId/history', referralsHistoryReadGuard, async (req, res) => {
     try {
       const data = await pgCallCenterReferralsRepo.getPatientReferralHistory(param(req.params.patientId));
       return sendPgSuccess(res, data);
@@ -751,10 +843,12 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.get('/api/v1/referrals/:id/detail', async (req, res) => {
+  router.get('/api/v1/referrals/:id/detail', referralsReadGuard, async (req, res) => {
     try {
       const actor = deps.getCurrentUser();
-      const revealSecrets = actor.role === 'super_admin';
+      const revealSecrets =
+        actor.role === 'super_admin' ||
+        (await actorHasAnyPermission(actor, ['referrals:payout', 'referrals:*']));
       const detail = await pgCallCenterReferralsRepo.getReferrerDetail(param(req.params.id), revealSecrets);
       if (!detail) {
         return sendPgError(res, 404, 'NOT_FOUND', `Referrer '${param(req.params.id)}' not found`);
@@ -765,10 +859,12 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.get('/api/v1/referrals/:id', async (req, res) => {
+  router.get('/api/v1/referrals/:id', referralsReadGuard, async (req, res) => {
     try {
       const actor = deps.getCurrentUser();
-      const revealSecrets = actor.role === 'super_admin';
+      const revealSecrets =
+        actor.role === 'super_admin' ||
+        (await actorHasAnyPermission(actor, ['referrals:payout', 'referrals:*']));
       const ref = await pgCallCenterReferralsRepo.getReferrerById(param(req.params.id), revealSecrets);
       if (!ref) {
         return sendPgError(res, 404, 'NOT_FOUND', `Referrer '${param(req.params.id)}' not found`);
@@ -779,7 +875,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.patch('/api/v1/referrals/:id', async (req, res) => {
+  router.patch('/api/v1/referrals/:id', referralsManageGuard, async (req, res) => {
     const parsed = updateReferrerSchema.safeParse(req.body);
     if (!parsed.success) {
       return sendPgError(res, 400, 'VALIDATION_ERROR', 'Invalid referrer update payload', parsed.error.format());
@@ -801,7 +897,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.get('/api/v1/commissions', async (req, res) => {
+  router.get('/api/v1/commissions', referralsReadGuard, async (req, res) => {
     try {
       const list = await pgCallCenterReferralsRepo.listCommissions({
         referrerId: req.query.referrerId as string | undefined,
@@ -833,7 +929,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.get('/api/v1/commissions/rules', async (req, res) => {
+  router.get('/api/v1/commissions/rules', referralsReadGuard, async (req, res) => {
     try {
       const isActive = req.query.isActive !== undefined ? req.query.isActive === 'true' : undefined;
       const rules = await pgCallCenterReferralsRepo.listCommissionRules({
@@ -918,7 +1014,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.post('/api/v1/commissions/process-outbox', referralsManageGuard, async (_req, res) => {
+  router.post('/api/v1/commissions/process-outbox', referralsOutboxGuard, async (_req, res) => {
     try {
       const result = await pgCallCenterReferralsRepo.processCommissionOutbox();
       return sendPgSuccess(res, { ...result, mode: 'postgresql_outbox' });
@@ -967,7 +1063,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.get('/api/v1/integration/sms/balance', async (_req, res) => {
+  router.get('/api/v1/integration/sms/balance', smsReadGuard, async (_req, res) => {
     try {
       const bal = await pgOpsSettingsRepo.checkSmsBalance(deps.getCurrentUser());
       return sendPgSuccess(res, bal);
@@ -976,7 +1072,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.post('/api/v1/integration/sms/send', async (req, res) => {
+  router.post('/api/v1/integration/sms/send', smsSendGuard, async (req, res) => {
     const { recipientPhone, messageContent, messageType, label, senderId, recipientName, triggerEvent, callTaskId } = req.body || {};
     if (!messageContent || (!recipientPhone && !callTaskId)) {
       return sendPgError(res, 400, 'SMS_VALIDATION_FAILED', 'Recipient phone and message content are required');
@@ -1009,7 +1105,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.get('/api/v1/integration/sms/logs', async (_req, res) => {
+  router.get('/api/v1/integration/sms/logs', smsReadGuard, async (_req, res) => {
     try {
       const list = await pgOpsSettingsRepo.listSmsLogs();
       return sendPgSuccess(res, list, { total: list.length });
@@ -1018,7 +1114,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
-  router.get('/api/v1/integration/sms/templates', async (_req, res) => {
+  router.get('/api/v1/integration/sms/templates', smsReadGuard, async (_req, res) => {
     try {
       const list = await pgOpsSettingsRepo.listSmsTemplates();
       return sendPgSuccess(res, list, { total: list.length });
@@ -1029,7 +1125,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
 
   const smsTemplateCreateSchema = z.object({
     name: z.string().trim().min(2, 'Template name is required').max(120),
-    category: z.enum(['appointment', 'billing', 'clinical', 'promotional', 'general']).default('general'),
+    category: z.enum(['appointment', 'billing', 'clinical', 'security', 'promotional', 'general']).default('general'),
     type: z.enum(['text', 'unicode']).default('text'),
     label: z.enum(['transactional', 'promotional']).default('transactional'),
     content: z.string().trim().min(3, 'Message content is required').max(1500),
@@ -1261,7 +1357,7 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     adviceChips: z.array(z.string().trim().min(1).max(600)).optional(),
   });
 
-  router.get('/api/v1/clinical-presets', async (_req, res) => {
+  router.get('/api/v1/clinical-presets', clinicalPresetsReadGuard, async (_req, res) => {
     try {
       const data = await pgOpsSettingsRepo.getClinicalPresets();
       return sendPgSuccess(res, data);

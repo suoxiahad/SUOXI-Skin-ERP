@@ -151,6 +151,13 @@ export function hasPermissionCode(granted: string[], required: string): boolean 
   return false;
 }
 
+export async function actorHasAnyPermission(actor: User, permissionCodes: string[]): Promise<boolean> {
+  if (!actor) return false;
+  if (actor.role === 'super_admin') return true;
+  const granted = Array.from(await resolveEffectivePermissions(actor));
+  return permissionCodes.some((code) => hasPermissionCode(granted, code));
+}
+
 export async function resolveEffectivePermissions(user: User): Promise<Set<string>> {
   if (user.role === 'super_admin') {
     return new Set<string>(['*']);

@@ -35,6 +35,7 @@ import {
   DEFAULT_SMS_CONFIG,
   dispatchPgSms,
   getPgSmsGatewayConfig,
+  hasOtpPlaceholder,
   mapSmsLogRow,
   updatePgSmsGatewayConfig,
 } from '../services/smsDispatchService.ts';
@@ -462,8 +463,15 @@ export const pgOpsSettingsRepo = {
   async createSmsTemplate(input: Partial<SmsTemplate>): Promise<SmsTemplate> {
     const name = String(input.name || '').trim();
     const content = String(input.content || '').trim();
+    const category = input.category || 'general';
     if (!name || !content) {
       throw Object.assign(new Error('Template name and message content are required'), {
+        statusCode: 400,
+        code: 'SMS_TEMPLATE_VALIDATION_FAILED',
+      });
+    }
+    if (category === 'security' && !hasOtpPlaceholder(content)) {
+      throw Object.assign(new Error('Security / Login OTP templates must include the {{otp_code}} placeholder.'), {
         statusCode: 400,
         code: 'SMS_TEMPLATE_VALIDATION_FAILED',
       });
@@ -483,7 +491,7 @@ export const pgOpsSettingsRepo = {
       [
         id,
         name,
-        input.category || 'general',
+        category,
         input.type || 'text',
         input.label || 'transactional',
         content,
@@ -500,8 +508,15 @@ export const pgOpsSettingsRepo = {
 
     const nextName = patch.name !== undefined ? String(patch.name).trim() : cur.name;
     const nextContent = patch.content !== undefined ? String(patch.content).trim() : cur.content;
+    const nextCategory = patch.category ?? cur.category;
     if (!nextName || !nextContent) {
       throw Object.assign(new Error('Template name and message content cannot be empty'), {
+        statusCode: 400,
+        code: 'SMS_TEMPLATE_VALIDATION_FAILED',
+      });
+    }
+    if (nextCategory === 'security' && !hasOtpPlaceholder(nextContent)) {
+      throw Object.assign(new Error('Security / Login OTP templates must include the {{otp_code}} placeholder.'), {
         statusCode: 400,
         code: 'SMS_TEMPLATE_VALIDATION_FAILED',
       });

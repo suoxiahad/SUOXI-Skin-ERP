@@ -179,8 +179,10 @@ export function canAccessView(user: User | null | undefined, viewId: string): bo
 
     case 'sessions':
     case 'packages':
-    case 'package-list':
       return hasAnyPermission(user, ['packages:read', 'packages:create', 'packages:*', 'sessions:*']);
+
+    case 'package-list':
+      return hasAnyPermission(user, ['packages:read', 'packages:create', 'packages:*']);
 
     case 'patient-sessions':
       return hasAnyPermission(user, ['sessions:*', 'sessions:create', 'sessions:update', 'packages:deduct']);
@@ -280,16 +282,17 @@ export function canAccessView(user: User | null | undefined, viewId: string): bo
       return hasAnyPermission(user, ['users:read', 'users:create', 'users:update', 'users:roles', 'users:*']);
 
     case 'users-roles':
-      return hasAnyPermission(user, ['users:roles', 'users:read', 'users:update', 'users:*']);
+      return hasAnyPermission(user, ['users:roles', 'users:*']);
 
     case 'users-security':
-      return hasAnyPermission(user, ['users:security', 'users:roles', 'users:read', 'users:update', 'users:*']);
+      return hasAnyPermission(user, ['users:security', 'users:roles', 'users:*']);
 
     case 'users-doctors':
-      return hasAnyPermission(user, ['users:read', 'users:*', 'consultations:*']);
-
     case 'users-roster':
-      return hasAnyPermission(user, ['users:read', 'users:*', 'sessions:*']);
+      return hasAnyPermission(user, ['users:read', 'users:create', 'users:update', 'users:*']);
+
+    case 'audit':
+      return hasAnyPermission(user, ['audit:read', 'audit:*', 'settings:read', 'settings:*']);
 
     case 'settings-general':
     case 'settings-access-control':
@@ -297,8 +300,7 @@ export function canAccessView(user: User | null | undefined, viewId: string): bo
     case 'settings-scheduling':
     case 'settings-backup':
     case 'settings':
-    case 'audit':
-      return hasAnyPermission(user, ['settings:read', 'settings:update', 'settings:*', 'audit:read']);
+      return hasAnyPermission(user, ['settings:read', 'settings:update', 'settings:*']);
 
     case 'portal':
       return user.role === 'patient' || hasAnyPermission(user, ['portal_accounts:*', 'portal_accounts:read']);
@@ -436,3 +438,99 @@ export function canRequestClinicStore(user: User | null | undefined): boolean {
 export function canViewClinicStoreCosts(user: User | null | undefined): boolean {
   return hasAnyPermission(user, ['store:reports', 'store:manage', 'store:*']);
 }
+
+export function canCreateConsultation(user: User | null | undefined): boolean {
+  return hasAnyPermission(user, ['consultations:create', 'consultations:*']);
+}
+
+export function canUpdateConsultation(user: User | null | undefined): boolean {
+  return hasAnyPermission(user, ['consultations:update', 'consultations:create', 'consultations:*']);
+}
+
+export function canCreatePrescription(user: User | null | undefined): boolean {
+  return hasAnyPermission(user, ['prescriptions:create', 'prescriptions:*']);
+}
+
+export function canEditRxProtocols(user: User | null | undefined): boolean {
+  return hasAnyPermission(user, ['rx_protocols:create', 'rx_protocols:*']);
+}
+
+export function canManageClinicalPresets(user: User | null | undefined): boolean {
+  return hasAnyPermission(user, [
+    'rx_protocols:create',
+    'rx_protocols:*',
+    'consultations:create',
+    'consultations:*',
+    'settings:update',
+    'settings:*',
+  ]);
+}
+
+export function canManageCatalog(user: User | null | undefined): boolean {
+  return hasAnyPermission(user, ['catalog:create', 'catalog:*']);
+}
+
+export function canManageFollowUpRules(user: User | null | undefined): boolean {
+  return hasAnyPermission(user, ['catalog:create', 'catalog:*', 'rx_protocols:create', 'rx_protocols:*']);
+}
+
+export function canAuthorGuidance(user: User | null | undefined): boolean {
+  return hasAnyPermission(user, ['catalog:create', 'catalog:*', 'rx_protocols:create', 'rx_protocols:*']);
+}
+
+export function canApproveGuidance(user: User | null | undefined): boolean {
+  return hasAnyPermission(user, ['rx_protocols:create', 'rx_protocols:*', 'catalog:create', 'catalog:*']);
+}
+
+export function canManageMasterPackages(user: User | null | undefined): boolean {
+  return hasAnyPermission(user, ['packages:create', 'packages:*']);
+}
+
+export function canAssignPatientPackage(user: User | null | undefined): boolean {
+  return hasAnyPermission(user, ['packages:create', 'packages:*', 'billing:create', 'billing:*']);
+}
+
+export function canCollectPackagePayment(user: User | null | undefined): boolean {
+  return hasAnyPermission(user, [
+    'packages:payment',
+    'packages:*',
+    'payments:create',
+    'payments:*',
+    'billing:create',
+    'billing:*',
+  ]);
+}
+
+export function canDeductPackageSession(user: User | null | undefined): boolean {
+  return hasAnyPermission(user, ['packages:deduct', 'packages:*', 'sessions:create', 'sessions:update', 'sessions:*']);
+}
+
+export function canApproveUnlimitedDiscount(user: User | null | undefined): boolean {
+  const granted = getEffectivePermissions(user);
+  return (
+    granted.includes('*') ||
+    granted.includes('billing:discount_unlimited') ||
+    hasAnyPermission(user, ['refunds:approve', 'settings:update'])
+  );
+}
+
+export function canManageReferralRules(user: User | null | undefined): boolean {
+  return hasAnyPermission(user, ['referrals:update', 'referrals:*']);
+}
+
+export function canApproveCommissions(user: User | null | undefined): boolean {
+  return hasAnyPermission(user, ['referrals:update', 'referrals:payout', 'referrals:*']);
+}
+
+export function canCreateStaffUser(user: User | null | undefined): boolean {
+  return hasAnyPermission(user, ['users:create', 'users:*']);
+}
+
+export function canUpdateStaffUser(user: User | null | undefined): boolean {
+  return hasAnyPermission(user, ['users:update', 'users:*']);
+}
+
+export function canManageUserRoles(user: User | null | undefined): boolean {
+  return hasAnyPermission(user, ['users:roles', 'users:*']);
+}
+

@@ -447,9 +447,13 @@ export const AppointmentList: React.FC = () => {
       ) : filteredAppointments.length === 0 ? (
         <EmptyState
           title="No appointments found"
-          description="There are no appointments matching your active date or branch filter. Click Book Appointment to add one."
-          actionLabel="Book Appointment"
-          onAction={() => setIsQuickBookOpen(true)}
+          description={
+            allowBookAppointment
+              ? 'There are no appointments matching your active date or branch filter. Click Book Appointment to add one.'
+              : 'There are no appointments matching your active date or branch filter.'
+          }
+          actionLabel={allowBookAppointment ? 'Book Appointment' : undefined}
+          onAction={allowBookAppointment ? () => setIsQuickBookOpen(true) : undefined}
         />
       ) : (
         <div className="bg-white rounded-xl border border-slate-200 overflow-hidden shadow-xs w-full">

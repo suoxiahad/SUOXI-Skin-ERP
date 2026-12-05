@@ -54,6 +54,10 @@ import {
   canBookAppointment,
   canCreatePatient,
   canSearchPatients,
+  canManageCatalog,
+  canManageFollowUpRules,
+  canAuthorGuidance,
+  canApproveGuidance,
   getDefaultHomePathForUser,
 } from './utils/rbac.ts';
 import { CheckCircle, AlertCircle, Info, X, ShieldAlert } from 'lucide-react';
@@ -125,6 +129,8 @@ const AppContent: React.FC = () => {
       case 'treatments':
         return (
           <TreatmentsListView
+            canManageCatalog={canManageCatalog(currentUser)}
+            canManageFollowUpRules={canManageFollowUpRules(currentUser)}
             isAddTreatmentOpen={isAddTreatmentOpen}
             onCloseAddTreatment={() => {
               setIsAddTreatmentOpen(false);
@@ -139,7 +145,12 @@ const AppContent: React.FC = () => {
         );
       case 'guidance':
       case 'lifestyle':
-        return <GuidanceLibraryView />;
+        return (
+          <GuidanceLibraryView
+            canAuthorGuidance={canAuthorGuidance(currentUser)}
+            canApproveGuidance={canApproveGuidance(currentUser)}
+          />
+        );
       case 'consultation-desk':
       case 'doctor':
       case 'consultations':

@@ -72,6 +72,13 @@ import { LiveRxPreview } from './LiveRxPreview.tsx';
 import { PatientHistoryDrawer } from './PatientHistoryDrawer.tsx';
 import { PENDING_PROTOCOL_STORAGE_KEY } from './RxProtocolsView.tsx';
 import { ClinicalPresetsManager, type PresetSectionKey } from './ClinicalPresetsManager.tsx';
+import {
+  canCreateConsultation,
+  canUpdateConsultation,
+  canCreatePrescription,
+  canEditRxProtocols,
+  canManageClinicalPresets,
+} from '../../../utils/rbac.ts';
 
 const CUSTOM_PROTOCOLS_KEY = 'suoxi_custom_rx_protocols_v1';
 const GUIDE_DISMISSED_KEY = 'suoxi_desk_guide_dismissed_v1';
@@ -102,11 +109,12 @@ export const DoctorConsultationView: React.FC = () => {
     navigate,
   } = useApp();
 
-  const canManagePresets =
-    !currentUser ||
-    currentUser.role === 'doctor' ||
-    currentUser.role === 'super_admin' ||
-    currentUser.role === 'admin_manager';
+  const canManagePresets = canManageClinicalPresets(currentUser);
+  const allowSaveTemplate = canEditRxProtocols(currentUser);
+  const allowFinalizeConsultation =
+    canCreateConsultation(currentUser) ||
+    canUpdateConsultation(currentUser) ||
+    canCreatePrescription(currentUser);
 
   // Directory & Patient State
   const [patients, setPatients] = useState<Patient[]>([]);
@@ -3194,14 +3202,16 @@ export const DoctorConsultationView: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
-          <button
-            type="button"
-            onClick={() => setIsSaveTemplateOpen(true)}
-            className="px-3.5 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-          >
-            <Bookmark className="w-3.5 h-3.5" />
-            <span>Save as template</span>
-          </button>
+          {allowSaveTemplate && (
+            <button
+              type="button"
+              onClick={() => setIsSaveTemplateOpen(true)}
+              className="px-3.5 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Bookmark className="w-3.5 h-3.5" />
+              <span>Save as template</span>
+            </button>
+          )}
 
           {createdPrescription && (
             <button
@@ -3214,15 +3224,17 @@ export const DoctorConsultationView: React.FC = () => {
             </button>
           )}
 
-          <button
-            type="button"
-            onClick={handleFinalize}
-            disabled={isFinalizing}
-            className="px-5 py-2 rounded-xl bg-[#0DA54F] hover:bg-[#0a8740] disabled:opacity-60 text-white text-xs font-bold flex items-center gap-1.5 transition-all active:scale-[0.98] shadow-xs cursor-pointer whitespace-nowrap shrink-0"
-          >
-            <CheckCircle2 className="w-4 h-4" />
-            <span>{isFinalizing ? 'Finalizing...' : 'Finalize & save'}</span>
-          </button>
+          {allowFinalizeConsultation && (
+            <button
+              type="button"
+              onClick={handleFinalize}
+              disabled={isFinalizing}
+              className="px-5 py-2 rounded-xl bg-[#0DA54F] hover:bg-[#0a8740] disabled:opacity-60 text-white text-xs font-bold flex items-center gap-1.5 transition-all active:scale-[0.98] shadow-xs cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <CheckCircle2 className="w-4 h-4" />
+              <span>{isFinalizing ? 'Finalizing...' : 'Finalize & save'}</span>
+            </button>
+          )}
         </div>
       </div>
 

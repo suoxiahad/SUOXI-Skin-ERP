@@ -25,6 +25,7 @@ import {
 } from '../auth/productionAuth.ts';
 import { runWithAuthContext } from '../auth/requestContext.ts';
 import {
+  actorHasAnyPermission,
   canUserAccessBranch,
   hasPermissionCode,
   ROLE_DEFAULT_PERMISSIONS,
@@ -803,7 +804,17 @@ export function createPhase4PlatformRouter(deps: Phase4RouterDeps): express.Rout
       }
       if (
         isConfidential &&
-        !['super_admin', 'admin_manager', 'doctor', 'therapist'].includes(actor.role)
+        !(await actorHasAnyPermission(actor, [
+          'files:*',
+          'consultations:read',
+          'consultations:create',
+          'consultations:update',
+          'consultations:*',
+          'sessions:create',
+          'sessions:update',
+          'sessions:*',
+          'settings:update',
+        ]))
       ) {
         return sendPgError(res, 403, 'FORBIDDEN', 'Confidential medical attachment requires clinical authorization');
       }
@@ -832,7 +843,14 @@ export function createPhase4PlatformRouter(deps: Phase4RouterDeps): express.Rout
   // ===========================================================================
 
   router.get('/api/v1/dashboard/summary', async (req, res) => {
+    const actor = resolveActor(req);
+    if (!(await actorHasAnyPermission(actor, ['reports:read', 'reports:*', 'billing:read', 'billing:*']))) {
+      return sendPgError(res, 403, 'FORBIDDEN', 'Missing reports:read or billing:read permission');
+    }
     const branchId = (req.query.branchId as string) || 'all';
+    if (branchId !== 'all' && !(await canUserAccessBranch(actor, branchId))) {
+      return sendPgError(res, 403, 'FORBIDDEN', 'Cross-branch dashboard access denied');
+    }
     const cacheKey = `dashboard:summary:${branchId}`;
 
     try {
@@ -932,6 +950,10 @@ export function createPhase4PlatformRouter(deps: Phase4RouterDeps): express.Rout
   });
 
   router.get('/api/v1/analytics/sales-summary', async (req, res) => {
+    const actor = resolveActor(req);
+    if (!(await actorHasAnyPermission(actor, ['reports:read', 'reports:*', 'billing:read', 'billing:*']))) {
+      return sendPgError(res, 403, 'FORBIDDEN', 'Missing reports:read or billing:read permission');
+    }
     const days = Math.min(Math.max(parseInt(String(req.query.days || '30'), 10) || 30, 1), 365);
     const cacheKey = `analytics:sales:${days}d`;
 
@@ -997,7 +1019,19 @@ export function createPhase4PlatformRouter(deps: Phase4RouterDeps): express.Rout
   // 4. BACKGROUND QUEUE & INFRASTRUCTURE STATUS
   // ===========================================================================
 
-  router.get('/api/v1/system/queue-stats', async (_req, res) => {
+  router.get('/api/v1/system/queue-stats', async (req, res) => {
+    const actor = resolveActor(req);
+    if (
+      !(await actorHasAnyPermission(actor, [
+        'settings:read',
+        'settings:update',
+        'settings:*',
+        'notifications:manage',
+        'notifications:*',
+      ]))
+    ) {
+      return sendPgError(res, 403, 'FORBIDDEN', 'Missing settings:read or notifications:manage permission');
+    }
     try {
       const [queue, redis, storage] = await Promise.all([
         getQueueStats(),
@@ -1017,8 +1051,15 @@ export function createPhase4PlatformRouter(deps: Phase4RouterDeps): express.Rout
 
   router.post('/api/v1/system/jobs/enqueue', async (req, res) => {
     const actor = resolveActor(req);
-    if (actor.role !== 'super_admin' && actor.role !== 'admin_manager') {
-      return sendPgError(res, 403, 'FORBIDDEN', 'Only Super Admin or Branch Manager can enqueue background jobs');
+    if (
+      !(await actorHasAnyPermission(actor, [
+        'settings:update',
+        'settings:*',
+        'notifications:manage',
+        'notifications:*',
+      ]))
+    ) {
+      return sendPgError(res, 403, 'FORBIDDEN', 'Missing settings:update or notifications:manage permission');
     }
 
     const schema = z.object({

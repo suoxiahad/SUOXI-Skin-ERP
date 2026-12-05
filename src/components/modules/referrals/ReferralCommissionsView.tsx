@@ -37,6 +37,12 @@ import { AddReferrerModal } from './AddReferrerModal.tsx';
 import { ReferrerDetailModal } from './ReferrerDetailModal.tsx';
 import { CreatePayoutModal } from './CreatePayoutModal.tsx';
 import { CommissionRuleModal } from './CommissionRuleModal.tsx';
+import {
+  canManageReferrals,
+  canManageReferralRules,
+  canApproveCommissions,
+  hasAnyPermission,
+} from '../../../utils/rbac.ts';
 
 export const ReferralCommissionsView: React.FC = () => {
   const { addToast, language, currentUser, currentView, navigate } = useApp();
@@ -87,12 +93,10 @@ export const ReferralCommissionsView: React.FC = () => {
   const [commissionStatusFilter, setCommissionStatusFilter] = useState<string>('all');
   const [selectedCommissionIds, setSelectedCommissionIds] = useState<Set<string>>(new Set());
 
-  const canManageRules =
-    currentUser?.role === 'super_admin' || currentUser?.role === 'admin_manager';
-  const canApprove =
-    currentUser?.role === 'super_admin' ||
-    currentUser?.role === 'admin_manager' ||
-    currentUser?.role === 'cashier';
+  const allowManageReferrals = canManageReferrals(currentUser);
+  const canManageRules = canManageReferralRules(currentUser);
+  const canApprove = canApproveCommissions(currentUser);
+  const allowCreatePayout = hasAnyPermission(currentUser, ['referrals:payout', 'referrals:*']);
 
   const loadAllData = async () => {
     setIsLoading(true);
@@ -105,9 +109,9 @@ export const ReferralCommissionsView: React.FC = () => {
         }),
         api.commissions.list({
           status: commissionStatusFilter !== 'all' ? commissionStatusFilter : undefined,
-        }),
-        api.commissions.listRules(),
-        api.commissions.listPayouts(),
+        }).catch(() => []),
+        api.commissions.listRules().catch(() => []),
+        allowCreatePayout ? api.commissions.listPayouts().catch(() => []) : Promise.resolve([]),
       ]);
 
       setReferrers(refRes.data);
@@ -209,15 +213,17 @@ export const ReferralCommissionsView: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-2.5 self-start sm:self-auto flex-wrap">
-          <button
-            onClick={handleSyncOutbox}
-            disabled={isSyncingOutbox}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-700 bg-slate-50 border border-slate-200 hover:bg-slate-100 rounded-xl transition-all shadow-2xs cursor-pointer"
-            title="Process pending payment/refund domain events into commissions"
-          >
-            <RotateCcw className={`w-3.5 h-3.5 ${isSyncingOutbox ? 'animate-spin text-[#0DA54F]' : ''}`} />
-            <span>Sync Outbox</span>
-          </button>
+          {canApprove && (
+            <button
+              onClick={handleSyncOutbox}
+              disabled={isSyncingOutbox}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-700 bg-slate-50 border border-slate-200 hover:bg-slate-100 rounded-xl transition-all shadow-2xs cursor-pointer"
+              title="Process pending payment/refund domain events into commissions"
+            >
+              <RotateCcw className={`w-3.5 h-3.5 ${isSyncingOutbox ? 'animate-spin text-[#0DA54F]' : ''}`} />
+              <span>Sync Outbox</span>
+            </button>
+          )}
 
           <button
             onClick={loadAllData}
@@ -227,13 +233,15 @@ export const ReferralCommissionsView: React.FC = () => {
             <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin text-[#0DA54F]' : ''}`} />
           </button>
 
-          <button
-            onClick={() => setIsAddReferrerOpen(true)}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#0DA54F] hover:bg-[#0b8a42] rounded-xl transition-all shadow-xs cursor-pointer"
-          >
-            <Plus className="w-4 h-4" />
-            <span>Add Referrer</span>
-          </button>
+          {allowManageReferrals && (
+            <button
+              onClick={() => setIsAddReferrerOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#0DA54F] hover:bg-[#0b8a42] rounded-xl transition-all shadow-xs cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Add Referrer</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -451,8 +459,8 @@ export const ReferralCommissionsView: React.FC = () => {
                     ? 'আপনার সার্চ ফিল্টারে কোন তথ্য মেলেনি অথবা নতুন রেফারার নিবন্ধন করুন।'
                     : 'Register external doctors, clinic partners, or agents to start attribution.'
                 }
-                actionLabel={language === 'bn' ? 'রেফারার নিবন্ধন' : 'Register Referrer'}
-                onAction={() => setIsAddReferrerOpen(true)}
+                actionLabel={allowManageReferrals ? (language === 'bn' ? 'রেফারার নিবন্ধন' : 'Register Referrer') : undefined}
+                onAction={allowManageReferrals ? () => setIsAddReferrerOpen(true) : undefined}
               />
             ) : (
               <div className="overflow-x-auto">
@@ -540,7 +548,7 @@ export const ReferralCommissionsView: React.FC = () => {
                               {language === 'bn' ? 'বিস্তারিত' : 'Detail'}
                             </button>
 
-                            {ref.totalPendingAmount > 0 && (
+                            {ref.totalPendingAmount > 0 && allowCreatePayout && (
                               <button
                                 onClick={() => setSelectedPayoutReferrerId(ref.id)}
                                 className="px-2.5 py-1 text-xs font-semibold text-white bg-[#0DA54F] hover:bg-[#0b8a42] rounded-lg transition-colors shadow-2xs"

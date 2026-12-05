@@ -30,7 +30,7 @@ import {
 } from 'lucide-react';
 import { api } from '../../../api/client.ts';
 import { useApp } from '../../../context/AppContext.tsx';
-import { hasPermission } from '../../../utils/rbac.ts';
+import { hasAnyPermission } from '../../../utils/rbac.ts';
 import type { SmsGatewayConfig, SmsLogRecord, SmsTemplate } from '../../../types/index.ts';
 
 const TEMPLATE_VARIABLE_CHIPS = [
@@ -45,12 +45,35 @@ const TEMPLATE_VARIABLE_CHIPS = [
   '{{invoice_number}}',
 ] as const;
 
+const SECURITY_OTP_VARIABLE_CHIPS = [
+  '{{otp_code}}',
+  '{{expires_in_minutes}}',
+  '{{staff_name}}',
+  '{{clinic_name}}',
+] as const;
+
 export const SMSGatewayView: React.FC = () => {
   const { addToast, language, branches, activeBranchId, currentUser } = useApp();
   const isBn = language === 'bn';
-  const canManageTemplates = hasPermission(currentUser, 'notifications:*');
+  const canManageTemplates = hasAnyPermission(currentUser, [
+    'notifications:manage',
+    'notifications:*',
+    'settings:update',
+    'settings:*',
+  ]);
 
-  const [activeTab, setActiveTab] = useState<'settings' | 'send' | 'templates' | 'automation' | 'logs'>('settings');
+  const [activeTab, setActiveTab] = useState<'settings' | 'send' | 'templates' | 'automation' | 'logs'>(() => {
+    try {
+      const hint = window.sessionStorage.getItem('suoxi_sms_initial_tab');
+      if (hint === 'templates') {
+        window.sessionStorage.removeItem('suoxi_sms_initial_tab');
+        return 'templates';
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return 'settings';
+  });
 
   // Gateway Config state (loaded from PostgreSQL via /api/v1/integration/sms/config)
   const [config, setConfig] = useState<SmsGatewayConfig>({
@@ -354,6 +377,17 @@ export const SMSGatewayView: React.FC = () => {
       });
       return;
     }
+    if (
+      templateForm.category === 'security' &&
+      !/\{\{\s*(?:otp_code|otp|otpCode|code)\s*\}\}/i.test(trimmedContent)
+    ) {
+      addToast({
+        type: 'error',
+        title: 'Missing OTP Placeholder',
+        description: 'Security / Login OTP templates must include {{otp_code}} so staff receive their verification code.',
+      });
+      return;
+    }
 
     setIsSavingTemplate(true);
     try {
@@ -417,6 +451,29 @@ export const SMSGatewayView: React.FC = () => {
       });
     } finally {
       setIsDeletingTemplate(false);
+    }
+  };
+
+  const activeLoginOtpTemplateId =
+    [...templates]
+      .filter((t) => t.category === 'security')
+      .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())[0]?.id || null;
+
+  const handleActivateOtpTemplate = async (tmpl: SmsTemplate) => {
+    try {
+      const updated = await api.integration.sms.updateTemplate(tmpl.id, {});
+      setTemplates((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
+      addToast({
+        type: 'success',
+        title: isBn ? 'OTP টেমপ্লেট সক্রিয় হয়েছে' : 'Active Login OTP Template Updated',
+        description: `"${updated.name}" will now be used for Staff 2FA Login OTP messages.`,
+      });
+    } catch (err: any) {
+      addToast({
+        type: 'error',
+        title: 'Activation Failed',
+        description: err.message || 'Could not set active Login OTP template.',
+      });
     }
   };
 
@@ -1152,17 +1209,20 @@ export const SMSGatewayView: React.FC = () => {
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               {templates.map((tmpl) => {
                 const metrics = calculateSmsParts(tmpl.content, tmpl.type);
+                const isActiveOtpTemplate = tmpl.id === activeLoginOtpTemplateId;
                 return (
                   <div
                     key={tmpl.id}
-                    className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-xs hover:border-indigo-300 transition-all space-y-3"
+                    className={`bg-white p-5 rounded-2xl border shadow-xs hover:border-indigo-300 transition-all space-y-3 ${
+                      isActiveOtpTemplate ? 'border-emerald-300 ring-1 ring-emerald-100' : 'border-slate-200/80'
+                    }`}
                   >
                     <div className="flex items-start justify-between gap-3">
                       <div className="min-w-0">
                         <h3 className="text-sm font-bold text-slate-900 truncate">{tmpl.name}</h3>
                         <div className="flex flex-wrap items-center gap-1.5 mt-1">
                           <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded bg-slate-100 text-slate-600">
-                            {tmpl.category}
+                            {tmpl.category === 'security' ? 'security / login otp' : tmpl.category}
                           </span>
                           <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded bg-indigo-50 text-indigo-700">
                             {tmpl.type}
@@ -1170,10 +1230,24 @@ export const SMSGatewayView: React.FC = () => {
                           <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded bg-amber-50 text-amber-700">
                             {tmpl.label}
                           </span>
+                          {isActiveOtpTemplate && (
+                            <span className="inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
+                              <ShieldCheck className="w-3 h-3" /> Active Login OTP
+                            </span>
+                          )}
                         </div>
                       </div>
 
                       <div className="flex items-center gap-1.5 shrink-0">
+                        {tmpl.category === 'security' && !isActiveOtpTemplate && canManageTemplates && (
+                          <button
+                            type="button"
+                            onClick={() => handleActivateOtpTemplate(tmpl)}
+                            className="px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-emerald-50 text-emerald-700 hover:bg-emerald-100 transition-colors cursor-pointer whitespace-nowrap"
+                          >
+                            Set Active OTP
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => {
@@ -1459,17 +1533,20 @@ export const SMSGatewayView: React.FC = () => {
                   <label className="block text-xs font-bold text-slate-700 mb-1.5">Category</label>
                   <select
                     value={templateForm.category}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const nextCategory = e.target.value as SmsTemplate['category'];
                       setTemplateForm((prev) => ({
                         ...prev,
-                        category: e.target.value as SmsTemplate['category'],
-                      }))
-                    }
+                        category: nextCategory,
+                        label: nextCategory === 'security' ? 'transactional' : prev.label,
+                      }));
+                    }}
                     className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500 cursor-pointer"
                   >
                     <option value="appointment">Appointment</option>
                     <option value="billing">Billing</option>
                     <option value="clinical">Clinical</option>
+                    <option value="security">Security / Login OTP</option>
                     <option value="promotional">Promotional</option>
                     <option value="general">General</option>
                   </select>
@@ -1510,6 +1587,13 @@ export const SMSGatewayView: React.FC = () => {
                 </div>
               </div>
 
+              {templateForm.category === 'security' && (
+                <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800">
+                  The most recently saved <strong>Security / Login OTP</strong> template is automatically used for staff 2FA login verification SMS. Make sure to include{' '}
+                  <code className="font-mono font-bold">{'{{otp_code}}'}</code>.
+                </div>
+              )}
+
               <div>
                 <div className="flex items-center justify-between mb-1.5">
                   <label className="block text-xs font-bold text-slate-700">
@@ -1527,13 +1611,24 @@ export const SMSGatewayView: React.FC = () => {
                   required
                   value={templateForm.content}
                   onChange={(e) => handleTemplateContentChange(e.target.value)}
-                  placeholder="Dear {{patient_name}}, your appointment with {{doctor_name}} is scheduled on {{appointment_date}} at {{appointment_time}} ({{branch_name}})."
+                  placeholder={
+                    templateForm.category === 'security'
+                      ? '{{clinic_name}} Login OTP: {{otp_code}}. Valid for {{expires_in_minutes}} minutes. Do not share.'
+                      : 'Dear {{patient_name}}, your appointment with {{doctor_name}} is scheduled on {{appointment_date}} at {{appointment_time}} ({{branch_name}}).'
+                  }
                   className="w-full px-3.5 py-2.5 text-xs rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500 leading-relaxed"
                 />
                 <div className="mt-2">
-                  <p className="text-[11px] font-semibold text-slate-500 mb-1.5">Quick-insert variables:</p>
+                  <p className="text-[11px] font-semibold text-slate-500 mb-1.5">
+                    {templateForm.category === 'security'
+                      ? 'Quick-insert Login OTP variables:'
+                      : 'Quick-insert variables:'}
+                  </p>
                   <div className="flex flex-wrap gap-1.5">
-                    {TEMPLATE_VARIABLE_CHIPS.map((token) => (
+                    {(templateForm.category === 'security'
+                      ? SECURITY_OTP_VARIABLE_CHIPS
+                      : TEMPLATE_VARIABLE_CHIPS
+                    ).map((token) => (
                       <button
                         key={token}
                         type="button"

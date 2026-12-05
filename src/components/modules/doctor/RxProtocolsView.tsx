@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import { useApp } from '../../../context/AppContext.tsx';
 import { api } from '../../../api/client.ts';
+import { canEditRxProtocols } from '../../../utils/rbac.ts';
 import type { ClinicalDeskPresets, InventoryItem, RxProtocol, RxProtocolCategory } from '../../../types/index.ts';
 import { formatBDT } from '../../../utils/format.ts';
 import {
@@ -71,11 +72,7 @@ function createEmptyProtocol(): Omit<RxProtocol, 'id' | 'updatedAt' | 'createdBy
 
 export const RxProtocolsView: React.FC = () => {
   const { currentUser, addToast, navigate, activeBranchId } = useApp();
-  const canEdit =
-    !currentUser ||
-    currentUser.role === 'doctor' ||
-    currentUser.role === 'super_admin' ||
-    currentUser.role === 'admin_manager';
+  const canEdit = canEditRxProtocols(currentUser);
 
   const [activeTab, setActiveTab] = useState<'protocols' | 'presets'>('protocols');
   const [protocols, setProtocols] = useState<RxProtocol[]>([]);

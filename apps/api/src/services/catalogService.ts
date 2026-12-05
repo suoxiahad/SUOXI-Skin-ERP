@@ -558,10 +558,34 @@ export class CatalogService {
     return this.followupRules.get(serviceId) || [];
   }
 
+  private hasClinicalPermission(
+    user: { role: string; permissions?: Set<string> | string[] },
+    codes: string[]
+  ): boolean {
+    if (user.role === 'super_admin') return true;
+    const perms = user.permissions
+      ? Array.isArray(user.permissions)
+        ? user.permissions
+        : Array.from(user.permissions)
+      : null;
+    if (!perms) {
+      return user.role === 'doctor';
+    }
+    if (perms.includes('*')) return true;
+    return codes.some((code) => {
+      if (perms.includes(code)) return true;
+      const [domain] = code.split(':');
+      if (domain && perms.includes(`${domain}:*`)) return true;
+      const [dotDomain] = code.split('.');
+      if (dotDomain && perms.includes(`${dotDomain}.*`)) return true;
+      return false;
+    });
+  }
+
   public async createFollowupRule(
     serviceId: string,
     req: CreateFollowupRuleRequest,
-    user: { id: string; role: string; fullName?: string }
+    user: { id: string; role: string; fullName?: string; permissions?: Set<string> | string[] }
   ): Promise<TreatmentFollowupRuleDto> {
     const service = this.services.get(serviceId);
     if (!service) {
@@ -572,7 +596,15 @@ export class CatalogService {
       throw new BadRequestError('Follow-up interval must be greater than zero');
     }
 
-    const isClinical = user.role === 'doctor' || user.role === 'super_admin';
+    const isClinical = this.hasClinicalPermission(user, [
+      'guidance.approve',
+      'consultations:create',
+      'consultations:*',
+      'rx_protocols:create',
+      'rx_protocols:*',
+      'catalog:create',
+      'catalog:*',
+    ]);
 
     const ruleId = `rul-${crypto.randomUUID()}`;
     const newRule: TreatmentFollowupRuleDto = {
@@ -858,11 +890,20 @@ export class CatalogService {
       throw new NotFoundError(`Guidance document '${id}' not found`);
     }
 
-    // Clinical role check: approver must have clinical role (doctor or super_admin)
+    // Clinical gate: require super_admin or clinical role with granted guidance/clinical approval permission
+    const hasApprovePerm = this.hasClinicalPermission(user, [
+      'guidance.approve',
+      'consultations:create',
+      'consultations:*',
+      'rx_protocols:create',
+      'rx_protocols:*',
+      'catalog:create',
+      'catalog:*',
+    ]);
     const isClinicalRole = user.role === 'doctor' || user.role === 'super_admin';
-    if (!isClinicalRole) {
+    if (!isClinicalRole || !hasApprovePerm) {
       throw new ForbiddenError(
-        'Only clinicians with clinical roles (Doctor/Super Admin) and guidance.approve permission may approve guidance'
+        'Only clinicians with clinical roles (Doctor/Super Admin) and guidance approval permission may approve guidance'
       );
     }
 

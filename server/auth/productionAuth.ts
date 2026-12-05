@@ -28,9 +28,12 @@ import {
 
 import {
   dispatchPgSms,
+  getActivePgLoginOtpSmsTemplate,
+  getPgClinicNameForSms,
   getPgSmsGatewayConfig,
   hasLiveMramApiKey,
   normalizeBdSmsPhone,
+  renderLoginOtpSms,
 } from '../services/smsDispatchService.ts';
 import { maskPhoneNumber } from '../utils/policyHelpers.ts';
 
@@ -463,11 +466,19 @@ export async function loginWithPassword(params: {
       deviceInfo,
     });
 
-    const smsCfg = await getPgSmsGatewayConfig({ revealSecrets: true });
+    const [smsCfg, otpTemplate, clinicName] = await Promise.all([
+      getPgSmsGatewayConfig({ revealSecrets: true }),
+      getActivePgLoginOtpSmsTemplate(),
+      getPgClinicNameForSms(),
+    ]);
     const hasRealGatewayKey = hasLiveMramApiKey(smsCfg.apiKey);
     const isProduction = process.env.NODE_ENV === 'production';
-    const otpMessage = `SUOXI Clinic Login OTP: ${otpCode}. Valid for ${expiresInMinutes} minutes. Do not share.`;
-    const redactedOtpMessage = `SUOXI Clinic Login OTP: ****** (Valid for ${expiresInMinutes} minutes)`;
+    const renderedOtp = renderLoginOtpSms(otpTemplate, {
+      otpCode,
+      expiresInMinutes,
+      staffName: user.name,
+      clinicName,
+    });
 
     let dispatchShootId = `2fa-preview-${challengeId.slice(-8)}`;
     if (hasRealGatewayKey || isProduction) {
@@ -476,10 +487,10 @@ export async function loginWithPassword(params: {
           {
             recipientPhone: phoneCheck.normalizedPhone,
             recipientName: user.name,
-            messageContent: otpMessage,
-            logMessageContent: redactedOtpMessage,
-            messageType: 'text',
-            label: 'transactional',
+            messageContent: renderedOtp.messageContent,
+            logMessageContent: renderedOtp.logMessageContent,
+            messageType: renderedOtp.messageType,
+            label: renderedOtp.label,
             triggerEvent: 'staff_2fa_otp',
             requireLiveGateway: isProduction,
           },
@@ -552,8 +563,8 @@ export async function loginWithPassword(params: {
         notifId,
         user.branchId || null,
         phoneCheck.normalizedPhone,
-        'SUOXI Staff 2FA Login OTP',
-        redactedOtpMessage,
+        renderedOtp.templateName,
+        renderedOtp.logMessageContent,
         dispatchShootId,
       ]
     ).catch((notifErr) => {

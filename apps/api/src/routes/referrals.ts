@@ -31,27 +31,26 @@ function extractActor(req: any) {
   };
 }
 
+const REFERRAL_PERMISSION_ALIASES: Record<string, string[]> = {
+  'referral.view': ['referral.view', 'referrals:read', 'referrals:*'],
+  'referral.create': ['referral.create', 'referrals:create', 'referrals:update', 'referrals:*'],
+};
+
 function checkPermission(req: any, permission: string): boolean {
-  if (req.accessContext?.hasPermission && req.accessContext.hasPermission(permission)) {
+  const ctx = req.accessContext;
+  if (!ctx) return false;
+  const roles: string[] = ctx.roles || [];
+  if (roles.includes('super_admin') && (!ctx.hasPermission || ctx.hasPermission('*'))) {
     return true;
   }
-  const roles: string[] = req.accessContext?.roles || req.user?.roles || [];
-  if (roles.includes('super_admin') || roles.includes('admin') || roles.includes('admin_manager')) {
-    return true;
+  const candidates = REFERRAL_PERMISSION_ALIASES[permission] || [permission];
+  if (ctx.hasPermission) {
+    return candidates.some((code) => ctx.hasPermission(code));
   }
-  if (
-    permission === 'referral.view' &&
-    (roles.includes('cashier') || roles.includes('accounts') || roles.includes('doctor') || roles.includes('receptionist'))
-  ) {
-    return true;
-  }
-  if (
-    permission === 'referral.create' &&
-    (roles.includes('cashier') || roles.includes('accounts') || roles.includes('receptionist'))
-  ) {
-    return true;
-  }
-  return false;
+  const perms: Set<string> | undefined = ctx.effectivePermissions;
+  if (!perms) return false;
+  if (perms.has('*')) return true;
+  return candidates.some((code) => perms.has(code));
 }
 
 function getRequestId(req: Request): string {

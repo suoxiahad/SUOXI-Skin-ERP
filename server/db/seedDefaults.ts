@@ -603,6 +603,16 @@ async function run(): Promise<void> {
           'স্মরণীয় বার্তা: আগামীকাল {{time}}-এ SUOXI ({{branchName}})-এ আপনার {{serviceName}} সেশন রয়েছে। অনুগ্রহ করে ১৫ মিনিট পূর্বে উপস্থিত থাকুন।',
         variables: ['time', 'branchName', 'serviceName'],
       },
+      {
+        id: 'tmpl-sms-login-otp',
+        name: 'Staff 2FA Login OTP',
+        category: 'security',
+        msgType: 'text',
+        label: 'transactional',
+        content:
+          '{{clinic_name}} Login OTP: {{otp_code}}. Valid for {{expires_in_minutes}} minutes. Do not share.',
+        variables: ['{{clinic_name}}', '{{otp_code}}', '{{expires_in_minutes}}', '{{staff_name}}'],
+      },
     ];
 
     for (const tmpl of defaultSmsTemplates) {

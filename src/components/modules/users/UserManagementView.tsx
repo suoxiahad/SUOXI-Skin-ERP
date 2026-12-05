@@ -35,6 +35,13 @@ import {
 import { useApp } from '../../../context/AppContext.tsx';
 import { api } from '../../../api/client.ts';
 import {
+  canAccessView,
+  hasAnyPermission,
+  canCreateStaffUser,
+  canUpdateStaffUser,
+  canManageUserRoles,
+} from '../../../utils/rbac.ts';
+import {
   PERMISSION_CATALOG,
   ALL_PERMISSION_KEYS,
   isPermissionKeyGranted,
@@ -55,8 +62,22 @@ export const UserManagementView: React.FC = () => {
   const { currentView, currentUser, refreshCurrentUser, navigate, language, addToast, branches, activeBranchId } = useApp();
   const isBn = language === 'bn';
 
+  const allowCreateStaff = canCreateStaffUser(currentUser);
+  const allowUpdateStaff = canUpdateStaffUser(currentUser);
+  const allowManageRoles = canManageUserRoles(currentUser);
+  const allowManageRoster = hasAnyPermission(currentUser, ['users:create', 'users:update', 'users:*']);
+  const allowViewSecurityLogs = canAccessView(currentUser, 'users-security');
+  const allowReadUsers = hasAnyPermission(currentUser, [
+    'users:read',
+    'users:create',
+    'users:update',
+    'users:roles',
+    'users:*',
+  ]);
+  const allowReadRosters = canAccessView(currentUser, 'users-roster');
+
   // Active Sub-tab derived from currentView
-  const activeTab = useMemo<'staff' | 'roles' | 'doctors' | 'roster' | 'security'>(() => {
+  const requestedTab = useMemo<'staff' | 'roles' | 'doctors' | 'roster' | 'security'>(() => {
     if (currentView === 'users-roles') return 'roles';
     if (currentView === 'users-doctors') return 'doctors';
     if (currentView === 'users-roster') return 'roster';
@@ -136,20 +157,24 @@ export const UserManagementView: React.FC = () => {
   const [rosterDate, setRosterDate] = useState('2026-11-03');
   const [rosterBranch, setRosterBranch] = useState('all');
 
-  // Load all initial data
+  // Load all permitted data
   const fetchData = async () => {
     setIsLoading(true);
     try {
       const [uList, rList, rosList, sLogs] = await Promise.all([
-        api.users.list({
-          branchId: branchFilter !== 'all' ? branchFilter : undefined,
-          role: roleFilter !== 'all' ? roleFilter : undefined,
-          status: statusFilter !== 'all' ? statusFilter : undefined,
-          search: searchQuery || undefined,
-        }),
-        api.users.listRoles(),
-        api.users.listRosters(),
-        api.users.listSecurityLogs(),
+        allowReadUsers
+          ? api.users
+              .list({
+                branchId: branchFilter !== 'all' ? branchFilter : undefined,
+                role: roleFilter !== 'all' ? roleFilter : undefined,
+                status: statusFilter !== 'all' ? statusFilter : undefined,
+                search: searchQuery || undefined,
+              })
+              .catch(() => [] as User[])
+          : Promise.resolve([] as User[]),
+        allowReadUsers ? api.users.listRoles().catch(() => [] as ClinicRoleDefinition[]) : Promise.resolve([] as ClinicRoleDefinition[]),
+        allowReadRosters ? api.users.listRosters().catch(() => [] as StaffDutyRoster[]) : Promise.resolve([] as StaffDutyRoster[]),
+        allowViewSecurityLogs ? api.users.listSecurityLogs().catch(() => [] as UserSecurityLog[]) : Promise.resolve([] as UserSecurityLog[]),
       ]);
       setUsers(uList);
       setRoles(rList);
@@ -172,7 +197,7 @@ export const UserManagementView: React.FC = () => {
 
   useEffect(() => {
     fetchData();
-  }, [branchFilter, roleFilter, statusFilter, searchQuery]);
+  }, [branchFilter, roleFilter, statusFilter, searchQuery, allowReadUsers, allowReadRosters, allowViewSecurityLogs]);
 
   // Sync permissions when selected role changes
   useEffect(() => {
@@ -193,8 +218,10 @@ export const UserManagementView: React.FC = () => {
         title: 'Status Updated',
         description: `${user.name} is now ${nextStatus.toUpperCase()}`,
       });
-      const logs = await api.users.listSecurityLogs();
-      setSecurityLogs(logs);
+      if (allowViewSecurityLogs) {
+        const logs = await api.users.listSecurityLogs().catch(() => securityLogs);
+        setSecurityLogs(logs);
+      }
     } catch (err: any) {
       addToast({
         type: 'error',
@@ -218,8 +245,10 @@ export const UserManagementView: React.FC = () => {
         title: 'Temporary Password Generated',
         description: `Issued temporary credential for ${user.name}`,
       });
-      const logs = await api.users.listSecurityLogs();
-      setSecurityLogs(logs);
+      if (allowViewSecurityLogs) {
+        const logs = await api.users.listSecurityLogs().catch(() => securityLogs);
+        setSecurityLogs(logs);
+      }
     } catch (err: any) {
       addToast({
         type: 'error',
@@ -253,8 +282,10 @@ export const UserManagementView: React.FC = () => {
         title: 'Permissions Saved',
         description: `RBAC permissions for ${updated.name} updated successfully`,
       });
-      const logs = await api.users.listSecurityLogs();
-      setSecurityLogs(logs);
+      if (allowViewSecurityLogs) {
+        const logs = await api.users.listSecurityLogs().catch(() => securityLogs);
+        setSecurityLogs(logs);
+      }
     } catch (err: any) {
       addToast({
         type: 'error',
@@ -441,8 +472,10 @@ export const UserManagementView: React.FC = () => {
         description: `Saved custom overrides for ${overrideTargetUser.name}`,
       });
       setOverrideTargetUser(null);
-      const logs = await api.users.listSecurityLogs();
-      setSecurityLogs(logs);
+      if (allowViewSecurityLogs) {
+        const logs = await api.users.listSecurityLogs().catch(() => securityLogs);
+        setSecurityLogs(logs);
+      }
     } catch (err: any) {
       addToast({
         type: 'error',
@@ -720,23 +753,27 @@ export const UserManagementView: React.FC = () => {
             <span>{isBn ? 'রিফ্রেশ' : 'Refresh'}</span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => setIsRosterModalOpen(true)}
-            className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-cyan-700 bg-cyan-50 hover:bg-cyan-100 border border-cyan-200 rounded-xl transition-all cursor-pointer"
-          >
-            <CalendarIcon className="w-3.5 h-3.5" />
-            <span>{isBn ? 'ডিউটি শিডিউল' : 'Schedule Duty'}</span>
-          </button>
+          {allowManageRoster && (
+            <button
+              type="button"
+              onClick={() => setIsRosterModalOpen(true)}
+              className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-cyan-700 bg-cyan-50 hover:bg-cyan-100 border border-cyan-200 rounded-xl transition-all cursor-pointer"
+            >
+              <CalendarIcon className="w-3.5 h-3.5" />
+              <span>{isBn ? 'ডিউটি শিডিউল' : 'Schedule Duty'}</span>
+            </button>
+          )}
 
-          <button
-            type="button"
-            onClick={openAddModal}
-            className="flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-gradient-to-r from-blue-600 to-cyan-600 hover:from-blue-700 hover:to-cyan-700 rounded-xl shadow-xs transition-all cursor-pointer"
-          >
-            <Plus className="w-4 h-4" />
-            <span>{isBn ? 'নতুন স্টাফ যুক্ত করুন' : 'Add New Staff'}</span>
-          </button>
+          {allowCreateStaff && (
+            <button
+              type="button"
+              onClick={openAddModal}
+              className="flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-gradient-to-r from-blue-600 to-cyan-600 hover:from-blue-700 hover:to-cyan-700 rounded-xl shadow-xs transition-all cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              <span>{isBn ? 'নতুন স্টাফ যুক্ত করুন' : 'Add New Staff'}</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -826,44 +863,50 @@ export const UserManagementView: React.FC = () => {
       </div>
 
       {/* Navigation Sub-Tabs */}
-      <div className="flex border-b border-slate-200 bg-white px-4 rounded-t-xl overflow-x-auto no-scrollbar">
-        {[
-          { id: 'staff', label: isBn ? 'স্টাফ ডিরেক্টরি' : 'Staff Directory', icon: Users, count: users.length },
-          { id: 'roles', label: isBn ? 'রোলস ও পারমিশন' : 'Roles & Permissions', icon: ShieldCheck, count: roles.length },
-          { id: 'doctors', label: isBn ? 'ডাক্তার ও বিশেষজ্ঞ' : 'Doctors & Specialists', icon: Stethoscope, count: doctorList.length },
-          { id: 'roster', label: isBn ? 'থেরাপিস্ট ও ডিউটি রোস্টার' : 'Therapists & Duty Roster', icon: Sparkles, count: rosters.length },
-          { id: 'security', label: isBn ? 'লগইন ও সিকিউরিটি অডিট' : 'Login & Security Audit', icon: Lock, count: securityLogs.length },
-        ].map((tab) => {
-          const Icon = tab.icon;
-          const isActive = activeTab === tab.id;
-          return (
-            <button
-              key={tab.id}
-              onClick={() => handleTabChange(tab.id as any)}
-              className={`flex items-center gap-2 py-3.5 px-4 text-xs font-semibold border-b-2 transition-all cursor-pointer whitespace-nowrap ${
-                isActive
-                  ? 'border-blue-600 text-blue-700 bg-blue-50/50'
-                  : 'border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300'
-              }`}
-            >
-              <Icon className={`w-4 h-4 ${isActive ? 'text-blue-600' : 'text-slate-400'}`} />
-              <span>{tab.label}</span>
-              <span
-                className={`text-[10px] px-2 py-0.5 rounded-full font-bold ${
-                  isActive ? 'bg-blue-600 text-white' : 'bg-slate-100 text-slate-600'
-                }`}
-              >
-                {tab.count}
-              </span>
-            </button>
-          );
-        })}
-      </div>
+      {(() => {
+        const allTabs = [
+          { id: 'staff' as const, viewId: 'users-staff', label: isBn ? 'স্টাফ ডিরেক্টরি' : 'Staff Directory', icon: Users, count: users.length },
+          { id: 'roles' as const, viewId: 'users-roles', label: isBn ? 'রোলস ও পারমিশন' : 'Roles & Permissions', icon: ShieldCheck, count: roles.length },
+          { id: 'doctors' as const, viewId: 'users-doctors', label: isBn ? 'ডাক্তার ও বিশেষজ্ঞ' : 'Doctors & Specialists', icon: Stethoscope, count: doctorList.length },
+          { id: 'roster' as const, viewId: 'users-roster', label: isBn ? 'থেরাপিস্ট ও ডিউটি রোস্টার' : 'Therapists & Duty Roster', icon: Sparkles, count: rosters.length },
+          { id: 'security' as const, viewId: 'users-security', label: isBn ? 'লগইন ও সিকিউরিটি অডিট' : 'Login & Security Audit', icon: Lock, count: securityLogs.length },
+        ];
+        const visibleTabs = allTabs.filter((tab) => canAccessView(currentUser, tab.viewId));
+        return (
+          <div className="flex border-b border-slate-200 bg-white px-4 rounded-t-xl overflow-x-auto no-scrollbar">
+            {visibleTabs.map((tab) => {
+              const Icon = tab.icon;
+              const isActive = requestedTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  onClick={() => handleTabChange(tab.id)}
+                  className={`flex items-center gap-2 py-3.5 px-4 text-xs font-semibold border-b-2 transition-all cursor-pointer whitespace-nowrap ${
+                    isActive
+                      ? 'border-blue-600 text-blue-700 bg-blue-50/50'
+                      : 'border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300'
+                  }`}
+                >
+                  <Icon className={`w-4 h-4 ${isActive ? 'text-blue-600' : 'text-slate-400'}`} />
+                  <span>{tab.label}</span>
+                  <span
+                    className={`text-[10px] px-2 py-0.5 rounded-full font-bold ${
+                      isActive ? 'bg-blue-600 text-white' : 'bg-slate-100 text-slate-600'
+                    }`}
+                  >
+                    {tab.count}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        );
+      })()}
 
       {/* ========================================================================= */}
       {/* TAB 1: STAFF DIRECTORY                                                    */}
       {/* ========================================================================= */}
-      {activeTab === 'staff' && (
+      {requestedTab === 'staff' && canAccessView(currentUser, 'users-staff') && (
         <div className="space-y-4">
           {/* Filters Bar */}
           <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-2xs flex flex-col md:flex-row items-center justify-between gap-3">
@@ -1062,7 +1105,7 @@ export const UserManagementView: React.FC = () => {
                           <td className="py-3 px-4 text-right">
                             <div className="flex items-center justify-end gap-1.5">
                               {/* Individual Permission Overrides */}
-                              {u.role !== 'super_admin' && (
+                              {u.role !== 'super_admin' && allowManageRoles && (
                                 <button
                                   type="button"
                                   onClick={() => openUserOverridesModal(u)}
@@ -1074,38 +1117,44 @@ export const UserManagementView: React.FC = () => {
                               )}
 
                               {/* Edit Profile */}
-                              <button
-                                type="button"
-                                onClick={() => openEditModal(u)}
-                                title="Edit Staff Profile"
-                                className="p-1.5 rounded-lg text-slate-500 hover:text-blue-600 hover:bg-blue-50 transition-colors cursor-pointer"
-                              >
-                                <Edit2 className="w-3.5 h-3.5" />
-                              </button>
+                              {allowUpdateStaff && (
+                                <button
+                                  type="button"
+                                  onClick={() => openEditModal(u)}
+                                  title="Edit Staff Profile"
+                                  className="p-1.5 rounded-lg text-slate-500 hover:text-blue-600 hover:bg-blue-50 transition-colors cursor-pointer"
+                                >
+                                  <Edit2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
 
                               {/* Reset Temporary Password */}
-                              <button
-                                type="button"
-                                onClick={() => handleResetPassword(u)}
-                                title="Issue Temporary Password"
-                                className="p-1.5 rounded-lg text-slate-500 hover:text-amber-600 hover:bg-amber-50 transition-colors cursor-pointer"
-                              >
-                                <KeyRound className="w-3.5 h-3.5" />
-                              </button>
+                              {allowUpdateStaff && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleResetPassword(u)}
+                                  title="Issue Temporary Password"
+                                  className="p-1.5 rounded-lg text-slate-500 hover:text-amber-600 hover:bg-amber-50 transition-colors cursor-pointer"
+                                >
+                                  <KeyRound className="w-3.5 h-3.5" />
+                                </button>
+                              )}
 
                               {/* Toggle Active / Suspended */}
-                              <button
-                                type="button"
-                                onClick={() => handleToggleStatus(u)}
-                                title={u.status === 'active' ? 'Suspend Account' : 'Activate Account'}
-                                className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
-                                  u.status === 'active'
-                                    ? 'text-slate-500 hover:text-rose-600 hover:bg-rose-50'
-                                    : 'text-slate-500 hover:text-emerald-600 hover:bg-emerald-50'
-                                }`}
-                              >
-                                {u.status === 'active' ? <UserX className="w-3.5 h-3.5" /> : <UserCheck className="w-3.5 h-3.5" />}
-                              </button>
+                              {allowUpdateStaff && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleStatus(u)}
+                                  title={u.status === 'active' ? 'Suspend Account' : 'Activate Account'}
+                                  className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
+                                    u.status === 'active'
+                                      ? 'text-slate-500 hover:text-rose-600 hover:bg-rose-50'
+                                      : 'text-slate-500 hover:text-emerald-600 hover:bg-emerald-50'
+                                  }`}
+                                >
+                                  {u.status === 'active' ? <UserX className="w-3.5 h-3.5" /> : <UserCheck className="w-3.5 h-3.5" />}
+                                </button>
+                              )}
                             </div>
                           </td>
                         </tr>
@@ -1122,7 +1171,7 @@ export const UserManagementView: React.FC = () => {
       {/* ========================================================================= */}
       {/* TAB 2: ROLES & PERMISSIONS (RBAC MATRIX)                                  */}
       {/* ========================================================================= */}
-      {activeTab === 'roles' && (
+      {requestedTab === 'roles' && canAccessView(currentUser, 'users-roles') && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
           {/* Roles Selection (Left 4 cols) */}
           <div className="lg:col-span-4 space-y-3">
@@ -1131,14 +1180,16 @@ export const UserManagementView: React.FC = () => {
                 <h3 className="text-sm font-bold text-slate-800 tracking-tight">Clinic Roles</h3>
                 <p className="text-[11px] text-slate-400">{roles.length} active roles</p>
               </div>
-              <button
-                type="button"
-                onClick={openCreateRoleModal}
-                className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs rounded-lg shadow-xs transition-colors cursor-pointer flex items-center gap-1"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Create Role</span>
-              </button>
+              {allowManageRoles && (
+                <button
+                  type="button"
+                  onClick={openCreateRoleModal}
+                  className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs rounded-lg shadow-xs transition-colors cursor-pointer flex items-center gap-1"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Create Role</span>
+                </button>
+              )}
             </div>
 
             <div className="space-y-2 max-h-[700px] overflow-y-auto pr-1">
@@ -1199,7 +1250,7 @@ export const UserManagementView: React.FC = () => {
                   <h3 className="text-base font-bold text-slate-900 tracking-tight truncate">
                     Permissions Matrix: {selectedRoleDef?.name || selectedRoleId}
                   </h3>
-                  {selectedRoleDef && (
+                  {selectedRoleDef && allowManageRoles && (
                     <button
                       type="button"
                       onClick={() => openEditRoleModal(selectedRoleDef)}
@@ -1209,7 +1260,7 @@ export const UserManagementView: React.FC = () => {
                       <Edit2 className="w-3.5 h-3.5" />
                     </button>
                   )}
-                  {selectedRoleDef && selectedRoleDef.isSystemRole === false && (
+                  {selectedRoleDef && selectedRoleDef.isSystemRole === false && allowManageRoles && (
                     <button
                       type="button"
                       onClick={() => setRolePendingDelete(selectedRoleDef)}
@@ -1230,19 +1281,21 @@ export const UserManagementView: React.FC = () => {
                   <span className="font-bold text-blue-600">{selectedPermissionCount}</span> /{' '}
                   {ALL_PERMISSION_KEYS.length} enabled
                 </span>
-                <button
-                  type="button"
-                  onClick={handleSaveRolePermissions}
-                  disabled={savingRoleId === selectedRoleId || selectedRoleId === 'super_admin'}
-                  className="px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-semibold text-xs rounded-xl shadow-xs transition-colors cursor-pointer flex items-center gap-1.5"
-                >
-                  {savingRoleId === selectedRoleId ? (
-                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Check className="w-3.5 h-3.5" />
-                  )}
-                  <span>Save Changes</span>
-                </button>
+                {allowManageRoles && (
+                  <button
+                    type="button"
+                    onClick={handleSaveRolePermissions}
+                    disabled={savingRoleId === selectedRoleId || selectedRoleId === 'super_admin'}
+                    className="px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-semibold text-xs rounded-xl shadow-xs transition-colors cursor-pointer flex items-center gap-1.5"
+                  >
+                    {savingRoleId === selectedRoleId ? (
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Check className="w-3.5 h-3.5" />
+                    )}
+                    <span>Save Changes</span>
+                  </button>
+                )}
               </div>
             </div>
 
@@ -1267,7 +1320,7 @@ export const UserManagementView: React.FC = () => {
                   className="w-full pl-8 pr-3 py-1.5 text-xs border border-slate-200 rounded-lg bg-slate-50/50 focus:outline-hidden focus:ring-2 focus:ring-blue-500"
                 />
               </div>
-              {selectedRoleId !== 'super_admin' && (
+              {selectedRoleId !== 'super_admin' && allowManageRoles && (
                 <div className="flex items-center gap-2 shrink-0">
                   <button
                     type="button"
@@ -1307,7 +1360,7 @@ export const UserManagementView: React.FC = () => {
                           {grantedCount}/{moduleKeys.length}
                         </span>
                       </div>
-                      {selectedRoleId !== 'super_admin' && (
+                      {selectedRoleId !== 'super_admin' && allowManageRoles && (
                         <button
                           type="button"
                           onClick={() => toggleModulePermissions(moduleKeys, !allModuleSelected)}
@@ -1325,7 +1378,7 @@ export const UserManagementView: React.FC = () => {
                           <label
                             key={item.key}
                             className={`flex items-start gap-2.5 p-2.5 rounded-lg border transition-all ${
-                              selectedRoleId === 'super_admin' ? 'cursor-default opacity-80' : 'cursor-pointer'
+                              selectedRoleId === 'super_admin' || !allowManageRoles ? 'cursor-default opacity-80' : 'cursor-pointer'
                             } ${
                               isChecked
                                 ? 'bg-blue-50/40 border-blue-200'
@@ -1335,7 +1388,7 @@ export const UserManagementView: React.FC = () => {
                             <input
                               type="checkbox"
                               checked={isChecked}
-                              disabled={selectedRoleId === 'super_admin'}
+                              disabled={selectedRoleId === 'super_admin' || !allowManageRoles}
                               onChange={() => togglePermission(item.key)}
                               className="mt-0.5 w-4 h-4 rounded-sm border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
                             />
@@ -1358,7 +1411,7 @@ export const UserManagementView: React.FC = () => {
       {/* ========================================================================= */}
       {/* TAB 3: DOCTORS & SPECIALISTS                                              */}
       {/* ========================================================================= */}
-      {activeTab === 'doctors' && (
+      {requestedTab === 'doctors' && canAccessView(currentUser, 'users-doctors') && (
         <div className="space-y-6">
           <div className="flex items-center justify-between bg-white p-4 rounded-xl border border-slate-200 shadow-2xs">
             <div>
@@ -1369,14 +1422,16 @@ export const UserManagementView: React.FC = () => {
                 BMDC registration numbers, consultation & follow-up fees, digital signature authorizations
               </p>
             </div>
-            <button
-              type="button"
-              onClick={openAddModal}
-              className="px-3.5 py-1.5 bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs rounded-xl shadow-xs transition-colors cursor-pointer flex items-center gap-1.5"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>{isBn ? 'নতুন ডাক্তার যুক্ত করুন' : 'Add Specialist'}</span>
-            </button>
+            {allowCreateStaff && (
+              <button
+                type="button"
+                onClick={openAddModal}
+                className="px-3.5 py-1.5 bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs rounded-xl shadow-xs transition-colors cursor-pointer flex items-center gap-1.5"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>{isBn ? 'নতুন ডাক্তার যুক্ত করুন' : 'Add Specialist'}</span>
+              </button>
+            )}
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -1401,14 +1456,16 @@ export const UserManagementView: React.FC = () => {
                     </div>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => openEditModal(doc)}
-                    className="p-1 text-slate-400 hover:text-blue-600 rounded-md hover:bg-blue-50 cursor-pointer"
-                    title="Edit Doctor Settings"
-                  >
-                    <Edit2 className="w-3.5 h-3.5" />
-                  </button>
+                  {allowUpdateStaff && (
+                    <button
+                      type="button"
+                      onClick={() => openEditModal(doc)}
+                      className="p-1 text-slate-400 hover:text-blue-600 rounded-md hover:bg-blue-50 cursor-pointer"
+                      title="Edit Doctor Settings"
+                    >
+                      <Edit2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                 </div>
 
                 {/* Details */}
@@ -1454,7 +1511,7 @@ export const UserManagementView: React.FC = () => {
       {/* ========================================================================= */}
       {/* TAB 4: THERAPISTS & DUTY ROSTER                                           */}
       {/* ========================================================================= */}
-      {activeTab === 'roster' && (
+      {requestedTab === 'roster' && canAccessView(currentUser, 'users-roster') && (
         <div className="space-y-6">
           {/* Certified Therapists Machine Credentials Summary */}
           <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-2xs space-y-3">
@@ -1536,14 +1593,16 @@ export const UserManagementView: React.FC = () => {
                   ))}
                 </select>
 
-                <button
-                  type="button"
-                  onClick={() => setIsRosterModalOpen(true)}
-                  className="px-3 py-1.5 bg-cyan-600 hover:bg-cyan-700 text-white font-semibold text-xs rounded-xl shadow-xs transition-colors cursor-pointer flex items-center gap-1.5"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Assign Shift</span>
-                </button>
+                {allowManageRoster && (
+                  <button
+                    type="button"
+                    onClick={() => setIsRosterModalOpen(true)}
+                    className="px-3 py-1.5 bg-cyan-600 hover:bg-cyan-700 text-white font-semibold text-xs rounded-xl shadow-xs transition-colors cursor-pointer flex items-center gap-1.5"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Assign Shift</span>
+                  </button>
+                )}
               </div>
             </div>
 
@@ -1628,7 +1687,7 @@ export const UserManagementView: React.FC = () => {
       {/* ========================================================================= */}
       {/* TAB 5: LOGIN & SECURITY AUDIT                                             */}
       {/* ========================================================================= */}
-      {activeTab === 'security' && (
+      {requestedTab === 'security' && allowViewSecurityLogs && (
         <div className="space-y-6">
           {/* Security Governance Rules */}
           <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-2xs space-y-4">

@@ -95,7 +95,7 @@ export async function runSecurityHardeningPassTests(): Promise<void> {
       admin_manager: [
         'patient.view', 'patient.create', 'patient.edit', 'patient.merge',
         'appointment.create', 'appointment.reschedule', 'guidance.approve',
-        'billing.discount', 'billing.refund', 'inventory.adjust',
+        'billing.discount', 'billing.refund', 'commission.view', 'inventory.adjust',
         'report.revenue.view', 'report.clinical.view', 'report.inventory.view',
         'report.referral.view', 'report.sms.view', 'export.run'
       ],
@@ -113,7 +113,7 @@ export async function runSecurityHardeningPassTests(): Promise<void> {
       ],
       cashier: [
         'patient.view', 'billing.view', 'billing.invoice.create', 'billing.payment.create',
-        'billing.receipt.view'
+        'billing.receipt.view', 'commission.view'
       ],
       inventory_manager: [
         'inventory.view', 'inventory.adjust', 'inventory.purchase', 'report.inventory.view'
@@ -250,8 +250,8 @@ export async function runSecurityHardeningPassTests(): Promise<void> {
         method: 'GET',
         path: '/api/v1/commissions',
         isPublic: false,
-        allowedRoles: ['super_admin', 'admin_manager', 'cashier', 'doctor'],
-        disallowedRoles: ['receptionist', 'therapist', 'inventory_manager', 'call_center'],
+        allowedRoles: ['super_admin', 'admin_manager', 'cashier'],
+        disallowedRoles: ['receptionist', 'doctor', 'therapist', 'inventory_manager', 'call_center'],
       },
     ];
 

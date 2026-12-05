@@ -41,6 +41,8 @@ interface TreatmentsListViewProps {
   onCloseAddTreatment?: () => void;
   isAddCategoryOpen?: boolean;
   onCloseAddCategory?: () => void;
+  canManageCatalog?: boolean;
+  canManageFollowUpRules?: boolean;
 }
 
 export const TreatmentsListView: React.FC<TreatmentsListViewProps> = ({
@@ -49,10 +51,15 @@ export const TreatmentsListView: React.FC<TreatmentsListViewProps> = ({
   onCloseAddTreatment,
   isAddCategoryOpen,
   onCloseAddCategory,
+  canManageCatalog,
+  canManageFollowUpRules,
 }) => {
   const { lang, t } = useI18n();
   const isBn = lang === 'bn';
   const { user } = useAuth();
+  const allowManageCatalog =
+    canManageCatalog ?? Boolean(user?.roles?.includes('super_admin') || user?.roles?.includes('admin_manager'));
+  const allowManageFollowUpRules = canManageFollowUpRules ?? allowManageCatalog;
 
   const [categories, setCategories] = useState<TreatmentCategoryDto[]>([]);
   const [treatments, setTreatments] = useState<TreatmentServiceDto[]>([]);
@@ -150,20 +157,20 @@ export const TreatmentsListView: React.FC<TreatmentsListViewProps> = ({
 
   // Sync external props triggers
   useEffect(() => {
-    if (isAddTreatmentOpen) {
+    if (isAddTreatmentOpen && allowManageCatalog) {
       openAddDrawer();
     } else {
       setIsDrawerOpen(false);
     }
-  }, [isAddTreatmentOpen]);
+  }, [isAddTreatmentOpen, allowManageCatalog]);
 
   useEffect(() => {
-    if (isAddCategoryOpen) {
+    if (isAddCategoryOpen && allowManageCatalog) {
       openAddCategoryModal();
     } else {
       setIsCategoryModalOpen(false);
     }
-  }, [isAddCategoryOpen]);
+  }, [isAddCategoryOpen, allowManageCatalog]);
 
   const openAddCategoryModal = () => {
     setEditingCategoryId(null);
@@ -222,6 +229,7 @@ export const TreatmentsListView: React.FC<TreatmentsListViewProps> = ({
 
   const handleSaveCategory = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!allowManageCatalog) return;
     setCatError(null);
 
     if (!catNameEn.trim()) {
@@ -270,6 +278,7 @@ export const TreatmentsListView: React.FC<TreatmentsListViewProps> = ({
   };
 
   const handleDeleteCategory = async (catId: string) => {
+    if (!allowManageCatalog) return;
     setCatError(null);
     try {
       await catalogApi.deleteCategory(catId);
@@ -284,6 +293,7 @@ export const TreatmentsListView: React.FC<TreatmentsListViewProps> = ({
   };
 
   const openEditDrawer = (t: TreatmentServiceDto) => {
+    if (!allowManageCatalog) return;
     setEditingTreatment(t);
     setFormCode(t.service_code);
     setFormCategoryId(t.category_id);
@@ -302,6 +312,7 @@ export const TreatmentsListView: React.FC<TreatmentsListViewProps> = ({
 
   const handleSaveTreatment = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!allowManageCatalog) return;
     setFormError(null);
 
     if (!formCode.trim()) {
@@ -384,7 +395,7 @@ export const TreatmentsListView: React.FC<TreatmentsListViewProps> = ({
 
   const handleSaveFollowupRule = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!rulesDrawerService) return;
+    if (!rulesDrawerService || !allowManageFollowUpRules) return;
     try {
       await catalogApi.createFollowupRule(rulesDrawerService.id, {
         interval_days: newRuleInterval,
@@ -404,7 +415,7 @@ export const TreatmentsListView: React.FC<TreatmentsListViewProps> = ({
   };
 
   const handleDeleteFollowupRule = async (ruleId: string) => {
-    if (!rulesDrawerService) return;
+    if (!rulesDrawerService || !allowManageFollowUpRules) return;
     try {
       await catalogApi.deleteFollowupRule(rulesDrawerService.id, ruleId);
       setRulesList((prev) => prev.filter((r) => r.id !== ruleId));
@@ -415,6 +426,7 @@ export const TreatmentsListView: React.FC<TreatmentsListViewProps> = ({
   };
 
   const handleToggleTreatmentStatus = async (t: TreatmentServiceDto) => {
+    if (!allowManageCatalog) return;
     try {
       await catalogApi.updateTreatment(t.id, { is_active: !t.is_active });
       window.dispatchEvent(new CustomEvent('treatments-updated'));
@@ -426,6 +438,7 @@ export const TreatmentsListView: React.FC<TreatmentsListViewProps> = ({
   };
 
   const handleDeleteTreatment = async (id: string) => {
+    if (!allowManageCatalog) return;
     try {
       await catalogApi.deleteTreatment(id);
       window.dispatchEvent(new CustomEvent('treatments-updated'));
@@ -976,40 +989,44 @@ export const TreatmentsListView: React.FC<TreatmentsListViewProps> = ({
                       <span className="px-2 py-1 rounded-md text-[11px] font-semibold bg-emerald-100/70 text-emerald-800">
                         {count} {isBn ? 'সেবা' : 'services'}
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => openEditCategory(c)}
-                        className="p-1.5 text-slate-500 hover:text-slate-900 hover:bg-white rounded-lg border border-transparent hover:border-slate-200 cursor-pointer"
-                        title="Edit category"
-                      >
-                        <Edit2 className="w-3.5 h-3.5" />
-                      </button>
-                      {confirmDeleteCategoryId === c.id ? (
-                        <div className="flex items-center gap-1">
+                      {allowManageCatalog && (
+                        <>
                           <button
                             type="button"
-                            onClick={() => handleDeleteCategory(c.id)}
-                            className="px-2 py-1 bg-rose-600 text-white text-[10px] font-bold rounded-md cursor-pointer"
+                            onClick={() => openEditCategory(c)}
+                            className="p-1.5 text-slate-500 hover:text-slate-900 hover:bg-white rounded-lg border border-transparent hover:border-slate-200 cursor-pointer"
+                            title="Edit category"
                           >
-                            Confirm
+                            <Edit2 className="w-3.5 h-3.5" />
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDeleteCategoryId(null)}
-                            className="px-2 py-1 bg-white border border-slate-200 text-slate-600 text-[10px] font-semibold rounded-md cursor-pointer"
-                          >
-                            Cancel
-                          </button>
-                        </div>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteCategoryId(c.id)}
-                          className="p-1.5 text-rose-500 hover:text-rose-700 hover:bg-rose-50 rounded-lg cursor-pointer"
-                          title="Delete category"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                          {confirmDeleteCategoryId === c.id ? (
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteCategory(c.id)}
+                                className="px-2 py-1 bg-rose-600 text-white text-[10px] font-bold rounded-md cursor-pointer"
+                              >
+                                Confirm
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteCategoryId(null)}
+                                className="px-2 py-1 bg-white border border-slate-200 text-slate-600 text-[10px] font-semibold rounded-md cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteCategoryId(c.id)}
+                              className="p-1.5 text-rose-500 hover:text-rose-700 hover:bg-rose-50 rounded-lg cursor-pointer"
+                              title="Delete category"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </>
                       )}
                     </div>
                   </div>
@@ -1099,7 +1116,7 @@ export const TreatmentsListView: React.FC<TreatmentsListViewProps> = ({
           <div className="space-y-3">
             <div className="flex items-center justify-between border-b border-slate-100 pb-2">
               <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500">Configured Rules</h3>
-              {!isAddingRule && (
+              {allowManageFollowUpRules && !isAddingRule && (
                 <button
                   type="button"
                   onClick={() => setIsAddingRule(true)}
@@ -1116,13 +1133,15 @@ export const TreatmentsListView: React.FC<TreatmentsListViewProps> = ({
             ) : rulesList.length === 0 ? (
               <div className="p-8 text-center bg-slate-50 rounded-xl border border-dashed border-slate-200">
                 <p className="text-xs text-slate-500">No custom follow-up rules configured yet.</p>
-                <button
-                  type="button"
-                  onClick={() => setIsAddingRule(true)}
-                  className="mt-2 text-xs font-semibold text-[#0DA54F] hover:underline cursor-pointer"
-                >
-                  Configure first rule
-                </button>
+                {allowManageFollowUpRules && (
+                  <button
+                    type="button"
+                    onClick={() => setIsAddingRule(true)}
+                    className="mt-2 text-xs font-semibold text-[#0DA54F] hover:underline cursor-pointer"
+                  >
+                    Configure first rule
+                  </button>
+                )}
               </div>
             ) : (
               <div className="space-y-2">
@@ -1147,14 +1166,16 @@ export const TreatmentsListView: React.FC<TreatmentsListViewProps> = ({
                       <span className="px-2 py-1 bg-emerald-50 text-emerald-700 text-[10px] font-semibold rounded-md border border-emerald-200">
                         Active Protocol
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteFollowupRule(r.id)}
-                        className="p-1.5 text-rose-500 hover:text-rose-700 hover:bg-rose-50 rounded-lg cursor-pointer"
-                        title="Delete rule"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                      {allowManageFollowUpRules && (
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteFollowupRule(r.id)}
+                          className="p-1.5 text-rose-500 hover:text-rose-700 hover:bg-rose-50 rounded-lg cursor-pointer"
+                          title="Delete rule"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </div>
                   </div>
                 ))}
@@ -1437,9 +1458,16 @@ export const TreatmentsListView: React.FC<TreatmentsListViewProps> = ({
                     <td className="py-3.5 px-4 text-center">
                       <button
                         type="button"
-                        onClick={() => handleToggleTreatmentStatus(t)}
-                        title={t.is_active ? 'Click to deactivate service' : 'Click to activate service'}
-                        className="cursor-pointer"
+                        disabled={!allowManageCatalog}
+                        onClick={() => allowManageCatalog && handleToggleTreatmentStatus(t)}
+                        title={
+                          allowManageCatalog
+                            ? t.is_active
+                              ? 'Click to deactivate service'
+                              : 'Click to activate service'
+                            : 'Read-only status'
+                        }
+                        className={allowManageCatalog ? 'cursor-pointer' : 'cursor-default'}
                       >
                         {t.is_active ? (
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100">
@@ -1457,13 +1485,15 @@ export const TreatmentsListView: React.FC<TreatmentsListViewProps> = ({
 
                     {/* Actions */}
                     <td className="py-3.5 px-4 text-right space-x-1 whitespace-nowrap">
-                      <button
-                        onClick={() => openEditDrawer(t)}
-                        className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer"
-                        title="Edit treatment"
-                      >
-                        <Edit2 className="w-4 h-4" />
-                      </button>
+                      {allowManageCatalog && (
+                        <button
+                          onClick={() => openEditDrawer(t)}
+                          className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer"
+                          title="Edit treatment"
+                        >
+                          <Edit2 className="w-4 h-4" />
+                        </button>
+                      )}
 
                       <button
                         onClick={() => openFollowupRules(t)}
@@ -1481,32 +1511,34 @@ export const TreatmentsListView: React.FC<TreatmentsListViewProps> = ({
                         <Apple className="w-4 h-4" />
                       </button>
 
-                      {confirmDeleteTreatmentId === t.id ? (
-                        <span className="inline-flex items-center gap-1 ml-1">
+                      {allowManageCatalog && (
+                        confirmDeleteTreatmentId === t.id ? (
+                          <span className="inline-flex items-center gap-1 ml-1">
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteTreatment(t.id)}
+                              className="px-2 py-1 bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-bold rounded-md cursor-pointer"
+                            >
+                              Delete
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteTreatmentId(null)}
+                              className="px-1.5 py-1 bg-slate-100 text-slate-600 text-[10px] font-semibold rounded-md cursor-pointer"
+                            >
+                              No
+                            </button>
+                          </span>
+                        ) : (
                           <button
                             type="button"
-                            onClick={() => handleDeleteTreatment(t.id)}
-                            className="px-2 py-1 bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-bold rounded-md cursor-pointer"
+                            onClick={() => setConfirmDeleteTreatmentId(t.id)}
+                            className="p-1.5 text-rose-500 hover:text-rose-700 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
+                            title="Delete treatment"
                           >
-                            Delete
+                            <Trash2 className="w-4 h-4" />
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDeleteTreatmentId(null)}
-                            className="px-1.5 py-1 bg-slate-100 text-slate-600 text-[10px] font-semibold rounded-md cursor-pointer"
-                          >
-                            No
-                          </button>
-                        </span>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteTreatmentId(t.id)}
-                          className="p-1.5 text-rose-500 hover:text-rose-700 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
-                          title="Delete treatment"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
+                        )
                       )}
                     </td>
                   </tr>

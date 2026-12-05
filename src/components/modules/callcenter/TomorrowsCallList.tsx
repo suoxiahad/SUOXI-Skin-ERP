@@ -994,11 +994,13 @@ export const TomorrowsCallList: React.FC = () => {
                     className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white text-xs font-medium focus:outline-none focus:ring-2 focus:ring-[#0DA54F]/20 focus:border-[#0DA54F]"
                   >
                     <option value="">Select a clinical SMS template to send...</option>
-                    {smsTemplates.map((tmpl) => (
-                      <option key={tmpl.id} value={tmpl.id}>
-                        {tmpl.name} [{tmpl.category}]
-                      </option>
-                    ))}
+                    {smsTemplates
+                      .filter((tmpl) => tmpl.category !== 'security')
+                      .map((tmpl) => (
+                        <option key={tmpl.id} value={tmpl.id}>
+                          {tmpl.name} [{tmpl.category}]
+                        </option>
+                      ))}
                   </select>
                 </div>
 

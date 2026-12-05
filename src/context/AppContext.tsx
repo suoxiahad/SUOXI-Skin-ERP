@@ -640,7 +640,14 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     return mePayload.user;
   };
 
-  const refreshCurrentUser = async (): Promise<User | null> => {
+  const lastUserRefreshAtRef = useRef<number>(0);
+
+  const refreshCurrentUser = async (force = false): Promise<User | null> => {
+    const now = Date.now();
+    if (!force && now - lastUserRefreshAtRef.current < 20_000) {
+      return currentUserRef.current;
+    }
+    lastUserRefreshAtRef.current = now;
     try {
       const mePayload = await api.auth.meWithMeta();
       isAuthenticatedRef.current = true;
@@ -806,6 +813,22 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
+  }, []);
+
+  // Re-sync role permissions & overrides when user switches back to this tab
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    const syncPermissionsOnResume = () => {
+      if (!isAuthenticatedRef.current) return;
+      if (document.visibilityState === 'hidden') return;
+      void refreshCurrentUser(false);
+    };
+    window.addEventListener('focus', syncPermissionsOnResume);
+    document.addEventListener('visibilitychange', syncPermissionsOnResume);
+    return () => {
+      window.removeEventListener('focus', syncPermissionsOnResume);
+      document.removeEventListener('visibilitychange', syncPermissionsOnResume);
+    };
   }, []);
 
   const addToast = (toast: Omit<ToastMessage, 'id'>) => {
