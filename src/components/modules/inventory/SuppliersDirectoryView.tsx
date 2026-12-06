@@ -41,7 +41,7 @@ export const SuppliersDirectoryView: React.FC = () => {
     phone: '',
     email: '',
     address: '',
-    brandsSupplied: 'Mesoestetic, SkinCeuticals',
+    brandsSupplied: '',
     paymentTerms: 'Net 30' as Supplier['paymentTerms'],
     balanceDueBDT: 0,
   };

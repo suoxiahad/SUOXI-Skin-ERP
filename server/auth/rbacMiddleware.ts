@@ -9,7 +9,12 @@ import type { AuthedRequest } from './productionAuth.ts';
 import { getRequestAuthUser } from './requestContext.ts';
 import { isPostgresConfigured, pgQuery } from '../db/pgPool.ts';
 import { sendPgError } from '../repositories/pgHelpers.ts';
-import { ALL_PERMISSION_KEYS } from '../../src/utils/permissionCatalog.ts';
+import {
+  ALL_MENU_PERMISSION_KEYS,
+  ALL_PERMISSION_KEYS,
+  MENU_CONFIGURED_KEY,
+  materializeMenuPermissionsIfNeeded,
+} from '../../src/utils/permissionCatalog.ts';
 
 export const ROLE_DEFAULT_PERMISSIONS: Record<string, string[]> = {
   super_admin: ['*'],
@@ -208,6 +213,16 @@ export async function resolveEffectivePermissions(user: User): Promise<Set<strin
 
   const perms = new Set<string>(basePermissions ?? ROLE_DEFAULT_PERMISSIONS[user.role] ?? []);
 
+  const hasMenuOverride =
+    allowOverrides.some((p) => p.startsWith('menu:')) ||
+    denyOverrides.some((p) => p.startsWith('menu:'));
+
+  if (hasMenuOverride && !perms.has('*') && !perms.has(MENU_CONFIGURED_KEY)) {
+    for (const k of materializeMenuPermissionsIfNeeded(Array.from(perms))) {
+      perms.add(k);
+    }
+  }
+
   for (const p of allowOverrides) {
     perms.add(p);
   }
@@ -219,6 +234,12 @@ export async function resolveEffectivePermissions(user: User): Promise<Set<strin
       if (perms.has('*')) {
         perms.delete('*');
         for (const k of ALL_PERMISSION_KEYS) perms.add(k);
+        perms.add(MENU_CONFIGURED_KEY);
+        for (const mk of ALL_MENU_PERMISSION_KEYS) perms.add(mk);
+      } else if (denyDomain === 'menu' && perms.has('menu:*')) {
+        perms.delete('menu:*');
+        perms.add(MENU_CONFIGURED_KEY);
+        for (const mk of ALL_MENU_PERMISSION_KEYS) perms.add(mk);
       } else if (denyDomain && perms.has(`${denyDomain}:*`)) {
         perms.delete(`${denyDomain}:*`);
         for (const k of ALL_PERMISSION_KEYS) {

@@ -107,13 +107,13 @@ export const QuickBookModal: React.FC<QuickBookModalProps> = ({
       }
     }).catch(() => {});
 
-    api.users.list({ status: 'active' }).then((users) => {
+    api.users.list({ status: 'active', role: 'doctor' }).then((users) => {
       const clinicians = (users || [])
-        .filter((u) => ['doctor', 'therapist', 'super_admin'].includes(String(u.role || '').toLowerCase()))
+        .filter((u) => String(u.role || '').toLowerCase() === 'doctor')
         .map((u) => ({
           id: u.id,
           name: u.name,
-          title: u.specialization || u.designation || (u.role === 'therapist' ? 'Aesthetic Therapist' : 'Dermatologist'),
+          title: u.specialization || u.designation || 'Dermatologist',
         }));
       setDoctorsList([
         { id: 'usr-duty', name: 'Duty Doctor', title: 'On-Duty Medical Officer' },

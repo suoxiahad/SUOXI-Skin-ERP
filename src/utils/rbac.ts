@@ -4,6 +4,7 @@
  */
 
 import type { User, UserRole } from '../types/index.ts';
+import { isMenuViewGranted } from './permissionCatalog.ts';
 
 export const CLIENT_ROLE_DEFAULT_PERMISSIONS: Record<string, string[]> = {
   super_admin: ['*'],
@@ -148,166 +149,7 @@ export function canAccessView(user: User | null | undefined, viewId: string): bo
   if (viewId === 'login') return true;
   if (!user) return false;
   if (user.role === 'super_admin') return true;
-
-  switch (viewId) {
-    case 'dashboard':
-      return user.role !== 'patient' && hasAnyPermission(user, ['reports:read', 'reports:*']);
-
-    case 'reception-checkin':
-    case 'reception':
-      return hasPermission(user, 'patients:create') && hasPermission(user, 'appointments:update');
-
-    case 'appointments':
-    case 'calendar':
-      return hasAnyPermission(user, ['appointments:read', 'appointments:create', 'appointments:update']);
-
-    case 'call-center':
-      return hasAnyPermission(user, ['call_center:read', 'call_center:update', 'call_center:*']);
-
-    case 'patients':
-      return hasPermission(user, 'patients:read');
-
-    case 'treatments':
-    case 'treatment-list':
-    case 'guidance':
-    case 'lifestyle':
-      return hasAnyPermission(user, ['catalog:read', 'catalog:create', 'catalog:*']);
-
-    case 'add-treatment':
-    case 'add-category':
-      return hasAnyPermission(user, ['catalog:create', 'catalog:*']);
-
-    case 'sessions':
-    case 'packages':
-      return hasAnyPermission(user, ['packages:read', 'packages:create', 'packages:*', 'sessions:*']);
-
-    case 'package-list':
-      return hasAnyPermission(user, ['packages:read', 'packages:create', 'packages:*']);
-
-    case 'patient-sessions':
-      return hasAnyPermission(user, ['sessions:*', 'sessions:create', 'sessions:update', 'packages:deduct']);
-
-    case 'add-package':
-      return hasAnyPermission(user, ['packages:create', 'packages:*']);
-
-    case 'consultation-desk':
-    case 'doctor':
-    case 'consultations':
-      return hasAnyPermission(user, ['consultations:read', 'consultations:create', 'consultations:*']);
-
-    case 'prescription-list':
-    case 'prescriptions':
-      return hasAnyPermission(user, ['prescriptions:read', 'prescriptions:create', 'prescriptions:*']);
-
-    case 'medical-documents':
-    case 'documents':
-      return hasAnyPermission(user, ['files:read', 'files:upload', 'files:*']);
-
-    case 'rx-protocols':
-      return hasAnyPermission(user, ['rx_protocols:*', 'rx_protocols:read', 'rx_protocols:create']);
-
-    case 'billing-counter':
-    case 'billing':
-    case 'billing-closing':
-    case 'billing-sales-report':
-    case 'sales-report':
-      return hasAnyPermission(user, [
-        'billing:*',
-        'billing:read',
-        'billing:create',
-        'payments:create',
-        'daily_closing:manage',
-        'daily_closing:*',
-      ]);
-
-    case 'billing-invoices':
-    case 'invoices':
-      return hasAnyPermission(user, ['invoices:read', 'invoices:void', 'invoices:*', 'billing:*']);
-
-    case 'inventory-stock':
-    case 'inventory':
-      return hasAnyPermission(user, ['inventory:read', 'inventory:*']);
-
-    case 'inventory-products':
-    case 'inventory-purchases':
-    case 'inventory-adjustments':
-    case 'inventory-suppliers':
-      return hasAnyPermission(user, [
-        'inventory:create',
-        'inventory:adjust',
-        'inventory:*',
-        'suppliers:manage',
-        'suppliers:*',
-        'purchase_orders:manage',
-        'purchase_orders:*',
-      ]);
-
-    case 'store-stock':
-    case 'store':
-      return hasAnyPermission(user, ['store:manage', 'store:*']);
-
-    case 'store-requisitions':
-      return hasAnyPermission(user, ['store:request', 'store:manage', 'store:*']);
-
-    case 'store-instruments':
-      return hasAnyPermission(user, ['store:read', 'store:manage', 'store:*']);
-
-    case 'store-ledger':
-      return hasAnyPermission(user, ['store:reports', 'store:manage', 'store:*']);
-
-    case 'referrals':
-    case 'referrals-directory':
-    case 'referrals-commissions':
-      return hasAnyPermission(user, ['referrals:read', 'referrals:*']);
-
-    case 'referrals-rules':
-      return hasAnyPermission(user, ['referrals:*', 'referrals:update']);
-
-    case 'referrals-payouts':
-      return hasAnyPermission(user, ['referrals:payout', 'referrals:*']);
-
-    case 'integration-sms':
-      return hasAnyPermission(user, [
-        'notifications:read',
-        'notifications:send',
-        'notifications:manage',
-        'notifications:*',
-      ]);
-
-    case 'integration-email':
-      return hasAnyPermission(user, ['notifications:manage', 'notifications:*']);
-
-    case 'users-staff':
-    case 'users':
-      return hasAnyPermission(user, ['users:read', 'users:create', 'users:update', 'users:roles', 'users:*']);
-
-    case 'users-roles':
-      return hasAnyPermission(user, ['users:roles', 'users:*']);
-
-    case 'users-security':
-      return hasAnyPermission(user, ['users:security', 'users:roles', 'users:*']);
-
-    case 'users-doctors':
-    case 'users-roster':
-      return hasAnyPermission(user, ['users:read', 'users:create', 'users:update', 'users:*']);
-
-    case 'audit':
-      return hasAnyPermission(user, ['audit:read', 'audit:*', 'settings:read', 'settings:*']);
-
-    case 'settings-general':
-    case 'settings-access-control':
-    case 'settings-security':
-    case 'settings-scheduling':
-    case 'settings-backup':
-    case 'settings':
-      return hasAnyPermission(user, ['settings:read', 'settings:update', 'settings:*']);
-
-    case 'portal':
-      return user.role === 'patient' || hasAnyPermission(user, ['portal_accounts:*', 'portal_accounts:read']);
-
-    default:
-      return false;
-  }
+  return isMenuViewGranted(getEffectivePermissions(user), viewId, user.role);
 }
 
 export function resolveEffectiveViewId(params: {
@@ -376,18 +218,49 @@ export function getDefaultHomePathForUser(user: User | null | undefined): string
 
   const fallbackCandidates: Array<{ view: string; path: string }> = [
     { view: 'dashboard', path: '/dashboard' },
+    { view: 'reception-checkin', path: '/crm/reception' },
     { view: 'appointments', path: '/crm/appointments' },
-    { view: 'patients', path: '/patients' },
-    { view: 'consultation-desk', path: '/consultation/desk' },
-    { view: 'patient-sessions', path: '/packages/sessions' },
-    { view: 'billing-counter', path: '/billing/counter' },
-    { view: 'inventory-stock', path: '/inventory/stock' },
-    { view: 'store-requisitions', path: '/store/requisitions' },
-    { view: 'store-stock', path: '/store/stock' },
     { view: 'call-center', path: '/crm/followups' },
+    { view: 'patients', path: '/crm/patients' },
+    { view: 'treatment-list', path: '/treatments' },
+    { view: 'add-treatment', path: '/treatments/new' },
+    { view: 'add-category', path: '/treatments/categories' },
+    { view: 'package-list', path: '/packages' },
+    { view: 'patient-sessions', path: '/packages/sessions' },
+    { view: 'add-package', path: '/packages/new' },
+    { view: 'consultation-desk', path: '/consultation/desk' },
+    { view: 'prescription-list', path: '/consultation/prescriptions' },
+    { view: 'medical-documents', path: '/consultation/documents' },
+    { view: 'rx-protocols', path: '/consultation/protocols' },
+    { view: 'billing-counter', path: '/billing/counter' },
+    { view: 'billing-invoices', path: '/billing/invoices' },
+    { view: 'billing-closing', path: '/billing/closing' },
+    { view: 'billing-sales-report', path: '/billing/sales-report' },
+    { view: 'inventory-stock', path: '/inventory/stock' },
+    { view: 'inventory-products', path: '/inventory/products' },
+    { view: 'inventory-purchases', path: '/inventory/purchases' },
+    { view: 'inventory-adjustments', path: '/inventory/adjustments' },
+    { view: 'inventory-suppliers', path: '/inventory/suppliers' },
+    { view: 'store-stock', path: '/store/stock' },
+    { view: 'store-requisitions', path: '/store/requisitions' },
+    { view: 'store-instruments', path: '/store/instruments' },
+    { view: 'store-ledger', path: '/store/ledger' },
     { view: 'referrals-directory', path: '/referrals/directory' },
+    { view: 'referrals-commissions', path: '/referrals/commissions' },
+    { view: 'referrals-rules', path: '/referrals/rules' },
+    { view: 'referrals-payouts', path: '/referrals/payouts' },
+    { view: 'integration-sms', path: '/integration/sms' },
+    { view: 'integration-email', path: '/integration/email' },
     { view: 'users-staff', path: '/users/staff' },
+    { view: 'users-roles', path: '/users/roles' },
+    { view: 'users-doctors', path: '/users/doctors' },
+    { view: 'users-roster', path: '/users/roster' },
+    { view: 'users-security', path: '/users/security' },
     { view: 'settings-general', path: '/settings/general' },
+    { view: 'settings-access-control', path: '/settings/access-control' },
+    { view: 'settings-security', path: '/settings/security' },
+    { view: 'settings-scheduling', path: '/settings/scheduling' },
+    { view: 'settings-backup', path: '/settings/backup' },
   ];
 
   for (const candidate of fallbackCandidates) {

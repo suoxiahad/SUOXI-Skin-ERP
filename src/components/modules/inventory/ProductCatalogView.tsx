@@ -1,38 +1,59 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   Boxes,
   Plus,
   Search,
   RefreshCw,
   Check,
-  AlertCircle,
-  Tag,
-  Percent,
   Barcode,
-  Layers,
   Sparkles,
-  ArrowRight,
-  ChevronDown,
-  Building2,
-  FileText,
   SlidersHorizontal,
   Edit3,
   Archive,
   RotateCcw,
   AlertTriangle,
+  Trash2,
+  X,
 } from 'lucide-react';
 import { useApp } from '../../../context/AppContext.tsx';
 import { api } from '../../../api/client.ts';
-import type { InventoryItem, ProductType } from '../../../types/index.ts';
+import { DEFAULT_PRODUCT_CATALOG_OPTIONS } from '../../../constants/productCatalogDefaults.ts';
+import type {
+  InventoryItem,
+  ProductCatalogOptions,
+  ProductOptionItem,
+  ProductType,
+} from '../../../types/index.ts';
 import { formatBDT, formatDateDhaka, getDhakaDateOffsetISO } from '../../../utils/format.ts';
 import { TableSkeleton } from '../../common/Skeleton.tsx';
 import { EmptyState } from '../../common/EmptyState.tsx';
+
+type OptionsTab = 'categories' | 'classifications' | 'units';
+
+function toOptionSlug(label: string, existingValues: Set<string>, fallbackPrefix: string): string {
+  const base =
+    label
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 32) || fallbackPrefix;
+  let candidate = base;
+  let suffix = 2;
+  while (existingValues.has(candidate.toLowerCase())) {
+    candidate = `${base}_${suffix}`;
+    suffix++;
+  }
+  return candidate;
+}
 
 export const ProductCatalogView: React.FC = () => {
   const { addToast, language, navigate, activeBranchId } = useApp();
   const isBn = language === 'bn';
 
   const [products, setProducts] = useState<InventoryItem[]>([]);
+  const [catalogOptions, setCatalogOptions] = useState<ProductCatalogOptions>(
+    DEFAULT_PRODUCT_CATALOG_OPTIONS
+  );
   const [isLoading, setIsLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('all');
@@ -41,29 +62,71 @@ export const ProductCatalogView: React.FC = () => {
   const [showAddForm, setShowAddForm] = useState(false);
   const [editingProduct, setEditingProduct] = useState<InventoryItem | null>(null);
 
-  // Form State for New Product (Empty by default)
-  const emptyFormState = {
-    name: '',
-    brand: '',
-    category: 'Serums & Peels' as InventoryItem['category'],
-    productType: 'retail' as ProductType,
-    unit: 'bottles' as InventoryItem['unit'],
-    unitCostBDT: '' as unknown as number,
-    sellingPriceBDT: '' as unknown as number,
-    currentStock: '' as unknown as number,
-    reorderLevel: '' as unknown as number,
-    batchNumber: '',
-    expiryDate: '',
-    barcode: '',
-    sku: '',
-    usageProtocol: '',
-    description: '',
-  };
+  // Taxonomy Manager Modal State
+  const [isOptionsModalOpen, setIsOptionsModalOpen] = useState(false);
+  const [optionsTab, setOptionsTab] = useState<OptionsTab>('categories');
+  const [isSavingOptions, setIsSavingOptions] = useState(false);
 
-  const [formData, setFormData] = useState(emptyFormState);
+  const [newCategoryInput, setNewCategoryInput] = useState('');
+  const [editingCategoryIndex, setEditingCategoryIndex] = useState<number | null>(null);
+  const [editingCategoryText, setEditingCategoryText] = useState('');
+
+  const [newClassificationLabel, setNewClassificationLabel] = useState('');
+  const [editingClassIndex, setEditingClassIndex] = useState<number | null>(null);
+  const [editingClassLabel, setEditingClassLabel] = useState('');
+
+  const [newUnitLabel, setNewUnitLabel] = useState('');
+  const [editingUnitIndex, setEditingUnitIndex] = useState<number | null>(null);
+  const [editingUnitLabel, setEditingUnitLabel] = useState('');
+
+  const buildEmptyFormState = useCallback(
+    (opts: ProductCatalogOptions) => ({
+      name: '',
+      brand: '',
+      category: (opts.categories[0] || 'Serums & Peels') as InventoryItem['category'],
+      productType: (opts.classifications[0]?.value || 'retail') as ProductType,
+      unit: (opts.units[0]?.value || 'bottles') as InventoryItem['unit'],
+      unitCostBDT: '' as unknown as number,
+      sellingPriceBDT: '' as unknown as number,
+      currentStock: '' as unknown as number,
+      reorderLevel: '' as unknown as number,
+      batchNumber: '',
+      expiryDate: '',
+      barcode: '',
+      sku: '',
+      usageProtocol: '',
+      description: '',
+    }),
+    []
+  );
+
+  const [formData, setFormData] = useState(() => buildEmptyFormState(DEFAULT_PRODUCT_CATALOG_OPTIONS));
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  const fetchProducts = async () => {
+  const fetchCatalogOptions = useCallback(async () => {
+    try {
+      const opts = await api.inventory.getCatalogOptions();
+      if (opts && Array.isArray(opts.categories)) {
+        setCatalogOptions(opts);
+        setFormData((prev) => ({
+          ...prev,
+          category: opts.categories.includes(prev.category)
+            ? prev.category
+            : opts.categories[0] || prev.category,
+          productType: opts.classifications.some((c) => c.value === prev.productType)
+            ? prev.productType
+            : opts.classifications[0]?.value || prev.productType,
+          unit: opts.units.some((u) => u.value === prev.unit)
+            ? prev.unit
+            : opts.units[0]?.value || prev.unit,
+        }));
+      }
+    } catch {
+      // Keep defaults silently if endpoint unavailable
+    }
+  }, []);
+
+  const fetchProducts = useCallback(async () => {
     setIsLoading(true);
     try {
       const list = await api.inventory.list({
@@ -81,7 +144,11 @@ export const ProductCatalogView: React.FC = () => {
     } finally {
       setIsLoading(false);
     }
-  };
+  }, [activeBranchId, categoryFilter, searchQuery, addToast, isBn]);
+
+  useEffect(() => {
+    fetchCatalogOptions();
+  }, [fetchCatalogOptions]);
 
   useEffect(() => {
     fetchProducts();
@@ -98,7 +165,8 @@ export const ProductCatalogView: React.FC = () => {
         p.name.toLowerCase().includes(q) ||
         (p.brand || '').toLowerCase().includes(q) ||
         (p.itemCode || '').toLowerCase().includes(q) ||
-        (p.sku || '').toLowerCase().includes(q);
+        (p.sku || '').toLowerCase().includes(q) ||
+        (p.barcode || '').toLowerCase().includes(q);
       if (!match) return false;
     }
     return true;
@@ -112,6 +180,177 @@ export const ProductCatalogView: React.FC = () => {
       ? Math.round(((sellingPrice - unitCost) / sellingPrice) * 100)
       : 0;
 
+  const openOptionsModal = (tab: OptionsTab) => {
+    setOptionsTab(tab);
+    setEditingCategoryIndex(null);
+    setEditingClassIndex(null);
+    setEditingUnitIndex(null);
+    setIsOptionsModalOpen(true);
+  };
+
+  const persistCatalogOptions = async (
+    next: Partial<ProductCatalogOptions> & { renamedCategories?: Array<{ from: string; to: string }> },
+    successMsg: string
+  ) => {
+    setIsSavingOptions(true);
+    try {
+      const updated = await api.inventory.updateCatalogOptions(next);
+      setCatalogOptions(updated);
+      if (next.renamedCategories && next.renamedCategories.length > 0) {
+        const renameMap = new Map(next.renamedCategories.map((r) => [r.from, r.to]));
+        setCategoryFilter((prev) => renameMap.get(prev) || prev);
+        setFormData((prev) => ({
+          ...prev,
+          category: renameMap.get(prev.category) || prev.category,
+        }));
+        await fetchProducts();
+      } else {
+        setFormData((prev) => ({
+          ...prev,
+          category: updated.categories.includes(prev.category)
+            ? prev.category
+            : updated.categories[0] || prev.category,
+          productType: updated.classifications.some((c) => c.value === prev.productType)
+            ? prev.productType
+            : updated.classifications[0]?.value || prev.productType,
+          unit: updated.units.some((u) => u.value === prev.unit)
+            ? prev.unit
+            : updated.units[0]?.value || prev.unit,
+        }));
+      }
+      addToast({ type: 'success', title: isBn ? 'অপশন সংরক্ষিত' : 'Catalog Options Saved', description: successMsg });
+    } catch (err: unknown) {
+      addToast({
+        type: 'error',
+        title: isBn ? 'সংরক্ষণ ব্যর্থ' : 'Failed to update options',
+        description: (err as Error).message,
+      });
+    } finally {
+      setIsSavingOptions(false);
+    }
+  };
+
+  // --- Category CRUD handlers ---
+  const handleAddCategory = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = newCategoryInput.trim();
+    if (!clean) return;
+    if (catalogOptions.categories.some((c) => c.toLowerCase() === clean.toLowerCase())) {
+      addToast({ type: 'error', title: 'Duplicate Category', description: `"${clean}" already exists.` });
+      return;
+    }
+    const nextCats = [...catalogOptions.categories, clean];
+    await persistCatalogOptions({ categories: nextCats }, `Category "${clean}" added.`);
+    setNewCategoryInput('');
+  };
+
+  const handleSaveEditCategory = async (idx: number) => {
+    const oldName = catalogOptions.categories[idx];
+    const clean = editingCategoryText.trim();
+    if (!clean || !oldName) return;
+    if (clean === oldName) {
+      setEditingCategoryIndex(null);
+      return;
+    }
+    if (catalogOptions.categories.some((c, i) => i !== idx && c.toLowerCase() === clean.toLowerCase())) {
+      addToast({ type: 'error', title: 'Duplicate Category', description: `"${clean}" already exists.` });
+      return;
+    }
+    const nextCats = catalogOptions.categories.map((c, i) => (i === idx ? clean : c));
+    await persistCatalogOptions(
+      { categories: nextCats, renamedCategories: [{ from: oldName, to: clean }] },
+      `Renamed "${oldName}" to "${clean}".`
+    );
+    setEditingCategoryIndex(null);
+  };
+
+  const handleRemoveCategory = async (idx: number) => {
+    if (catalogOptions.categories.length <= 1) {
+      addToast({ type: 'error', title: 'Cannot Remove', description: 'At least one category must remain.' });
+      return;
+    }
+    const removed = catalogOptions.categories[idx];
+    const nextCats = catalogOptions.categories.filter((_, i) => i !== idx);
+    if (categoryFilter === removed) setCategoryFilter('all');
+    await persistCatalogOptions({ categories: nextCats }, `Removed category "${removed}".`);
+  };
+
+  // --- Classification CRUD handlers ---
+  const handleAddClassification = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = newClassificationLabel.trim();
+    if (!clean) return;
+    if (catalogOptions.classifications.some((c) => c.label.toLowerCase() === clean.toLowerCase())) {
+      addToast({ type: 'error', title: 'Duplicate Classification', description: `"${clean}" already exists.` });
+      return;
+    }
+    const existingValues = new Set(catalogOptions.classifications.map((c) => c.value));
+    const value = toOptionSlug(clean, existingValues, 'class');
+    const nextList: ProductOptionItem[] = [...catalogOptions.classifications, { value, label: clean }];
+    await persistCatalogOptions({ classifications: nextList }, `Classification "${clean}" added.`);
+    setNewClassificationLabel('');
+  };
+
+  const handleSaveEditClassification = async (idx: number) => {
+    const clean = editingClassLabel.trim();
+    if (!clean) return;
+    const nextList = catalogOptions.classifications.map((c, i) =>
+      i === idx ? { ...c, label: clean } : c
+    );
+    await persistCatalogOptions({ classifications: nextList }, `Classification updated to "${clean}".`);
+    setEditingClassIndex(null);
+  };
+
+  const handleRemoveClassification = async (idx: number) => {
+    if (catalogOptions.classifications.length <= 1) {
+      addToast({ type: 'error', title: 'Cannot Remove', description: 'At least one classification must remain.' });
+      return;
+    }
+    const removed = catalogOptions.classifications[idx];
+    const nextList = catalogOptions.classifications.filter((_, i) => i !== idx);
+    await persistCatalogOptions({ classifications: nextList }, `Removed classification "${removed.label}".`);
+  };
+
+  // --- Unit CRUD handlers ---
+  const handleAddUnit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = newUnitLabel.trim();
+    if (!clean) return;
+    if (
+      catalogOptions.units.some(
+        (u) => u.label.toLowerCase() === clean.toLowerCase() || u.value.toLowerCase() === clean.toLowerCase()
+      )
+    ) {
+      addToast({ type: 'error', title: 'Duplicate Unit', description: `"${clean}" already exists.` });
+      return;
+    }
+    const existingValues = new Set(catalogOptions.units.map((u) => u.value));
+    const value = toOptionSlug(clean, existingValues, 'unit');
+    const nextList: ProductOptionItem[] = [...catalogOptions.units, { value, label: clean }];
+    await persistCatalogOptions({ units: nextList }, `Unit "${clean}" added.`);
+    setNewUnitLabel('');
+  };
+
+  const handleSaveEditUnit = async (idx: number) => {
+    const clean = editingUnitLabel.trim();
+    if (!clean) return;
+    const nextList = catalogOptions.units.map((u, i) =>
+      i === idx ? { ...u, label: clean } : u
+    );
+    await persistCatalogOptions({ units: nextList }, `Unit updated to "${clean}".`);
+    setEditingUnitIndex(null);
+  };
+
+  const handleRemoveUnit = async (idx: number) => {
+    if (catalogOptions.units.length <= 1) {
+      addToast({ type: 'error', title: 'Cannot Remove', description: 'At least one unit must remain.' });
+      return;
+    }
+    const removed = catalogOptions.units[idx];
+    const nextList = catalogOptions.units.filter((_, i) => i !== idx);
+    await persistCatalogOptions({ units: nextList }, `Removed unit "${removed.label}".`);
+  };
+
   const startEditProduct = (p: InventoryItem) => {
     setEditingProduct(p);
     setShowAddForm(true);
@@ -119,7 +358,7 @@ export const ProductCatalogView: React.FC = () => {
       name: p.name,
       brand: p.brand || '',
       category: p.category,
-      productType: p.productType || 'retail',
+      productType: p.productType || catalogOptions.classifications[0]?.value || 'retail',
       unit: p.unit,
       unitCostBDT: p.unitCostBDT,
       sellingPriceBDT: p.sellingPriceBDT,
@@ -193,6 +432,9 @@ export const ProductCatalogView: React.FC = () => {
           reorderLevel: Number(formData.reorderLevel) || 5,
           batchNumber: formData.batchNumber.trim() || undefined,
           expiryDate: formData.expiryDate || undefined,
+          barcode: formData.barcode.trim() || undefined,
+          sku: formData.sku.trim() || undefined,
+          usageProtocol: formData.usageProtocol.trim() || undefined,
         });
         setProducts((prev) => [created, ...prev]);
         addToast({
@@ -205,7 +447,7 @@ export const ProductCatalogView: React.FC = () => {
       window.dispatchEvent(new CustomEvent('inventory-updated'));
       setShowAddForm(false);
       setEditingProduct(null);
-      setFormData(emptyFormState);
+      setFormData(buildEmptyFormState(catalogOptions));
     } catch (err: unknown) {
       addToast({
         type: 'error',
@@ -215,6 +457,36 @@ export const ProductCatalogView: React.FC = () => {
     } finally {
       setIsSubmitting(false);
     }
+  };
+
+  // Ensure current form value always renders cleanly even if previously removed from catalog options
+  const categoryOptionsForSelect = catalogOptions.categories.includes(formData.category)
+    ? catalogOptions.categories
+    : [formData.category, ...catalogOptions.categories].filter(Boolean);
+
+  const classificationOptionsForSelect = catalogOptions.classifications.some(
+    (c) => c.value === formData.productType
+  )
+    ? catalogOptions.classifications
+    : formData.productType
+    ? [{ value: formData.productType, label: formData.productType }, ...catalogOptions.classifications]
+    : catalogOptions.classifications;
+
+  const unitOptionsForSelect = catalogOptions.units.some((u) => u.value === formData.unit)
+    ? catalogOptions.units
+    : formData.unit
+    ? [{ value: formData.unit, label: formData.unit }, ...catalogOptions.units]
+    : catalogOptions.units;
+
+  const getClassificationDisplay = (val?: string) => {
+    const key = val || 'retail';
+    const found = catalogOptions.classifications.find((c) => c.value === key);
+    if (key === 'retail') return { label: found?.label || 'Retail OTC', style: 'bg-blue-50 text-blue-700 border-blue-200' };
+    if (key === 'consumable')
+      return { label: found?.label || 'Clinic Consumable', style: 'bg-purple-50 text-purple-700 border-purple-200' };
+    if (key === 'dual_use')
+      return { label: found?.label || 'Dual-Use', style: 'bg-emerald-50 text-emerald-700 border-emerald-200' };
+    return { label: found?.label || key, style: 'bg-teal-50 text-teal-700 border-teal-200' };
   };
 
   return (
@@ -228,11 +500,18 @@ export const ProductCatalogView: React.FC = () => {
           <p className="text-xs text-slate-500 mt-0.5">
             {isBn
               ? 'স্কিন কেয়ার পণ্য, কেমিক্যাল পিল, ড্রাগস ও ফিলার প্রডাক্টের মাস্টার মূল্যতালিকা ও কনফিগারেশন'
-              : 'Master listing of retail skincare formulations, dermal injectables, chemical peels, and clinical supplies.'}
+              : 'Master listing of retail skincare products, dermal injectables, chemical peels, and clinical supplies.'}
           </p>
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex items-center gap-2.5 flex-wrap">
+          <button
+            onClick={() => openOptionsModal('categories')}
+            className="px-3.5 py-2 rounded-xl bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer shadow-2xs"
+          >
+            <SlidersHorizontal className="w-4 h-4 text-slate-600" />
+            <span>{isBn ? 'ক্যাটাগরি ও অপশন ম্যানেজ' : 'Manage Options'}</span>
+          </button>
           <button
             onClick={() => navigate('/inventory/stock')}
             className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
@@ -244,7 +523,7 @@ export const ProductCatalogView: React.FC = () => {
             onClick={() => {
               if (!showAddForm) {
                 setEditingProduct(null);
-                setFormData(emptyFormState);
+                setFormData(buildEmptyFormState(catalogOptions));
               } else {
                 setEditingProduct(null);
               }
@@ -285,7 +564,7 @@ export const ProductCatalogView: React.FC = () => {
               onClick={() => {
                 setShowAddForm(false);
                 setEditingProduct(null);
-                setFormData(emptyFormState);
+                setFormData(buildEmptyFormState(catalogOptions));
               }}
               className="text-slate-400 hover:text-slate-600 text-xs cursor-pointer"
             >
@@ -298,7 +577,7 @@ export const ProductCatalogView: React.FC = () => {
               {/* Product Name */}
               <div className="md:col-span-2 space-y-1">
                 <label className="font-semibold text-slate-700">
-                  {isBn ? 'পণ্যের নাম ও ফর্মুলেশন *' : 'Product Name & Formulation *'}
+                  {isBn ? 'পণ্যের নাম *' : 'Product Name *'}
                 </label>
                 <input
                   type="text"
@@ -325,56 +604,85 @@ export const ProductCatalogView: React.FC = () => {
 
               {/* Category */}
               <div className="space-y-1">
-                <label className="font-semibold text-slate-700">{isBn ? 'ক্যাটাগরি' : 'Category'}</label>
+                <div className="flex items-center justify-between">
+                  <label className="font-semibold text-slate-700">{isBn ? 'ক্যাটাগরি' : 'Category'}</label>
+                  <button
+                    type="button"
+                    onClick={() => openOptionsModal('categories')}
+                    className="text-[11px] font-semibold text-[#0DA54F] hover:underline cursor-pointer"
+                  >
+                    {isBn ? 'সম্পাদনা / যুক্ত করুন' : 'Edit / Add'}
+                  </button>
+                </div>
                 <select
                   value={formData.category}
-                  onChange={(e) => setFormData({ ...formData, category: e.target.value as any })}
+                  onChange={(e) => setFormData({ ...formData, category: e.target.value })}
                   className="w-full p-2.5 border border-slate-200 rounded-lg bg-white"
                 >
-                  <option value="Serums & Peels">Serums & Peels</option>
-                  <option value="Laser Consumables">Laser Consumables</option>
-                  <option value="Injectables">Injectables (Botox & Fillers)</option>
-                  <option value="Post-Care Creams">Post-Care Creams & Sunscreens</option>
-                  <option value="Disposables">Disposables & Consumables</option>
+                  {categoryOptionsForSelect.map((cat) => (
+                    <option key={cat} value={cat}>
+                      {cat}
+                    </option>
+                  ))}
                 </select>
               </div>
 
-              {/* Product Type (Retail vs Consumable vs Dual) */}
+              {/* Product Classification */}
               <div className="space-y-1">
-                <label className="font-semibold text-slate-700">
-                  {isBn ? 'প্রডাক্ট ধরন (Type) *' : 'Product Classification *'}
-                </label>
+                <div className="flex items-center justify-between">
+                  <label className="font-semibold text-slate-700">
+                    {isBn ? 'প্রডাক্ট ধরন (Type) *' : 'Product Classification *'}
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => openOptionsModal('classifications')}
+                    className="text-[11px] font-semibold text-[#0DA54F] hover:underline cursor-pointer"
+                  >
+                    {isBn ? 'সম্পাদনা / যুক্ত করুন' : 'Edit / Add'}
+                  </button>
+                </div>
                 <select
                   value={formData.productType}
-                  onChange={(e) => setFormData({ ...formData, productType: e.target.value as any })}
+                  onChange={(e) => setFormData({ ...formData, productType: e.target.value })}
                   className="w-full p-2.5 border border-slate-200 rounded-lg bg-white font-semibold text-slate-800"
                 >
-                  <option value="retail">Retail Skincare (কাউন্টারে বিক্রয়)</option>
-                  <option value="consumable">Clinic Backbar Consumable (রুমের ট্রিটমেন্টে খরচ)</option>
-                  <option value="dual_use">Dual-Use (ট্রিটমেন্ট ও বিক্রয় উভয় কাজে)</option>
+                  {classificationOptionsForSelect.map((cls) => (
+                    <option key={cls.value} value={cls.value}>
+                      {cls.label}
+                    </option>
+                  ))}
                 </select>
               </div>
 
-              {/* Packaging Unit */}
+              {/* Unit */}
               <div className="space-y-1">
-                <label className="font-semibold text-slate-700">{isBn ? 'প্যাকেজিং ইউনিট' : 'Unit'}</label>
+                <div className="flex items-center justify-between">
+                  <label className="font-semibold text-slate-700">{isBn ? 'প্যাকেজিং ইউনিট' : 'Unit'}</label>
+                  <button
+                    type="button"
+                    onClick={() => openOptionsModal('units')}
+                    className="text-[11px] font-semibold text-[#0DA54F] hover:underline cursor-pointer"
+                  >
+                    {isBn ? 'সম্পাদনা / যুক্ত করুন' : 'Edit / Add'}
+                  </button>
+                </div>
                 <select
                   value={formData.unit}
-                  onChange={(e) => setFormData({ ...formData, unit: e.target.value as any })}
+                  onChange={(e) => setFormData({ ...formData, unit: e.target.value })}
                   className="w-full p-2.5 border border-slate-200 rounded-lg bg-white"
                 >
-                  <option value="bottles">Bottles (বোতল)</option>
-                  <option value="tubes">Tubes (টিউব)</option>
-                  <option value="vials">Vials / Ampoules (ভায়াল)</option>
-                  <option value="boxes">Boxes (বক্স)</option>
-                  <option value="pieces">Pieces (পিস)</option>
+                  {unitOptionsForSelect.map((unit) => (
+                    <option key={unit.value} value={unit.value}>
+                      {unit.label}
+                    </option>
+                  ))}
                 </select>
               </div>
 
-              {/* Unit Cost BDT */}
+              {/* Purchase Cost (BDT) */}
               <div className="space-y-1">
                 <label className="font-semibold text-slate-700">
-                  {isBn ? 'ক্রয় মূল্য (Unit Cost BDT)' : 'Landed Purchase Cost (BDT)'}
+                  {isBn ? 'ক্রয় মূল্য (Unit Cost BDT)' : 'Purchase Cost (BDT)'}
                 </label>
                 <input
                   type="number"
@@ -384,7 +692,7 @@ export const ProductCatalogView: React.FC = () => {
                   onChange={(e) =>
                     setFormData({
                       ...formData,
-                      unitCostBDT: e.target.value === '' ? ('' as any) : parseFloat(e.target.value) || 0,
+                      unitCostBDT: e.target.value === '' ? ('' as unknown as number) : parseFloat(e.target.value) || 0,
                     })
                   }
                   className="w-full p-2.5 border border-slate-200 rounded-lg font-mono placeholder:text-slate-400"
@@ -404,7 +712,7 @@ export const ProductCatalogView: React.FC = () => {
                   onChange={(e) =>
                     setFormData({
                       ...formData,
-                      sellingPriceBDT: e.target.value === '' ? ('' as any) : parseFloat(e.target.value) || 0,
+                      sellingPriceBDT: e.target.value === '' ? ('' as unknown as number) : parseFloat(e.target.value) || 0,
                     })
                   }
                   className="w-full p-2.5 border border-slate-200 rounded-lg font-mono font-bold text-slate-900 placeholder:text-slate-400"
@@ -444,7 +752,7 @@ export const ProductCatalogView: React.FC = () => {
                   onChange={(e) =>
                     setFormData({
                       ...formData,
-                      currentStock: e.target.value === '' ? ('' as any) : parseInt(e.target.value, 10) || 0,
+                      currentStock: e.target.value === '' ? ('' as unknown as number) : parseInt(e.target.value, 10) || 0,
                     })
                   }
                   className="w-full p-2.5 border border-slate-200 rounded-lg font-mono placeholder:text-slate-400 disabled:bg-slate-100 disabled:text-slate-500"
@@ -464,7 +772,7 @@ export const ProductCatalogView: React.FC = () => {
                   onChange={(e) =>
                     setFormData({
                       ...formData,
-                      reorderLevel: e.target.value === '' ? ('' as any) : parseInt(e.target.value, 10) || 0,
+                      reorderLevel: e.target.value === '' ? ('' as unknown as number) : parseInt(e.target.value, 10) || 0,
                     })
                   }
                   className="w-full p-2.5 border border-slate-200 rounded-lg font-mono placeholder:text-slate-400"
@@ -498,9 +806,14 @@ export const ProductCatalogView: React.FC = () => {
                 <label className="font-semibold text-slate-700">{isBn ? 'বারকোড (ঐচ্ছিক)' : 'Barcode / EAN'}</label>
                 <input
                   type="text"
-                  placeholder="Scan or enter 13-digit EAN"
+                  placeholder="Scan with barcode scanner or type EAN"
                   value={formData.barcode}
                   onChange={(e) => setFormData({ ...formData, barcode: e.target.value })}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                    }
+                  }}
                   className="w-full p-2.5 border border-slate-200 rounded-lg font-mono placeholder:text-slate-400"
                 />
               </div>
@@ -526,7 +839,7 @@ export const ProductCatalogView: React.FC = () => {
                 onClick={() => {
                   setShowAddForm(false);
                   setEditingProduct(null);
-                  setFormData(emptyFormState);
+                  setFormData(buildEmptyFormState(catalogOptions));
                 }}
                 className="px-4 py-2 rounded-xl text-slate-600 hover:bg-slate-100 font-semibold cursor-pointer"
               >
@@ -560,7 +873,11 @@ export const ProductCatalogView: React.FC = () => {
               <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
-                placeholder={isBn ? 'পণ্য, ব্র্যান্ড বা SKU দিয়ে খুঁজুন...' : 'Search master catalog by item, brand, SKU...'}
+                placeholder={
+                  isBn
+                    ? 'পণ্য, ব্র্যান্ড, SKU বা বারকোড স্ক্যান করুন...'
+                    : 'Search product, brand, SKU, or scan barcode...'
+                }
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 className="w-full pl-9 pr-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-[#0DA54F] focus:bg-white"
@@ -606,7 +923,7 @@ export const ProductCatalogView: React.FC = () => {
 
         {/* Categories Chips */}
         <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-100 text-xs">
-          {['all', 'Serums & Peels', 'Laser Consumables', 'Injectables', 'Post-Care Creams', 'Disposables'].map((cat) => (
+          {['all', ...catalogOptions.categories].map((cat) => (
             <button
               key={cat}
               onClick={() => setCategoryFilter(cat)}
@@ -630,7 +947,7 @@ export const ProductCatalogView: React.FC = () => {
       ) : filteredProducts.length === 0 ? (
         <EmptyState
           title={isBn ? 'কোনো পণ্য পাওয়া যায়নি' : 'No products in catalog'}
-          description={isBn ? 'নতুন পণ্য যুক্ত করুন' : 'Click Add New Product above to configure a formulation.'}
+          description={isBn ? 'নতুন পণ্য যুক্ত করুন' : 'Click Add New Product above to configure a product.'}
         />
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -645,6 +962,7 @@ export const ProductCatalogView: React.FC = () => {
             const isExpiringSoon = Boolean(expDate && expDate >= todayDhaka && expDate <= expWarn);
             const isLowStock = p.currentStock <= p.reorderLevel;
             const isArchived = p.isActive === false;
+            const classDisplay = getClassificationDisplay(p.productType);
 
             return (
               <div
@@ -659,19 +977,9 @@ export const ProductCatalogView: React.FC = () => {
                   <div className="flex items-start justify-between gap-2">
                     <div className="flex items-center gap-1.5 flex-wrap">
                       <span
-                        className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
-                          p.productType === 'retail'
-                            ? 'bg-blue-50 text-blue-700 border-blue-200'
-                            : p.productType === 'consumable'
-                            ? 'bg-purple-50 text-purple-700 border-purple-200'
-                            : 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                        }`}
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${classDisplay.style}`}
                       >
-                        {p.productType === 'retail'
-                          ? 'Retail OTC'
-                          : p.productType === 'consumable'
-                          ? 'Clinic Consumable'
-                          : 'Dual-Use'}
+                        {classDisplay.label}
                       </span>
                       {isArchived && (
                         <span className="px-1.5 py-0.5 rounded bg-slate-200 text-slate-700 text-[10px] font-bold">
@@ -695,10 +1003,16 @@ export const ProductCatalogView: React.FC = () => {
                   <h3 className="font-bold text-sm text-slate-900 mt-2 line-clamp-2 group-hover:text-[#0DA54F] transition-colors">
                     {p.name}
                   </h3>
-                  <div className="flex items-center gap-2 mt-1 text-[11px] text-slate-500">
+                  <div className="flex items-center gap-2 mt-1 text-[11px] text-slate-500 flex-wrap">
                     <span className="font-medium text-slate-700">{p.brand}</span>
                     <span>•</span>
                     <span>{p.category}</span>
+                    {p.barcode && (
+                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 font-mono text-[10px]">
+                        <Barcode className="w-3 h-3" />
+                        {p.barcode}
+                      </span>
+                    )}
                   </div>
 
                   {p.usageProtocol && (
@@ -756,6 +1070,336 @@ export const ProductCatalogView: React.FC = () => {
               </div>
             );
           })}
+        </div>
+      )}
+
+      {/* Manage Categories, Classifications & Units Modal */}
+      {isOptionsModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-xl max-h-[88vh] flex flex-col overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 rounded-lg bg-emerald-50 text-[#0DA54F] flex items-center justify-center">
+                  <SlidersHorizontal className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-sm text-slate-900">
+                    {isBn ? 'ক্যাটাগরি, ধরন ও ইউনিট পরিচালনা' : 'Manage Categories, Classifications & Units'}
+                  </h3>
+                  <p className="text-[11px] text-slate-400">
+                    {isBn
+                      ? 'প্রডাক্ট ফর্ম ও ফিল্টারের অপশন যোগ, সম্পাদনা বা মুছে ফেলুন'
+                      : 'Add, edit, or remove dropdown options used across Product Catalog'}
+                  </p>
+                </div>
+              </div>
+              <button
+                onClick={() => setIsOptionsModalOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Tabs */}
+            <div className="px-5 pt-3 border-b border-slate-100 flex items-center gap-2 text-xs">
+              {(
+                [
+                  { id: 'categories', label: isBn ? 'ক্যাটাগরি' : 'Category', count: catalogOptions.categories.length },
+                  {
+                    id: 'classifications',
+                    label: isBn ? 'প্রডাক্ট ধরন' : 'Product Classification',
+                    count: catalogOptions.classifications.length,
+                  },
+                  { id: 'units', label: isBn ? 'ইউনিট' : 'Unit', count: catalogOptions.units.length },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  onClick={() => setOptionsTab(tab.id)}
+                  className={`px-3 py-2 font-semibold border-b-2 transition-colors cursor-pointer ${
+                    optionsTab === tab.id
+                      ? 'border-[#0DA54F] text-[#0DA54F]'
+                      : 'border-transparent text-slate-500 hover:text-slate-800'
+                  }`}
+                >
+                  {tab.label} ({tab.count})
+                </button>
+              ))}
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-4 text-xs flex-1">
+              {optionsTab === 'categories' && (
+                <>
+                  <form onSubmit={handleAddCategory} className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      placeholder={isBn ? 'নতুন ক্যাটাগরির নাম লিখুন...' : 'New category name (e.g. Sunscreens)'}
+                      value={newCategoryInput}
+                      onChange={(e) => setNewCategoryInput(e.target.value)}
+                      className="flex-1 p-2.5 border border-slate-200 rounded-lg focus:outline-none focus:border-[#0DA54F]"
+                    />
+                    <button
+                      type="submit"
+                      disabled={isSavingOptions || !newCategoryInput.trim()}
+                      className="px-4 py-2.5 rounded-lg bg-[#0DA54F] hover:bg-[#0a8740] text-white font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>{isBn ? 'যুক্ত করুন' : 'Add'}</span>
+                    </button>
+                  </form>
+
+                  <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
+                    {catalogOptions.categories.map((cat, idx) => (
+                      <div key={cat} className="px-3.5 py-2.5 flex items-center justify-between gap-2 bg-white">
+                        {editingCategoryIndex === idx ? (
+                          <div className="flex items-center gap-2 flex-1">
+                            <input
+                              type="text"
+                              value={editingCategoryText}
+                              onChange={(e) => setEditingCategoryText(e.target.value)}
+                              className="flex-1 px-2.5 py-1.5 border border-emerald-300 rounded-lg focus:outline-none"
+                              autoFocus
+                            />
+                            <button
+                              type="button"
+                              disabled={isSavingOptions}
+                              onClick={() => handleSaveEditCategory(idx)}
+                              className="px-2.5 py-1.5 rounded-lg bg-[#0DA54F] text-white font-semibold cursor-pointer flex items-center gap-1"
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                              Save
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setEditingCategoryIndex(null)}
+                              className="px-2.5 py-1.5 rounded-lg bg-slate-100 text-slate-600 cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <>
+                            <span className="font-semibold text-slate-800">{cat}</span>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingCategoryIndex(idx);
+                                  setEditingCategoryText(cat);
+                                }}
+                                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-800 cursor-pointer"
+                                title="Edit category"
+                              >
+                                <Edit3 className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isSavingOptions || catalogOptions.categories.length <= 1}
+                                onClick={() => handleRemoveCategory(idx)}
+                                className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-50 disabled:opacity-35 cursor-pointer"
+                                title="Remove category"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+
+              {optionsTab === 'classifications' && (
+                <>
+                  <form onSubmit={handleAddClassification} className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      placeholder={
+                        isBn
+                          ? 'নতুন প্রডাক্ট ধরন লিখুন...'
+                          : 'New classification (e.g. Clinic Device Kit)'
+                      }
+                      value={newClassificationLabel}
+                      onChange={(e) => setNewClassificationLabel(e.target.value)}
+                      className="flex-1 p-2.5 border border-slate-200 rounded-lg focus:outline-none focus:border-[#0DA54F]"
+                    />
+                    <button
+                      type="submit"
+                      disabled={isSavingOptions || !newClassificationLabel.trim()}
+                      className="px-4 py-2.5 rounded-lg bg-[#0DA54F] hover:bg-[#0a8740] text-white font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>{isBn ? 'যুক্ত করুন' : 'Add'}</span>
+                    </button>
+                  </form>
+
+                  <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
+                    {catalogOptions.classifications.map((cls, idx) => (
+                      <div key={cls.value} className="px-3.5 py-2.5 flex items-center justify-between gap-2 bg-white">
+                        {editingClassIndex === idx ? (
+                          <div className="flex items-center gap-2 flex-1">
+                            <input
+                              type="text"
+                              value={editingClassLabel}
+                              onChange={(e) => setEditingClassLabel(e.target.value)}
+                              className="flex-1 px-2.5 py-1.5 border border-emerald-300 rounded-lg focus:outline-none"
+                              autoFocus
+                            />
+                            <button
+                              type="button"
+                              disabled={isSavingOptions}
+                              onClick={() => handleSaveEditClassification(idx)}
+                              className="px-2.5 py-1.5 rounded-lg bg-[#0DA54F] text-white font-semibold cursor-pointer flex items-center gap-1"
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                              Save
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setEditingClassIndex(null)}
+                              className="px-2.5 py-1.5 rounded-lg bg-slate-100 text-slate-600 cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <>
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className="font-semibold text-slate-800 truncate">{cls.label}</span>
+                              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-100 text-slate-500">
+                                {cls.value}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingClassIndex(idx);
+                                  setEditingClassLabel(cls.label);
+                                }}
+                                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-800 cursor-pointer"
+                                title="Edit classification"
+                              >
+                                <Edit3 className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isSavingOptions || catalogOptions.classifications.length <= 1}
+                                onClick={() => handleRemoveClassification(idx)}
+                                className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-50 disabled:opacity-35 cursor-pointer"
+                                title="Remove classification"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+
+              {optionsTab === 'units' && (
+                <>
+                  <form onSubmit={handleAddUnit} className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      placeholder={isBn ? 'নতুন ইউনিট লিখুন...' : 'New unit (e.g. Sachets / Kits)'}
+                      value={newUnitLabel}
+                      onChange={(e) => setNewUnitLabel(e.target.value)}
+                      className="flex-1 p-2.5 border border-slate-200 rounded-lg focus:outline-none focus:border-[#0DA54F]"
+                    />
+                    <button
+                      type="submit"
+                      disabled={isSavingOptions || !newUnitLabel.trim()}
+                      className="px-4 py-2.5 rounded-lg bg-[#0DA54F] hover:bg-[#0a8740] text-white font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>{isBn ? 'যুক্ত করুন' : 'Add'}</span>
+                    </button>
+                  </form>
+
+                  <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
+                    {catalogOptions.units.map((unit, idx) => (
+                      <div key={unit.value} className="px-3.5 py-2.5 flex items-center justify-between gap-2 bg-white">
+                        {editingUnitIndex === idx ? (
+                          <div className="flex items-center gap-2 flex-1">
+                            <input
+                              type="text"
+                              value={editingUnitLabel}
+                              onChange={(e) => setEditingUnitLabel(e.target.value)}
+                              className="flex-1 px-2.5 py-1.5 border border-emerald-300 rounded-lg focus:outline-none"
+                              autoFocus
+                            />
+                            <button
+                              type="button"
+                              disabled={isSavingOptions}
+                              onClick={() => handleSaveEditUnit(idx)}
+                              className="px-2.5 py-1.5 rounded-lg bg-[#0DA54F] text-white font-semibold cursor-pointer flex items-center gap-1"
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                              Save
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setEditingUnitIndex(null)}
+                              className="px-2.5 py-1.5 rounded-lg bg-slate-100 text-slate-600 cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <>
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className="font-semibold text-slate-800 truncate">{unit.label}</span>
+                              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-100 text-slate-500">
+                                {unit.value}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingUnitIndex(idx);
+                                  setEditingUnitLabel(unit.label);
+                                }}
+                                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-800 cursor-pointer"
+                                title="Edit unit"
+                              >
+                                <Edit3 className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isSavingOptions || catalogOptions.units.length <= 1}
+                                onClick={() => handleRemoveUnit(idx)}
+                                className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-50 disabled:opacity-35 cursor-pointer"
+                                title="Remove unit"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+            </div>
+
+            <div className="px-5 py-3 border-t border-slate-100 bg-slate-50 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setIsOptionsModalOpen(false)}
+                className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer"
+              >
+                {isBn ? 'সম্পন্ন' : 'Done'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

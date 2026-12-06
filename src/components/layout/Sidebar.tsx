@@ -234,7 +234,7 @@ export const Sidebar: React.FC = () => {
         {
           id: 'call-center',
           path: '/crm/followups',
-          label: 'Lead Followup',
+          label: 'Patient Follow-up',
           icon: PhoneCall,
           action: () => navigate('/crm/followups'),
           isActive: currentPath === '/crm/followups' || currentView === 'call-center',

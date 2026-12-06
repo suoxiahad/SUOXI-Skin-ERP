@@ -72,6 +72,9 @@ interface ProductCatalogItem {
   name: string;
   brand?: string;
   category: string;
+  barcode?: string;
+  sku?: string;
+  itemCode?: string;
   price: number;
   currentStock: number;
   unit: string;
@@ -176,6 +179,9 @@ export const POSBillingCounterView: React.FC = () => {
               name: item.name,
               brand: item.brand,
               category: item.category,
+              barcode: item.barcode,
+              sku: item.sku,
+              itemCode: item.itemCode,
               price: Number(item.sellingPriceBDT || 0),
               currentStock: Number(item.currentStock || 0),
               unit: item.unit || 'units',
@@ -285,7 +291,10 @@ export const POSBillingCounterView: React.FC = () => {
       (p) =>
         p.name.toLowerCase().includes(q) ||
         p.category.toLowerCase().includes(q) ||
-        (p.brand && p.brand.toLowerCase().includes(q))
+        (p.brand && p.brand.toLowerCase().includes(q)) ||
+        (p.barcode && p.barcode.toLowerCase().includes(q)) ||
+        (p.sku && p.sku.toLowerCase().includes(q)) ||
+        (p.itemCode && p.itemCode.toLowerCase().includes(q))
     );
   }, [productCatalog, catalogSearch]);
 
@@ -939,7 +948,25 @@ export const POSBillingCounterView: React.FC = () => {
                     type="text"
                     value={catalogSearch}
                     onChange={(e) => setCatalogSearch(e.target.value)}
-                    placeholder={isBn ? 'খুঁজুন...' : 'Filter catalog...'}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        const q = catalogSearch.trim().toLowerCase();
+                        if (!q) return;
+                        const matched = productCatalog.find(
+                          (p) =>
+                            (p.barcode && p.barcode.trim().toLowerCase() === q) ||
+                            (p.itemCode && p.itemCode.trim().toLowerCase() === q) ||
+                            (p.sku && p.sku.trim().toLowerCase() === q)
+                        );
+                        if (matched) {
+                          e.preventDefault();
+                          setCatalogTab('products');
+                          addToCart(matched, 'product');
+                          setCatalogSearch('');
+                        }
+                      }
+                    }}
+                    placeholder={isBn ? 'খুঁজুন বা বারকোড স্ক্যান করুন...' : 'Filter or scan barcode...'}
                     className="w-full pl-7 pr-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-1 focus:ring-[#0DA54F] focus:bg-white"
                   />
                 </div>

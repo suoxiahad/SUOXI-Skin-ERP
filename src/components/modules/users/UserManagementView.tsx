@@ -31,6 +31,7 @@ import {
   ShieldAlert,
   SlidersHorizontal,
   Trash2,
+  LayoutGrid,
 } from 'lucide-react';
 import { useApp } from '../../../context/AppContext.tsx';
 import { api } from '../../../api/client.ts';
@@ -44,10 +45,21 @@ import {
 import {
   PERMISSION_CATALOG,
   ALL_PERMISSION_KEYS,
+  MENU_CONFIGURED_KEY,
+  MENU_PERMISSION_TREE,
+  ALL_MENU_PERMISSION_KEYS,
+  MENU_ITEM_BY_KEY,
   isPermissionKeyGranted,
+  isAnyPermissionKeyGranted,
   expandPermissionsToKeys,
   togglePermissionInList,
   setModulePermissionsInList,
+  extractConfiguredMenuPermissions,
+  materializeMenuPermissionsIfNeeded,
+  toggleMenuPermissionInList,
+  setMenuGroupPermissionsInList,
+  setAllMenuPermissionsInList,
+  isMenuViewGranted,
 } from '../../../utils/permissionCatalog.ts';
 import type {
   User,
@@ -130,6 +142,7 @@ export const UserManagementView: React.FC = () => {
   const [savingRoleId, setSavingRoleId] = useState<string | null>(null);
   const [editablePermissions, setEditablePermissions] = useState<string[]>([]);
   const [permissionSearch, setPermissionSearch] = useState('');
+  const [matrixTab, setMatrixTab] = useState<'menus' | 'actions'>('menus');
 
   // Custom Role Create / Edit / Delete Modals
   const [isRoleModalOpen, setIsRoleModalOpen] = useState(false);
@@ -150,6 +163,7 @@ export const UserManagementView: React.FC = () => {
   const [overrideAllow, setOverrideAllow] = useState<string[]>([]);
   const [overrideDeny, setOverrideDeny] = useState<string[]>([]);
   const [overrideSearch, setOverrideSearch] = useState('');
+  const [overrideTab, setOverrideTab] = useState<'menus' | 'actions'>('menus');
   const [isLoadingOverrides, setIsLoadingOverrides] = useState(false);
   const [isSavingOverrides, setIsSavingOverrides] = useState(false);
 
@@ -199,11 +213,13 @@ export const UserManagementView: React.FC = () => {
     fetchData();
   }, [branchFilter, roleFilter, statusFilter, searchQuery, allowReadUsers, allowReadRosters, allowViewSecurityLogs]);
 
-  // Sync permissions when selected role changes
+  // Sync permissions when selected role changes (materialize menu:* keys so menus can be toggled individually)
   useEffect(() => {
     const r = roles.find((role) => role.id === selectedRoleId);
     if (r) {
-      setEditablePermissions([...r.permissions]);
+      setEditablePermissions(
+        r.id === 'super_admin' ? ['*'] : materializeMenuPermissionsIfNeeded(r.permissions)
+      );
     }
   }, [selectedRoleId, roles]);
 
@@ -308,6 +324,16 @@ export const UserManagementView: React.FC = () => {
     setEditablePermissions((prev) => setModulePermissionsInList(prev, moduleKeys, selectAll));
   };
 
+  const toggleMenuItem = (menuKey: string) => {
+    if (selectedRoleId === 'super_admin') return;
+    setEditablePermissions((prev) => toggleMenuPermissionInList(prev, menuKey, true));
+  };
+
+  const toggleMenuGroup = (groupMenuKeys: string[], selectAll: boolean) => {
+    if (selectedRoleId === 'super_admin') return;
+    setEditablePermissions((prev) => setMenuGroupPermissionsInList(prev, groupMenuKeys, selectAll, true));
+  };
+
   const openCreateRoleModal = () => {
     setEditingRole(null);
     setRoleForm({
@@ -355,7 +381,14 @@ export const UserManagementView: React.FC = () => {
         });
       } else {
         const sourceRole = roles.find((r) => r.id === roleForm.cloneFromRoleId);
-        const clonedPermissions = sourceRole ? expandPermissionsToKeys(sourceRole.permissions) : [];
+        const clonedPermissions = sourceRole
+          ? Array.from(
+              new Set([
+                ...expandPermissionsToKeys(sourceRole.permissions),
+                ...extractConfiguredMenuPermissions(sourceRole.permissions),
+              ])
+            )
+          : [MENU_CONFIGURED_KEY];
         const created = await api.users.createRole({
           id: roleForm.id.trim() || undefined,
           name: roleForm.name.trim(),
@@ -417,6 +450,7 @@ export const UserManagementView: React.FC = () => {
   const openUserOverridesModal = async (user: User) => {
     setOverrideTargetUser(user);
     setOverrideSearch('');
+    setOverrideTab('menus');
     setIsLoadingOverrides(true);
     try {
       const data = await api.users.getUserPermissions(user.id);
@@ -437,8 +471,26 @@ export const UserManagementView: React.FC = () => {
 
   const setUserPermissionState = (permKey: string, state: 'inherited' | 'allow' | 'deny') => {
     if (state === 'allow') {
-      setOverrideAllow((prev) => (prev.includes(permKey) ? prev : [...prev, permKey]));
-      setOverrideDeny((prev) => prev.filter((k) => k !== permKey));
+      const menuDef = permKey.startsWith('menu:') ? MENU_ITEM_BY_KEY[permKey] : undefined;
+      const rolePerms = overrideData?.rolePermissions || [];
+      let autoReadKey: string | null = null;
+      if (menuDef && menuDef.requiredReadPermissions.length > 0) {
+        const alreadyHasRead = isAnyPermissionKeyGranted(
+          [...rolePerms, ...overrideAllow],
+          menuDef.requiredReadPermissions
+        );
+        if (!alreadyHasRead) {
+          autoReadKey = menuDef.requiredReadPermissions[0];
+        }
+      }
+      setOverrideAllow((prev) => {
+        const next = prev.includes(permKey) ? [...prev] : [...prev, permKey];
+        if (autoReadKey && !next.includes(autoReadKey)) next.push(autoReadKey);
+        return next;
+      });
+      setOverrideDeny((prev) =>
+        prev.filter((k) => k !== permKey && (autoReadKey ? k !== autoReadKey : true))
+      );
     } else if (state === 'deny') {
       setOverrideDeny((prev) => (prev.includes(permKey) ? prev : [...prev, permKey]));
       setOverrideAllow((prev) => prev.filter((k) => k !== permKey));
@@ -688,6 +740,35 @@ export const UserManagementView: React.FC = () => {
     [editablePermissions]
   );
 
+  const selectedMenuCount = useMemo(
+    () =>
+      MENU_PERMISSION_TREE.reduce(
+        (acc, group) =>
+          acc +
+          group.items.filter((item) =>
+            isMenuViewGranted(editablePermissions, item.viewId, selectedRoleId)
+          ).length,
+        0
+      ),
+    [editablePermissions, selectedRoleId]
+  );
+
+  const filteredMenuTree = useMemo(() => {
+    const q = permissionSearch.trim().toLowerCase();
+    if (!q) return MENU_PERMISSION_TREE;
+    return MENU_PERMISSION_TREE.map((group) => ({
+      ...group,
+      items: group.items.filter(
+        (item) =>
+          group.title.toLowerCase().includes(q) ||
+          group.titleBn.toLowerCase().includes(q) ||
+          item.label.toLowerCase().includes(q) ||
+          item.labelBn.toLowerCase().includes(q) ||
+          item.key.toLowerCase().includes(q)
+      ),
+    })).filter((group) => group.items.length > 0);
+  }, [permissionSearch]);
+
   const filteredPermissionCatalog = useMemo(() => {
     const q = permissionSearch.trim().toLowerCase();
     if (!q) return PERMISSION_CATALOG;
@@ -701,6 +782,22 @@ export const UserManagementView: React.FC = () => {
       ),
     })).filter((mod) => mod.items.length > 0);
   }, [permissionSearch]);
+
+  const filteredOverrideMenuTree = useMemo(() => {
+    const q = overrideSearch.trim().toLowerCase();
+    if (!q) return MENU_PERMISSION_TREE;
+    return MENU_PERMISSION_TREE.map((group) => ({
+      ...group,
+      items: group.items.filter(
+        (item) =>
+          group.title.toLowerCase().includes(q) ||
+          group.titleBn.toLowerCase().includes(q) ||
+          item.label.toLowerCase().includes(q) ||
+          item.labelBn.toLowerCase().includes(q) ||
+          item.key.toLowerCase().includes(q)
+      ),
+    })).filter((group) => group.items.length > 0);
+  }, [overrideSearch]);
 
   const filteredOverrideCatalog = useMemo(() => {
     const q = overrideSearch.trim().toLowerCase();
@@ -1276,10 +1373,12 @@ export const UserManagementView: React.FC = () => {
                 </p>
               </div>
 
-              <div className="flex items-center gap-2.5 shrink-0">
+              <div className="flex items-center gap-2.5 shrink-0 flex-wrap">
                 <span className="text-xs text-slate-500">
+                  <span className="font-bold text-teal-600">{selectedMenuCount}</span> /{' '}
+                  {ALL_MENU_PERMISSION_KEYS.length} menus •{' '}
                   <span className="font-bold text-blue-600">{selectedPermissionCount}</span> /{' '}
-                  {ALL_PERMISSION_KEYS.length} enabled
+                  {ALL_PERMISSION_KEYS.length} actions
                 </span>
                 {allowManageRoles && (
                   <button
@@ -1308,6 +1407,42 @@ export const UserManagementView: React.FC = () => {
               </div>
             )}
 
+            {/* Matrix Mode Switcher: Menu & Sub-Menu Tree vs Feature Actions */}
+            <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 p-1.5 rounded-xl border border-slate-200">
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setMatrixTab('menus')}
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                    matrixTab === 'menus'
+                      ? 'bg-white text-teal-700 shadow-2xs border border-teal-200'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <LayoutGrid className="w-3.5 h-3.5" />
+                  <span>{isBn ? 'মেনু ও সাব-মেনু অ্যাক্সেস' : 'Menu & Sub-Menu Access'}</span>
+                  <span className="text-[10px] px-1.5 py-0.2 rounded-sm bg-teal-50 text-teal-700 font-bold">
+                    {selectedMenuCount}/{ALL_MENU_PERMISSION_KEYS.length}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMatrixTab('actions')}
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                    matrixTab === 'actions'
+                      ? 'bg-white text-blue-700 shadow-2xs border border-blue-200'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  <span>{isBn ? 'ফিচার ও অ্যাকশন পারমিশন' : 'Feature & Action Permissions'}</span>
+                  <span className="text-[10px] px-1.5 py-0.2 rounded-sm bg-blue-50 text-blue-700 font-bold">
+                    {selectedPermissionCount}/{ALL_PERMISSION_KEYS.length}
+                  </span>
+                </button>
+              </div>
+            </div>
+
             {/* Search + Bulk Actions Toolbar */}
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
               <div className="relative flex-1">
@@ -1316,94 +1451,223 @@ export const UserManagementView: React.FC = () => {
                   type="text"
                   value={permissionSearch}
                   onChange={(e) => setPermissionSearch(e.target.value)}
-                  placeholder="Search module or permission key..."
+                  placeholder={
+                    matrixTab === 'menus'
+                      ? isBn
+                        ? 'সাইডবার মেনু বা সাব-মেনু খুঁজুন...'
+                        : 'Search sidebar menu or sub-menu...'
+                      : 'Search module or permission key...'
+                  }
                   className="w-full pl-8 pr-3 py-1.5 text-xs border border-slate-200 rounded-lg bg-slate-50/50 focus:outline-hidden focus:ring-2 focus:ring-blue-500"
                 />
               </div>
-              {selectedRoleId !== 'super_admin' && allowManageRoles && (
+              {selectedRoleId !== 'super_admin' && allowManageRoles && matrixTab === 'menus' && (
                 <div className="flex items-center gap-2 shrink-0">
                   <button
                     type="button"
-                    onClick={() => setEditablePermissions([...ALL_PERMISSION_KEYS])}
-                    className="px-2.5 py-1.5 text-[11px] font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg cursor-pointer"
+                    onClick={() =>
+                      setEditablePermissions((prev) => setAllMenuPermissionsInList(prev, true, true))
+                    }
+                    className="px-2.5 py-1.5 text-[11px] font-semibold text-teal-700 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-lg cursor-pointer"
                   >
-                    Grant All
+                    {isBn ? 'সব মেনু চালু করুন' : 'Select All Menus'}
                   </button>
                   <button
                     type="button"
-                    onClick={() => setEditablePermissions([])}
+                    onClick={() =>
+                      setEditablePermissions((prev) => setAllMenuPermissionsInList(prev, false, false))
+                    }
                     className="px-2.5 py-1.5 text-[11px] font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-lg cursor-pointer"
                   >
-                    Clear All
+                    {isBn ? 'সব মেনু বন্ধ করুন' : 'Clear All Menus'}
+                  </button>
+                </div>
+              )}
+              {selectedRoleId !== 'super_admin' && allowManageRoles && matrixTab === 'actions' && (
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEditablePermissions((prev) =>
+                        Array.from(new Set([...ALL_PERMISSION_KEYS, ...extractConfiguredMenuPermissions(prev)]))
+                      )
+                    }
+                    className="px-2.5 py-1.5 text-[11px] font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg cursor-pointer"
+                  >
+                    Grant All Actions
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEditablePermissions((prev) => extractConfiguredMenuPermissions(prev))
+                    }
+                    className="px-2.5 py-1.5 text-[11px] font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-lg cursor-pointer"
+                  >
+                    Clear All Actions
                   </button>
                 </div>
               )}
             </div>
 
-            {/* Modules Checkboxes */}
-            <div className="space-y-6 max-h-[600px] overflow-y-auto pr-2">
-              {filteredPermissionCatalog.map((module) => {
-                const moduleKeys = module.items.map((item) => item.key);
-                const grantedCount = moduleKeys.filter((k) =>
-                  isPermissionKeyGranted(editablePermissions, k)
-                ).length;
-                const allModuleSelected = grantedCount === moduleKeys.length && moduleKeys.length > 0;
+            {matrixTab === 'menus' ? (
+              <div className="space-y-3">
+                <p className="text-[11px] text-slate-500 bg-teal-50/50 border border-teal-100 rounded-lg px-3 py-2">
+                  {isBn
+                    ? 'প্রতিটি মেইন মেনু ও সাব-মেনু আলাদাভাবে চালু বা বন্ধ করতে পারবেন। কোনো সাব-মেনু সিলেক্ট করলে ওই পেজ লোড হওয়ার ন্যূনতম রিড অ্যাক্সেস স্বয়ংক্রিয়ভাবে যুক্ত হবে।'
+                    : 'Toggle any Sidebar main menu or individual sub-menu freely for this role. Enabling a sub-menu automatically grants its minimal read permission so the screen loads cleanly.'}
+                </p>
 
-                return (
-                  <div key={module.id} className="space-y-2.5">
-                    <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-1.5">
-                      <div className="flex items-center gap-2">
-                        <span className="text-xs font-bold text-slate-800 uppercase tracking-wider">
-                          {module.category}
-                        </span>
-                        <span className="text-[10px] font-semibold text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded-sm">
-                          {grantedCount}/{moduleKeys.length}
-                        </span>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 max-h-[600px] overflow-y-auto pr-1">
+                  {filteredMenuTree.map((group) => {
+                    const groupKeys = group.items.map((item) => item.key);
+                    const grantedCount = group.items.filter((item) =>
+                      isMenuViewGranted(editablePermissions, item.viewId, selectedRoleId)
+                    ).length;
+                    const allGroupSelected = grantedCount === groupKeys.length && groupKeys.length > 0;
+
+                    return (
+                      <div
+                        key={group.id}
+                        className="rounded-xl border border-slate-200 bg-slate-50/40 p-3.5 space-y-2.5"
+                      >
+                        <div className="flex items-center justify-between gap-2 border-b border-slate-200/80 pb-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="text-xs font-bold text-slate-800 truncate">
+                              {isBn ? group.titleBn : group.title}
+                            </span>
+                            <span className="text-[10px] font-semibold text-teal-700 bg-teal-50 border border-teal-200 px-1.5 py-0.5 rounded-sm shrink-0">
+                              {grantedCount}/{groupKeys.length}
+                            </span>
+                          </div>
+                          {selectedRoleId !== 'super_admin' && allowManageRoles && (
+                            <button
+                              type="button"
+                              onClick={() => toggleMenuGroup(groupKeys, !allGroupSelected)}
+                              className="text-[11px] font-semibold text-teal-700 hover:text-teal-800 cursor-pointer shrink-0"
+                            >
+                              {allGroupSelected
+                                ? isBn
+                                  ? 'সব বন্ধ'
+                                  : 'Clear'
+                                : isBn
+                                ? 'সব চালু'
+                                : 'Select All'}
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="space-y-1.5">
+                          {group.items.map((item) => {
+                            const isChecked = isMenuViewGranted(
+                              editablePermissions,
+                              item.viewId,
+                              selectedRoleId
+                            );
+                            return (
+                              <label
+                                key={item.key}
+                                className={`flex items-center justify-between gap-2 p-2 rounded-lg border transition-all ${
+                                  selectedRoleId === 'super_admin' || !allowManageRoles
+                                    ? 'cursor-default opacity-80'
+                                    : 'cursor-pointer'
+                                } ${
+                                  isChecked
+                                    ? 'bg-white border-teal-200 shadow-2xs'
+                                    : 'bg-slate-50/70 border-slate-200/70 hover:bg-white'
+                                }`}
+                              >
+                                <div className="flex items-center gap-2.5 min-w-0">
+                                  <input
+                                    type="checkbox"
+                                    checked={isChecked}
+                                    disabled={selectedRoleId === 'super_admin' || !allowManageRoles}
+                                    onChange={() => toggleMenuItem(item.key)}
+                                    className="w-4 h-4 rounded-sm border-slate-300 text-teal-600 focus:ring-teal-500 cursor-pointer shrink-0"
+                                  />
+                                  <div className="min-w-0">
+                                    <span className="text-xs font-semibold text-slate-800 block truncate">
+                                      {isBn ? item.labelBn : item.label}
+                                    </span>
+                                    <span className="text-[10px] text-slate-400 font-mono block truncate">
+                                      {item.viewId}
+                                    </span>
+                                  </div>
+                                </div>
+                              </label>
+                            );
+                          })}
+                        </div>
                       </div>
-                      {selectedRoleId !== 'super_admin' && allowManageRoles && (
-                        <button
-                          type="button"
-                          onClick={() => toggleModulePermissions(moduleKeys, !allModuleSelected)}
-                          className="text-[11px] font-semibold text-blue-600 hover:text-blue-700 cursor-pointer"
-                        >
-                          {allModuleSelected ? 'Clear Module' : 'Select All'}
-                        </button>
-                      )}
-                    </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : (
+              /* Modules Checkboxes */
+              <div className="space-y-6 max-h-[600px] overflow-y-auto pr-2">
+                {filteredPermissionCatalog.map((module) => {
+                  const moduleKeys = module.items.map((item) => item.key);
+                  const grantedCount = moduleKeys.filter((k) =>
+                    isPermissionKeyGranted(editablePermissions, k)
+                  ).length;
+                  const allModuleSelected = grantedCount === moduleKeys.length && moduleKeys.length > 0;
 
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                      {module.items.map((item) => {
-                        const isChecked = isPermissionKeyGranted(editablePermissions, item.key);
-                        return (
-                          <label
-                            key={item.key}
-                            className={`flex items-start gap-2.5 p-2.5 rounded-lg border transition-all ${
-                              selectedRoleId === 'super_admin' || !allowManageRoles ? 'cursor-default opacity-80' : 'cursor-pointer'
-                            } ${
-                              isChecked
-                                ? 'bg-blue-50/40 border-blue-200'
-                                : 'bg-white border-slate-200 hover:bg-slate-50'
-                            }`}
+                  return (
+                    <div key={module.id} className="space-y-2.5">
+                      <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-1.5">
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs font-bold text-slate-800 uppercase tracking-wider">
+                            {module.category}
+                          </span>
+                          <span className="text-[10px] font-semibold text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded-sm">
+                            {grantedCount}/{moduleKeys.length}
+                          </span>
+                        </div>
+                        {selectedRoleId !== 'super_admin' && allowManageRoles && (
+                          <button
+                            type="button"
+                            onClick={() => toggleModulePermissions(moduleKeys, !allModuleSelected)}
+                            className="text-[11px] font-semibold text-blue-600 hover:text-blue-700 cursor-pointer"
                           >
-                            <input
-                              type="checkbox"
-                              checked={isChecked}
-                              disabled={selectedRoleId === 'super_admin' || !allowManageRoles}
-                              onChange={() => togglePermission(item.key)}
-                              className="mt-0.5 w-4 h-4 rounded-sm border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
-                            />
-                            <div className="text-xs">
-                              <span className="font-semibold text-slate-800 block">{item.label}</span>
-                              <span className="text-[10px] text-slate-400 font-mono">{item.key}</span>
-                            </div>
-                          </label>
-                        );
-                      })}
+                            {allModuleSelected ? 'Clear Module' : 'Select All'}
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                        {module.items.map((item) => {
+                          const isChecked = isPermissionKeyGranted(editablePermissions, item.key);
+                          return (
+                            <label
+                              key={item.key}
+                              className={`flex items-start gap-2.5 p-2.5 rounded-lg border transition-all ${
+                                selectedRoleId === 'super_admin' || !allowManageRoles ? 'cursor-default opacity-80' : 'cursor-pointer'
+                              } ${
+                                isChecked
+                                  ? 'bg-blue-50/40 border-blue-200'
+                                  : 'bg-white border-slate-200 hover:bg-slate-50'
+                              }`}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={isChecked}
+                                disabled={selectedRoleId === 'super_admin' || !allowManageRoles}
+                                onChange={() => togglePermission(item.key)}
+                                className="mt-0.5 w-4 h-4 rounded-sm border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                              />
+                              <div className="text-xs">
+                                <span className="font-semibold text-slate-800 block">{item.label}</span>
+                                <span className="text-[10px] text-slate-400 font-mono">{item.key}</span>
+                              </div>
+                            </label>
+                          );
+                        })}
+                      </div>
                     </div>
-                  </div>
-                );
-              })}
-            </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -2519,6 +2783,35 @@ export const UserManagementView: React.FC = () => {
             </div>
 
             <div className="p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 p-1.5 rounded-xl border border-slate-200">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setOverrideTab('menus')}
+                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                      overrideTab === 'menus'
+                        ? 'bg-white text-teal-700 shadow-2xs border border-teal-200'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <LayoutGrid className="w-3.5 h-3.5" />
+                    <span>{isBn ? 'মেনু ও সাব-মেনু ওভাররাইড' : 'Menu & Sub-Menu Overrides'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setOverrideTab('actions')}
+                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                      overrideTab === 'actions'
+                        ? 'bg-white text-indigo-700 shadow-2xs border border-indigo-200'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    <span>{isBn ? 'অ্যাকশন ওভাররাইড' : 'Action Overrides'}</span>
+                  </button>
+                </div>
+              </div>
+
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
                 <div className="relative flex-1">
                   <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -2526,7 +2819,11 @@ export const UserManagementView: React.FC = () => {
                     type="text"
                     value={overrideSearch}
                     onChange={(e) => setOverrideSearch(e.target.value)}
-                    placeholder="Search permissions to allow or deny..."
+                    placeholder={
+                      overrideTab === 'menus'
+                        ? 'Search sidebar menu or sub-menu...'
+                        : 'Search permissions to allow or deny...'
+                    }
                     className="w-full pl-8 pr-3 py-1.5 text-xs border border-slate-200 rounded-lg bg-slate-50/50 focus:outline-hidden focus:ring-2 focus:ring-indigo-500"
                   />
                 </div>
@@ -2555,8 +2852,93 @@ export const UserManagementView: React.FC = () => {
                   <RefreshCw className="w-4 h-4 animate-spin text-indigo-600" />
                   <span>Loading user permissions...</span>
                 </div>
+              ) : overrideTab === 'menus' ? (
+                <div className="space-y-5 max-h-[52vh] overflow-y-auto pr-1">
+                  {filteredOverrideMenuTree.map((group) => (
+                    <div key={group.id} className="space-y-2">
+                      <div className="text-[11px] font-bold text-slate-700 uppercase tracking-wider border-b border-slate-100 pb-1">
+                        {isBn ? group.titleBn : group.title}
+                      </div>
+                      <div className="space-y-1.5">
+                        {group.items.map((item) => {
+                          const baseGranted = isMenuViewGranted(
+                            overrideData?.rolePermissions || [],
+                            item.viewId,
+                            overrideTargetUser.role
+                          );
+                          const state: 'inherited' | 'allow' | 'deny' = overrideAllow.includes(item.key)
+                            ? 'allow'
+                            : overrideDeny.includes(item.key)
+                            ? 'deny'
+                            : 'inherited';
+
+                          return (
+                            <div
+                              key={item.key}
+                              className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-2.5 rounded-lg border border-slate-200 bg-white"
+                            >
+                              <div className="min-w-0">
+                                <p className="text-xs font-semibold text-slate-800">
+                                  {isBn ? item.labelBn : item.label}
+                                </p>
+                                <div className="flex items-center gap-2 mt-0.5">
+                                  <span className="text-[10px] font-mono text-slate-400">{item.key}</span>
+                                  <span
+                                    className={`text-[10px] font-semibold px-1.5 py-0.2 rounded-sm ${
+                                      baseGranted
+                                        ? 'bg-emerald-50 text-emerald-700'
+                                        : 'bg-slate-100 text-slate-500'
+                                    }`}
+                                  >
+                                    Role: {baseGranted ? 'Granted' : 'Not Granted'}
+                                  </span>
+                                </div>
+                              </div>
+
+                              <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => setUserPermissionState(item.key, 'inherited')}
+                                  className={`px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors cursor-pointer ${
+                                    state === 'inherited'
+                                      ? 'bg-white text-slate-900 shadow-2xs'
+                                      : 'text-slate-500 hover:text-slate-800'
+                                  }`}
+                                >
+                                  Inherited
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setUserPermissionState(item.key, 'allow')}
+                                  className={`px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors cursor-pointer ${
+                                    state === 'allow'
+                                      ? 'bg-emerald-600 text-white shadow-2xs'
+                                      : 'text-slate-500 hover:text-emerald-700'
+                                  }`}
+                                >
+                                  Allow
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setUserPermissionState(item.key, 'deny')}
+                                  className={`px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors cursor-pointer ${
+                                    state === 'deny'
+                                      ? 'bg-rose-600 text-white shadow-2xs'
+                                      : 'text-slate-500 hover:text-rose-700'
+                                  }`}
+                                >
+                                  Deny
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ))}
+                </div>
               ) : (
-                <div className="space-y-5 max-h-[55vh] overflow-y-auto pr-1">
+                <div className="space-y-5 max-h-[52vh] overflow-y-auto pr-1">
                   {filteredOverrideCatalog.map((module) => (
                     <div key={module.id} className="space-y-2">
                       <div className="text-[11px] font-bold text-slate-700 uppercase tracking-wider border-b border-slate-100 pb-1">

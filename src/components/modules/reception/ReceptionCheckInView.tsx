@@ -64,8 +64,8 @@ export const ReceptionCheckInView: React.FC = () => {
       if (!mounted) return;
       setPatients(patientsRes || []);
       setQueue(queueRes || []);
-      const clinicians = (usersRes || []).filter((u) =>
-        ['doctor', 'therapist', 'super_admin'].includes(String(u.role || '').toLowerCase())
+      const clinicians = (usersRes || []).filter(
+        (u) => String(u.role || '').toLowerCase() === 'doctor'
       );
       setDoctors(clinicians);
       if (clinicians.length > 0 && assignedDoctor === 'Duty Doctor') {

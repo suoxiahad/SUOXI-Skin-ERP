@@ -216,7 +216,19 @@ export const StockOverviewView: React.FC = () => {
         const matchesBrand = (row.item.brand || '').toLowerCase().includes(q);
         const matchesCat = (row.item.category || '').toLowerCase().includes(q);
         const matchesBatch = (row.item.batchNumber || '').toLowerCase().includes(q);
-        if (!matchesCode && !matchesName && !matchesBrand && !matchesCat && !matchesBatch) return false;
+        const matchesBarcode = (row.item.barcode || '').toLowerCase().includes(q);
+        const matchesSku = (row.item.sku || '').toLowerCase().includes(q);
+        if (
+          !matchesCode &&
+          !matchesName &&
+          !matchesBrand &&
+          !matchesCat &&
+          !matchesBatch &&
+          !matchesBarcode &&
+          !matchesSku
+        ) {
+          return false;
+        }
       }
       return true;
     });

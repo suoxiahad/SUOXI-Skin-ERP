@@ -132,6 +132,10 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
   const param = (v: string | string[] | undefined): string => (Array.isArray(v) ? v[0] || '' : v || '');
 
   const inventoryCreateGuard = requireAnyPermission(['inventory:create', 'inventory:*'], deps.getCurrentUser);
+  const catalogOptionsUpdateGuard = requireAnyPermission(
+    ['inventory:create', 'inventory:*', 'settings:update', 'settings:*'],
+    deps.getCurrentUser
+  );
   const inventoryAdjustGuard = requireAnyPermission(['inventory:adjust', 'inventory:*'], deps.getCurrentUser);
   const suppliersManageGuard = requireAnyPermission(['suppliers:manage', 'suppliers:*', 'inventory:*'], deps.getCurrentUser);
   const purchaseOrdersManageGuard = requireAnyPermission(
@@ -267,12 +271,12 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
   router.post('/api/v1/inventory', inventoryCreateGuard, async (req, res) => {
     const actor = deps.getCurrentUser();
     const schema = z.object({
-      name: z.string().min(2),
-      category: z.enum(['Serums & Peels', 'Laser Consumables', 'Injectables', 'Post-Care Creams', 'Disposables']),
-      brand: z.string().min(1),
-      productType: z.enum(['retail', 'consumable', 'dual_use']).default('retail'),
+      name: z.string().trim().min(2),
+      category: z.string().trim().min(1).max(100),
+      brand: z.string().trim().min(1),
+      productType: z.string().trim().min(1).max(40).default('retail'),
       currentStock: z.number().int().min(0).default(0),
-      unit: z.enum(['vials', 'bottles', 'boxes', 'pieces', 'tubes']),
+      unit: z.string().trim().min(1).max(40),
       reorderLevel: z.number().int().min(1).default(5),
       unitCostBDT: z.number().min(0),
       sellingPriceBDT: z.number().min(0),
@@ -647,11 +651,73 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
     }
   });
 
+  router.get('/api/v1/inventory/catalog-options', inventoryReadGuard, async (_req, res) => {
+    try {
+      const options = await pgOpsSettingsRepo.getProductCatalogOptions();
+      return sendPgSuccess(res, options);
+    } catch (err) {
+      return handlePgRouteError(res, err, 'Failed to load product catalog options');
+    }
+  });
+
+  router.put('/api/v1/inventory/catalog-options', catalogOptionsUpdateGuard, async (req, res) => {
+    const optionItemSchema = z.object({
+      value: z.string().trim().min(1).max(50),
+      label: z.string().trim().min(1).max(100),
+    });
+    const schema = z.object({
+      categories: z.array(z.string().trim().min(1).max(100)).min(1).max(100).optional(),
+      classifications: z.array(optionItemSchema).min(1).max(50).optional(),
+      units: z.array(optionItemSchema).min(1).max(50).optional(),
+      renamedCategories: z
+        .array(
+          z.object({
+            from: z.string().trim().min(1).max(100),
+            to: z.string().trim().min(1).max(100),
+          })
+        )
+        .optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return sendPgError(res, 400, 'VALIDATION_ERROR', 'Invalid catalog options payload', parsed.error.format());
+    }
+    try {
+      const updated = await pgOpsSettingsRepo.updateProductCatalogOptions(
+        parsed.data,
+        deps.getCurrentUser(),
+        extractClientIp(req.headers, req.ip)
+      );
+      return sendPgSuccess(res, updated);
+    } catch (err) {
+      return handlePgRouteError(res, err, 'Failed to update product catalog options');
+    }
+  });
+
   router.patch('/api/v1/inventory/:id', inventoryCreateGuard, async (req, res) => {
+    const patchSchema = z.object({
+      name: z.string().trim().min(2).optional(),
+      category: z.string().trim().min(1).max(100).optional(),
+      brand: z.string().trim().min(1).optional(),
+      productType: z.string().trim().min(1).max(40).optional(),
+      unit: z.string().trim().min(1).max(40).optional(),
+      sellingPriceBDT: z.number().min(0).optional(),
+      unitCostBDT: z.number().min(0).optional(),
+      reorderLevel: z.number().int().min(1).optional(),
+      usageProtocol: z.string().optional(),
+      description: z.string().optional(),
+      barcode: z.string().trim().optional(),
+      sku: z.string().trim().optional(),
+      isActive: z.boolean().optional(),
+    });
+    const parsed = patchSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return sendPgError(res, 400, 'VALIDATION_ERROR', 'Invalid product update payload', parsed.error.format());
+    }
     try {
       const updated = await pgInventoryRepo.updateInventoryItem(
         param(req.params.id),
-        req.body,
+        parsed.data,
         deps.getCurrentUser(),
         extractClientIp(req.headers, req.ip)
       );

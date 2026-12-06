@@ -38,6 +38,7 @@ import type {
   SmsGatewayConfig,
   SmsLogRecord,
   SmsTemplate,
+  ProductCatalogOptions,
   EmailGatewayConfig,
   EmailLogRecord,
   EmailTemplate,
@@ -1198,6 +1199,19 @@ export const api = {
     update: async (id: string, data: Partial<InventoryItem>): Promise<InventoryItem> => {
       const res = await request<InventoryItem>(`/api/v1/inventory/${id}`, {
         method: 'PATCH',
+        body: JSON.stringify(data),
+      });
+      return res.data;
+    },
+    getCatalogOptions: async (): Promise<ProductCatalogOptions> => {
+      const res = await request<ProductCatalogOptions>('/api/v1/inventory/catalog-options');
+      return res.data;
+    },
+    updateCatalogOptions: async (
+      data: Partial<ProductCatalogOptions> & { renamedCategories?: Array<{ from: string; to: string }> }
+    ): Promise<ProductCatalogOptions> => {
+      const res = await request<ProductCatalogOptions>('/api/v1/inventory/catalog-options', {
+        method: 'PUT',
         body: JSON.stringify(data),
       });
       return res.data;

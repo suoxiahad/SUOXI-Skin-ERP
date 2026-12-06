@@ -17,6 +17,7 @@ import type {
   EmailLogRecord,
   EmailTemplate,
   PastHistoryPresetItem,
+  ProductCatalogOptions,
   SmsGatewayConfig,
   SmsLogRecord,
   SmsTemplate,
@@ -25,6 +26,7 @@ import type {
   UserRole,
 } from '../../src/types/index.ts';
 import { DEFAULT_CLINICAL_PRESETS } from '../../src/constants/clinicalPresetsDefaults.ts';
+import { normalizeProductCatalogOptions } from '../../src/constants/productCatalogDefaults.ts';
 import { revokeAllRedisSessionsExcept, revokeRedisSession } from '../auth/productionAuth.ts';
 import { checkRedisHealth } from '../cache/redisClient.ts';
 import { decryptSecret, encryptSecret, maskSecret } from '../config/securityConfig.ts';
@@ -411,6 +413,77 @@ export const pgOpsSettingsRepo = {
       `${actor.name} updated consultation quick presets & advice chips`,
       ipAddress
     );
+    return merged;
+  },
+
+  async getProductCatalogOptions(): Promise<ProductCatalogOptions> {
+    const res = await pgQuery<{ value: unknown; updated_by: string | null; updated_at: unknown }>(
+      'SELECT value, updated_by, updated_at FROM clinic_settings WHERE setting_key = $1',
+      ['product_catalog_options']
+    );
+    if (res.rowCount === 0 || !res.rows[0]?.value || typeof res.rows[0].value !== 'object') {
+      return normalizeProductCatalogOptions({});
+    }
+    const row = res.rows[0];
+    const normalized = normalizeProductCatalogOptions(row.value);
+    return {
+      ...normalized,
+      updatedBy: row.updated_by || normalized.updatedBy,
+      updatedAt: row.updated_at ? toIsoString(row.updated_at) : normalized.updatedAt,
+    };
+  },
+
+  async updateProductCatalogOptions(
+    patch: Partial<ProductCatalogOptions> & {
+      renamedCategories?: Array<{ from: string; to: string }>;
+    },
+    actor: User,
+    ipAddress: string
+  ): Promise<ProductCatalogOptions> {
+    const current = await this.getProductCatalogOptions();
+    const nowIso = new Date().toISOString();
+    const merged = normalizeProductCatalogOptions({
+      ...current,
+      ...patch,
+      updatedAt: nowIso,
+      updatedBy: actor.name,
+    });
+
+    await withPgTransaction(async (client) => {
+      await client.query(
+        `
+        INSERT INTO clinic_settings (setting_key, value, updated_by, updated_at)
+        VALUES ($1, $2::jsonb, $3, NOW())
+        ON CONFLICT (setting_key)
+        DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = NOW()
+        `,
+        ['product_catalog_options', JSON.stringify(merged), actor.name]
+      );
+
+      if (Array.isArray(patch.renamedCategories)) {
+        for (const pair of patch.renamedCategories) {
+          const fromVal = typeof pair?.from === 'string' ? pair.from.trim() : '';
+          const toVal = typeof pair?.to === 'string' ? pair.to.trim() : '';
+          if (fromVal && toVal && fromVal !== toVal) {
+            await client.query(
+              'UPDATE inventory_items SET category = $1, updated_at = NOW() WHERE category = $2',
+              [toVal, fromVal]
+            );
+          }
+        }
+      }
+
+      await pgLogAuditEvent(
+        actor,
+        'PRODUCT_CATALOG_OPTIONS_UPDATED',
+        'inventory',
+        'product_catalog_options',
+        `${actor.name} updated product categories, classifications, and units`,
+        ipAddress,
+        client
+      );
+    });
+
     return merged;
   },
 

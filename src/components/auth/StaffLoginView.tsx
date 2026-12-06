@@ -276,7 +276,7 @@ export const StaffLoginView: React.FC = () => {
         <div className="relative z-10 my-10 lg:my-auto max-w-xl space-y-7">
           <div className="space-y-3 animate-suoxi-stagger" style={{ animationDelay: '60ms' }}>
             <h1 className="text-3xl sm:text-4xl xl:text-[44px] font-extrabold tracking-tight leading-[1.12] text-white [text-wrap:balance]">
-              Your whole clinic,
+              Our whole clinic,
               <span className="block bg-gradient-to-r from-emerald-300 via-teal-200 to-emerald-400 bg-clip-text text-transparent">
                 one sign-in away.
               </span>

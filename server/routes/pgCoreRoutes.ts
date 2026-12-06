@@ -602,9 +602,25 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
 
   router.put('/api/v1/users-roles/:id', rolesManageGuard, async (req, res) => {
     try {
+      const schema = z.object({
+        name: z.string().trim().min(2, 'Role name must be at least 2 characters').max(80).optional(),
+        nameBn: z.string().trim().max(120).optional(),
+        description: z.string().trim().max(400).optional(),
+        permissions: z.array(z.string().trim().min(1).max(100)).max(300).optional(),
+      });
+      const parsed = schema.safeParse(req.body || {});
+      if (!parsed.success) {
+        return sendPgError(
+          res,
+          400,
+          'VALIDATION_ERROR',
+          parsed.error.issues[0]?.message || 'Invalid role update payload',
+          parsed.error.format()
+        );
+      }
       const updated = await pgOrgRepo.updateRole(
         String(req.params.id),
-        req.body || {},
+        parsed.data,
         deps.getCurrentUser(),
         extractClientIp(req.headers)
       );

@@ -22,7 +22,12 @@ import {
   ROLE_DEFAULT_PERMISSIONS,
 } from './server/auth/rbacMiddleware.ts';
 import { getRequestAuthUser } from './server/auth/requestContext.ts';
-import { ALL_PERMISSION_KEYS } from './src/utils/permissionCatalog.ts';
+import {
+  ALL_MENU_PERMISSION_KEYS,
+  ALL_PERMISSION_KEYS,
+  MENU_CONFIGURED_KEY,
+  materializeMenuPermissionsIfNeeded,
+} from './src/utils/permissionCatalog.ts';
 import { checkRedisHealth, closeRedis, isRedisConfigured } from './server/cache/redisClient.ts';
 import {
   assertProductionSecurityOrThrow,
@@ -121,9 +126,11 @@ import type {
   ReceptionQueueItem,
   ReceptionQueueStatus,
   ClinicalDeskPresets,
+  ProductCatalogOptions,
   SystemHealthStatus,
 } from './src/types/index.ts';
 import { normalizeClinicalPresets } from './server/repositories/pgOpsSettingsRepo.ts';
+import { normalizeProductCatalogOptions } from './src/constants/productCatalogDefaults.ts';
 import { appointmentService } from './apps/api/src/services/appointmentService.js';
 import { patientService } from './apps/api/src/services/patientService.js';
 import { computeAvailability, scheduleRepository } from './apps/api/src/services/scheduleService.js';
@@ -3416,13 +3423,31 @@ function resolvePreviewPermissionsSync(user: User): string[] {
   const perms = new Set<string>(base);
   const ov = previewUserPermissionOverrides.get(user.id);
   if (ov) {
-    for (const p of ov.allow || []) perms.add(p);
-    if (ov.deny && ov.deny.length > 0) {
-      for (const d of ov.deny) {
+    const allowList = ov.allow || [];
+    const denyList = ov.deny || [];
+    const hasMenuOverride =
+      allowList.some((p) => p.startsWith('menu:')) ||
+      denyList.some((p) => p.startsWith('menu:'));
+
+    if (hasMenuOverride && !perms.has('*') && !perms.has(MENU_CONFIGURED_KEY)) {
+      for (const k of materializeMenuPermissionsIfNeeded(Array.from(perms))) {
+        perms.add(k);
+      }
+    }
+
+    for (const p of allowList) perms.add(p);
+    if (denyList.length > 0) {
+      for (const d of denyList) {
         const [denyDomain] = d.split(':');
         if (perms.has('*')) {
           perms.delete('*');
           for (const k of ALL_PERMISSION_KEYS) perms.add(k);
+          perms.add(MENU_CONFIGURED_KEY);
+          for (const mk of ALL_MENU_PERMISSION_KEYS) perms.add(mk);
+        } else if (denyDomain === 'menu' && perms.has('menu:*')) {
+          perms.delete('menu:*');
+          perms.add(MENU_CONFIGURED_KEY);
+          for (const mk of ALL_MENU_PERMISSION_KEYS) perms.add(mk);
         } else if (denyDomain && perms.has(`${denyDomain}:*`)) {
           perms.delete(`${denyDomain}:*`);
           for (const k of ALL_PERMISSION_KEYS) {
@@ -3729,6 +3754,7 @@ let securitySettings: ClinicSecuritySettings = {
 portalService.setSecurityPolicyProvider(() => securitySettings);
 
 let clinicalPresets: ClinicalDeskPresets = normalizeClinicalPresets({});
+let productCatalogOptions: ProductCatalogOptions = normalizeProductCatalogOptions({});
 
 interface PrototypeBackupSnapshot {
   branches: Branch[];
@@ -8483,11 +8509,111 @@ app.get('/api/v1/inventory', (req, res) => {
       i.name.toLowerCase().includes(q) ||
       i.itemCode.toLowerCase().includes(q) ||
       (i.brand && i.brand.toLowerCase().includes(q)) ||
-      (i.barcode && i.barcode.includes(q))
+      (i.barcode && i.barcode.toLowerCase().includes(q)) ||
+      (i.sku && i.sku.toLowerCase().includes(q))
     );
   }
 
   return sendSuccess(res, list, { total: list.length });
+});
+
+app.get('/api/v1/inventory/catalog-options', (_req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      [
+        'inventory:read',
+        'inventory:create',
+        'inventory:adjust',
+        'inventory:*',
+        'suppliers:manage',
+        'purchase_orders:manage',
+        'billing:read',
+        'billing:create',
+        'billing:*',
+        'consultations:read',
+        'consultations:create',
+        'consultations:*',
+        'prescriptions:read',
+        'prescriptions:create',
+        'prescriptions:*',
+        'rx_protocols:read',
+        'rx_protocols:create',
+        'rx_protocols:*',
+        'sessions:create',
+        'sessions:update',
+        'sessions:*',
+        'reports:read',
+      ],
+      'Missing inventory:read permission'
+    )
+  ) {
+    return;
+  }
+  return sendSuccess(res, productCatalogOptions);
+});
+
+app.put('/api/v1/inventory/catalog-options', (req, res) => {
+  const actor = checkPreviewPermission(
+    res,
+    ['inventory:create', 'inventory:*', 'settings:update', 'settings:*'],
+    'Missing inventory:create permission'
+  );
+  if (!actor) return;
+
+  const optionItemSchema = z.object({
+    value: z.string().trim().min(1).max(50),
+    label: z.string().trim().min(1).max(100),
+  });
+  const schema = z.object({
+    categories: z.array(z.string().trim().min(1).max(100)).min(1).max(100).optional(),
+    classifications: z.array(optionItemSchema).min(1).max(50).optional(),
+    units: z.array(optionItemSchema).min(1).max(50).optional(),
+    renamedCategories: z
+      .array(
+        z.object({
+          from: z.string().trim().min(1).max(100),
+          to: z.string().trim().min(1).max(100),
+        })
+      )
+      .optional(),
+  });
+
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return sendError(res, 400, 'VALIDATION_ERROR', 'Invalid catalog options payload', parsed.error.format());
+  }
+
+  const data = parsed.data;
+  productCatalogOptions = normalizeProductCatalogOptions({
+    ...productCatalogOptions,
+    categories: data.categories ?? productCatalogOptions.categories,
+    classifications: data.classifications ?? productCatalogOptions.classifications,
+    units: data.units ?? productCatalogOptions.units,
+    updatedAt: new Date().toISOString(),
+    updatedBy: actor.name,
+  });
+
+  if (Array.isArray(data.renamedCategories)) {
+    for (const pair of data.renamedCategories) {
+      if (pair.from && pair.to && pair.from !== pair.to) {
+        inventoryItems.forEach((item) => {
+          if (item.category === pair.from) {
+            item.category = pair.to;
+          }
+        });
+      }
+    }
+  }
+
+  logAuditEvent(
+    'PRODUCT_CATALOG_OPTIONS_UPDATED',
+    'inventory',
+    'product_catalog_options',
+    `${actor.name} updated product categories, classifications, and units`
+  );
+
+  return sendSuccess(res, productCatalogOptions);
 });
 
 app.post('/api/v1/inventory', (req, res) => {
@@ -8495,12 +8621,12 @@ app.post('/api/v1/inventory', (req, res) => {
   if (!actor) return;
 
   const schema = z.object({
-    name: z.string().min(2),
-    category: z.enum(['Serums & Peels', 'Laser Consumables', 'Injectables', 'Post-Care Creams', 'Disposables']),
-    brand: z.string().min(1),
-    productType: z.enum(['retail', 'consumable', 'dual_use']).default('retail'),
+    name: z.string().trim().min(2),
+    category: z.string().trim().min(1).max(100),
+    brand: z.string().trim().min(1),
+    productType: z.string().trim().min(1).max(40).default('retail'),
     currentStock: z.number().int().min(0).default(0),
-    unit: z.enum(['vials', 'bottles', 'boxes', 'pieces', 'tubes']),
+    unit: z.string().trim().min(1).max(40),
     reorderLevel: z.number().int().min(1).default(5),
     unitCostBDT: z.number().min(0),
     sellingPriceBDT: z.number().min(0),
@@ -8580,7 +8706,28 @@ app.patch('/api/v1/inventory/:id', (req, res) => {
     return sendError(res, 404, 'NOT_FOUND', 'Product not found');
   }
 
-  const raw = req.body;
+  const patchSchema = z.object({
+    name: z.string().trim().min(2).optional(),
+    category: z.string().trim().min(1).max(100).optional(),
+    brand: z.string().trim().min(1).optional(),
+    productType: z.string().trim().min(1).max(40).optional(),
+    unit: z.string().trim().min(1).max(40).optional(),
+    sellingPriceBDT: z.number().min(0).optional(),
+    unitCostBDT: z.number().min(0).optional(),
+    reorderLevel: z.number().int().min(1).optional(),
+    usageProtocol: z.string().optional(),
+    description: z.string().optional(),
+    barcode: z.string().trim().optional(),
+    sku: z.string().trim().optional(),
+    isActive: z.boolean().optional(),
+  });
+
+  const parsed = patchSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return sendError(res, 400, 'VALIDATION_ERROR', 'Invalid product update payload', parsed.error.format());
+  }
+
+  const raw = parsed.data;
   if (raw.sellingPriceBDT !== undefined) item.sellingPriceBDT = raw.sellingPriceBDT;
   if (raw.unitCostBDT !== undefined) item.unitCostBDT = raw.unitCostBDT;
   if (raw.reorderLevel !== undefined) item.reorderLevel = raw.reorderLevel;
@@ -8588,6 +8735,10 @@ app.patch('/api/v1/inventory/:id', (req, res) => {
   if (raw.category !== undefined) item.category = raw.category;
   if (raw.brand !== undefined) item.brand = raw.brand;
   if (raw.productType !== undefined) item.productType = raw.productType;
+  if (raw.unit !== undefined) item.unit = raw.unit;
+  if (raw.barcode !== undefined) item.barcode = raw.barcode;
+  if (raw.sku !== undefined) item.sku = raw.sku;
+  if (raw.description !== undefined) item.description = raw.description;
   if (raw.usageProtocol !== undefined) item.usageProtocol = raw.usageProtocol;
   if (raw.isActive !== undefined) item.isActive = raw.isActive;
 

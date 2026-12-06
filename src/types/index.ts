@@ -480,7 +480,20 @@ export interface InvoiceRefund {
   createdAt: string;
 }
 
-export type ProductType = 'retail' | 'consumable' | 'dual_use';
+export type ProductType = string;
+
+export interface ProductOptionItem {
+  value: string;
+  label: string;
+}
+
+export interface ProductCatalogOptions {
+  categories: string[];
+  classifications: ProductOptionItem[];
+  units: ProductOptionItem[];
+  updatedAt?: string;
+  updatedBy?: string;
+}
 
 export interface ProductBatch {
   batchNumber: string;
@@ -494,14 +507,14 @@ export interface InventoryItem {
   id: string;
   itemCode: string;
   name: string;
-  category: 'Serums & Peels' | 'Laser Consumables' | 'Injectables' | 'Post-Care Creams' | 'Disposables';
+  category: string;
   brand: string;
   productType?: ProductType;
   barcode?: string;
   sku?: string;
   description?: string;
   currentStock: number;
-  unit: 'vials' | 'bottles' | 'boxes' | 'pieces' | 'tubes';
+  unit: string;
   reorderLevel: number;
   unitCostBDT: number;
   sellingPriceBDT: number;

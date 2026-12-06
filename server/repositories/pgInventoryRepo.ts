@@ -182,7 +182,7 @@ export const pgInventoryRepo = {
       params.push(`%${filters.search.trim()}%`);
       const idx = params.length;
       clauses.push(
-        `(name ILIKE $${idx} OR item_code ILIKE $${idx} OR brand ILIKE $${idx} OR COALESCE(barcode, '') ILIKE $${idx})`
+        `(name ILIKE $${idx} OR item_code ILIKE $${idx} OR brand ILIKE $${idx} OR COALESCE(barcode, '') ILIKE $${idx} OR COALESCE(sku, '') ILIKE $${idx})`
       );
     }
 
@@ -258,15 +258,15 @@ export const pgInventoryRepo = {
         [
           id,
           itemCode,
-          input.name,
-          input.category,
-          input.brand,
-          input.productType,
+          input.name.trim(),
+          input.category.trim(),
+          input.brand.trim(),
+          input.productType.trim(),
           barcode,
           sku,
           input.description || null,
           input.currentStock,
-          input.unit,
+          input.unit.trim(),
           input.reorderLevel,
           input.unitCostBDT,
           input.sellingPriceBDT,
@@ -340,6 +340,7 @@ export const pgInventoryRepo = {
       category: InventoryItem['category'];
       brand: string;
       productType: InventoryItem['productType'];
+      unit: InventoryItem['unit'];
       sellingPriceBDT: number;
       unitCostBDT: number;
       reorderLevel: number;
@@ -368,25 +369,27 @@ export const pgInventoryRepo = {
           category = $3,
           brand = $4,
           product_type = $5,
-          selling_price_bdt = $6,
-          unit_cost_bdt = $7,
-          reorder_level = $8,
-          usage_protocol = $9,
-          description = $10,
-          barcode = $11,
-          sku = $12,
-          is_active = $13,
-          status = $14,
+          unit = $6,
+          selling_price_bdt = $7,
+          unit_cost_bdt = $8,
+          reorder_level = $9,
+          usage_protocol = $10,
+          description = $11,
+          barcode = $12,
+          sku = $13,
+          is_active = $14,
+          status = $15,
           updated_at = NOW()
         WHERE id = $1
         RETURNING *
         `,
         [
           id,
-          patch.name ?? current.name,
-          patch.category ?? current.category,
-          patch.brand ?? current.brand,
-          patch.productType ?? current.productType ?? 'dual_use',
+          patch.name !== undefined ? patch.name.trim() : current.name,
+          patch.category !== undefined ? patch.category.trim() : current.category,
+          patch.brand !== undefined ? patch.brand.trim() : current.brand,
+          patch.productType !== undefined ? patch.productType.trim() : current.productType ?? 'dual_use',
+          patch.unit !== undefined ? patch.unit.trim() : current.unit,
           patch.sellingPriceBDT ?? current.sellingPriceBDT,
           patch.unitCostBDT ?? current.unitCostBDT,
           nextReorder,
