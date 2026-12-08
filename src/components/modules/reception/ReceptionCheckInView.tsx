@@ -43,7 +43,7 @@ export const ReceptionCheckInView: React.FC = () => {
   const [newSkinType, setNewSkinType] = useState('Type IV (South Asian Moderate Brown)');
   const [newSkinConcern, setNewSkinConcern] = useState('Acne Outbreaks & Hyperpigmentation');
   const [newAllergies, setNewAllergies] = useState('None');
-  const [assignedDoctor, setAssignedDoctor] = useState('Duty Doctor');
+  const [assignedDoctor, setAssignedDoctor] = useState('On Duty Doctor');
   const [assignedRoom, setAssignedRoom] = useState('Consultation Room 1');
   const [isSubmitting, setIsSubmitting] = useState(false);
 
@@ -57,7 +57,7 @@ export const ReceptionCheckInView: React.FC = () => {
       const [patientsRes, queueRes, usersRes, resourcesRes, apptsRes] = await Promise.all([
         api.patients.list().catch(() => []),
         api.reception.listQueue({ branchId: activeBranchId }).catch(() => []),
-        api.users.list({ status: 'active' }).catch(() => []),
+        api.users.list({ status: 'active', role: 'doctor' }).catch(() => []),
         api.resources.list(activeBranchId).catch(() => []),
         api.appointments.list({ date: dhakaToday, branchId: activeBranchId }).catch(() => []),
       ]);
@@ -68,9 +68,6 @@ export const ReceptionCheckInView: React.FC = () => {
         (u) => String(u.role || '').toLowerCase() === 'doctor'
       );
       setDoctors(clinicians);
-      if (clinicians.length > 0 && assignedDoctor === 'Duty Doctor') {
-        setAssignedDoctor(clinicians[0].name);
-      }
       setRooms(resourcesRes || []);
       if (resourcesRes && resourcesRes.length > 0 && assignedRoom === 'Consultation Room 1') {
         setAssignedRoom(resourcesRes[0].name);
@@ -364,7 +361,7 @@ export const ReceptionCheckInView: React.FC = () => {
               <div role="tabpanel" className="p-5 space-y-4">
                 <div>
                   <h2 className="text-sm font-bold text-slate-900">
-                    Patient Phone &amp; SX-ID Lookup
+                    Patient Search
                   </h2>
                   <p className="text-xs text-slate-500 mt-0.5">
                     Search an existing patient by mobile number or patient code to issue a lounge token.
@@ -450,15 +447,12 @@ export const ReceptionCheckInView: React.FC = () => {
                           onChange={(e) => setAssignedDoctor(e.target.value)}
                           className="w-full p-2 bg-white border border-emerald-200 rounded-lg text-slate-800"
                         >
-                          {doctors.length > 0 ? (
-                            doctors.map((doc) => (
-                              <option key={doc.id} value={doc.name}>
-                                {doc.name} {doc.specialization ? `(${doc.specialization})` : ''}
-                              </option>
-                            ))
-                          ) : (
-                            <option value="Duty Doctor">Duty Doctor</option>
-                          )}
+                          <option value="On Duty Doctor">On Duty Doctor — On-Duty Medical Officer</option>
+                          {doctors.map((doc) => (
+                            <option key={doc.id} value={doc.name}>
+                              {doc.name} {doc.specialization ? `(${doc.specialization})` : ''}
+                            </option>
+                          ))}
                         </select>
                       </div>
 
@@ -530,11 +524,11 @@ export const ReceptionCheckInView: React.FC = () => {
                 )}
               </div>
             ) : (
-              /* Tab 2: First-Time Aesthetic Intake (Walk-In) */
+              /* Tab 2: Instant Appointment */
               <div role="tabpanel" className="p-5 space-y-4">
                 <div>
                   <h2 className="text-sm font-bold text-slate-900">
-                    First-Time Aesthetic Intake (Walk-In)
+                    Instant Appointment
                   </h2>
                   <p className="text-xs text-slate-500 mt-0.5">
                     Register a new walk-in patient, record skin triage, and immediately issue a lounge queue token.
@@ -681,15 +675,12 @@ export const ReceptionCheckInView: React.FC = () => {
                         onChange={(e) => setAssignedDoctor(e.target.value)}
                         className="w-full p-2 bg-slate-50 border border-slate-200 rounded-lg text-slate-800"
                       >
-                        {doctors.length > 0 ? (
-                          doctors.map((doc) => (
-                            <option key={doc.id} value={doc.name}>
-                              {doc.name} {doc.specialization ? `(${doc.specialization})` : ''}
-                            </option>
-                          ))
-                        ) : (
-                          <option value="Duty Doctor">Duty Doctor</option>
-                        )}
+                        <option value="On Duty Doctor">On Duty Doctor — On-Duty Medical Officer</option>
+                        {doctors.map((doc) => (
+                          <option key={doc.id} value={doc.name}>
+                            {doc.name} {doc.specialization ? `(${doc.specialization})` : ''}
+                          </option>
+                        ))}
                       </select>
                     </div>
 
@@ -761,7 +752,7 @@ export const ReceptionCheckInView: React.FC = () => {
                         <div className="min-w-0">
                           <p className="font-semibold text-slate-800 truncate">{apt.patientName || apt.patientPhone}</p>
                           <p className="text-[10px] text-slate-500 truncate">
-                            {formatTime12h(apt.appointmentTime)} · {apt.doctorName || 'Duty Doctor'} · {apt.serviceName || apt.diseaseName}
+                            {formatTime12h(apt.appointmentTime)} · {apt.doctorName || 'On Duty Doctor'} · {apt.serviceName || apt.diseaseName}
                           </p>
                         </div>
                         <button

@@ -34,6 +34,7 @@ import type { PurchaseOrder, Supplier, InventoryItem, GoodsReceivedNote, Payment
 import { formatBDT, formatDateDhaka, getDhakaDateOffsetISO } from '../../../utils/format.ts';
 import { TableSkeleton } from '../../common/Skeleton.tsx';
 import { EmptyState } from '../../common/EmptyState.tsx';
+import { ReportPrintHeader, ReportPrintFooter } from '../../common/ReportPrintHeader.tsx';
 
 type DateFilterPreset = 'today' | 'yesterday' | 'this_week' | 'this_month' | 'all' | 'custom';
 type ActiveTab = 'date_wise' | 'product_wise' | 'grn_history';
@@ -75,7 +76,7 @@ export const formatTableNumber = (val: number | undefined | null): string => {
 };
 
 export const PurchaseOrdersView: React.FC = () => {
-  const { addToast, language, activeBranchId } = useApp();
+  const { addToast, language, activeBranchId, branches, currentUser } = useApp();
   const isBn = language === 'bn';
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('date_wise');
@@ -676,8 +677,51 @@ export const PurchaseOrdersView: React.FC = () => {
     }
   };
 
+  const printDateRangeLabel = useMemo(() => {
+    if (datePreset === 'today') return `Today (${todayDhakaStr})`;
+    if (datePreset === 'yesterday') return `Yesterday (${yesterdayDhakaStr})`;
+    if (datePreset === 'this_week') return `${weekAgoDhakaStr} to ${todayDhakaStr}`;
+    if (datePreset === 'this_month') return `This Month (${currentMonthPrefix})`;
+    if (datePreset === 'custom') return `${customStartDate || 'Start'} to ${customEndDate || 'Today'}`;
+    return 'All Time';
+  }, [datePreset, todayDhakaStr, yesterdayDhakaStr, weekAgoDhakaStr, currentMonthPrefix, customStartDate, customEndDate]);
+
+  const printBranchName = useMemo(() => {
+    if (!activeBranchId || activeBranchId === 'all') return 'All Branches';
+    return branches.find((b) => b.id === activeBranchId)?.name || activeBranchId;
+  }, [activeBranchId, branches]);
+
+  const printFilterSummary = useMemo(() => {
+    const parts: string[] = [];
+    if (selectedSupplierFilter !== 'all') {
+      const supName = suppliers.find((s) => s.id === selectedSupplierFilter)?.name || selectedSupplierFilter;
+      parts.push(`Supplier: ${supName}`);
+    }
+    if (activeTab === 'product_wise' && selectedProductFilter !== 'all') {
+      parts.push(`Product: ${selectedProductFilter}`);
+    }
+    if (searchQuery.trim()) parts.push(`Search: "${searchQuery.trim()}"`);
+    return parts.length > 0 ? parts.join(' • ') : undefined;
+  }, [selectedSupplierFilter, suppliers, activeTab, selectedProductFilter, searchQuery]);
+
+  const printTitle =
+    activeTab === 'date_wise' ? (
+      <>
+        <span className="font-extrabold">Purchase Report:</span>{' '}
+        <span className="font-semibold">Date-wise</span>
+      </>
+    ) : activeTab === 'product_wise' ? (
+      <>
+        <span className="font-extrabold">Purchase Report:</span>{' '}
+        <span className="font-semibold">Product-wise</span>
+      </>
+    ) : (
+      'Goods Received Notes (GRN) Report'
+    );
+
   return (
     <div className="w-full space-y-5 animate-in fade-in duration-150">
+      <div className="space-y-5 no-print print:hidden">
       {/* Top Header Card */}
       <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
@@ -2115,6 +2159,266 @@ export const PurchaseOrdersView: React.FC = () => {
           </div>
         </div>
       )}
+      </div>
+
+      {/* Dedicated Official A4 Print View (Hidden on screen, visible on print) */}
+      <div className="hidden print:block print-page bg-white text-black">
+        <ReportPrintHeader
+          title={printTitle}
+          dateRangeLabel={printDateRangeLabel}
+          branchName={printBranchName}
+          filterSummary={printFilterSummary}
+        />
+
+        {activeTab === 'date_wise' && (
+          <table className="w-full border-collapse border border-slate-900 text-[10px]">
+            <thead>
+              <tr className="bg-[#C9C9C9] text-black font-bold text-center">
+                <th className="py-2 px-1.5 border border-slate-900 whitespace-nowrap">Invoice No.</th>
+                <th className="py-2 px-1.5 border border-slate-900 whitespace-nowrap">Date</th>
+                <th className="py-2 px-2 border border-slate-900">Supplier Name</th>
+                <th className="py-2 px-2 border border-slate-900">Product Name</th>
+                <th className="py-2 px-1.5 border border-slate-900 whitespace-nowrap">Price</th>
+                <th className="py-2 px-1.5 border border-slate-900 whitespace-nowrap">Quantity</th>
+                <th className="py-2 px-1.5 border border-slate-900 whitespace-nowrap">Discount</th>
+                <th className="py-2 px-1.5 border border-slate-900 whitespace-nowrap">Total</th>
+                <th className="py-2 px-1.5 border border-slate-900 whitespace-nowrap">Paid</th>
+                <th className="py-2 px-1.5 border border-slate-900 whitespace-nowrap">Due</th>
+              </tr>
+            </thead>
+            <tbody>
+              {displayedRows.length === 0 ? (
+                <tr>
+                  <td colSpan={10} className="py-6 text-center border border-slate-900 text-slate-600">
+                    No purchase records found for this period.
+                  </td>
+                </tr>
+              ) : (
+                dateWiseGroups.map((group) =>
+                  group.items.map((row, itemIdx) => {
+                    const isFirst = itemIdx === 0;
+                    return (
+                      <tr key={row.uniqueKey} className="text-black">
+                        {isFirst && (
+                          <td
+                            rowSpan={group.items.length}
+                            className="py-1.5 px-1.5 border border-slate-900 font-mono text-center align-middle whitespace-nowrap"
+                          >
+                            {group.invoiceNo}
+                          </td>
+                        )}
+                        {isFirst && (
+                          <td
+                            rowSpan={group.items.length}
+                            className="py-1.5 px-1.5 border border-slate-900 text-center align-middle whitespace-nowrap"
+                          >
+                            {group.date}
+                          </td>
+                        )}
+                        {isFirst && (
+                          <td
+                            rowSpan={group.items.length}
+                            className="py-1.5 px-2 border border-slate-900 text-left align-middle font-medium"
+                          >
+                            {group.supplierName}
+                          </td>
+                        )}
+                        <td className="py-1.5 px-2 border border-slate-900 text-left">
+                          {row.productName}
+                        </td>
+                        <td className="py-1.5 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
+                          {formatTableNumber(row.price)}
+                        </td>
+                        <td className="py-1.5 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
+                          {row.quantity}
+                        </td>
+                        <td className="py-1.5 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
+                          {formatTableNumber(row.discount)}
+                        </td>
+                        <td className="py-1.5 px-1.5 border border-slate-900 text-right font-mono tabular-nums font-semibold">
+                          {formatTableNumber(row.total)}
+                        </td>
+                        <td className="py-1.5 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
+                          {formatTableNumber(row.paid)}
+                        </td>
+                        <td className="py-1.5 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
+                          {formatTableNumber(row.due)}
+                        </td>
+                      </tr>
+                    );
+                  })
+                )
+              )}
+            </tbody>
+            {displayedRows.length > 0 && (
+              <tfoot>
+                <tr className="font-bold text-black bg-slate-50">
+                  <td colSpan={5} className="py-2 px-2 border border-slate-900 text-center">
+                    Grand Total
+                  </td>
+                  <td className="py-2 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
+                    {summaryTotals.totalQty}
+                  </td>
+                  <td className="py-2 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
+                    {formatTableNumber(summaryTotals.totalDiscount)}
+                  </td>
+                  <td className="py-2 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
+                    {formatTableNumber(summaryTotals.totalPurchaseValue)}
+                  </td>
+                  <td className="py-2 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
+                    {formatTableNumber(summaryTotals.totalPaid)}
+                  </td>
+                  <td className="py-2 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
+                    {formatTableNumber(summaryTotals.totalDue)}
+                  </td>
+                </tr>
+              </tfoot>
+            )}
+          </table>
+        )}
+
+        {activeTab === 'product_wise' && (
+          <table className="w-full border-collapse border border-slate-900 text-[10px]">
+            <thead>
+              <tr className="bg-[#C9C9C9] text-black font-bold text-center">
+                <th className="py-2 px-1.5 border border-slate-900 whitespace-nowrap">Invoice No.</th>
+                <th className="py-2 px-1.5 border border-slate-900 whitespace-nowrap">Date</th>
+                <th className="py-2 px-2 border border-slate-900">Supplier Name</th>
+                <th className="py-2 px-2 border border-slate-900">Product Name</th>
+                <th className="py-2 px-1.5 border border-slate-900 whitespace-nowrap">Price</th>
+                <th className="py-2 px-1.5 border border-slate-900 whitespace-nowrap">Quantity</th>
+                <th className="py-2 px-1.5 border border-slate-900 whitespace-nowrap">Discount</th>
+                <th className="py-2 px-1.5 border border-slate-900 whitespace-nowrap">Total</th>
+                <th className="py-2 px-1.5 border border-slate-900 whitespace-nowrap">Paid</th>
+                <th className="py-2 px-1.5 border border-slate-900 whitespace-nowrap">Due</th>
+              </tr>
+            </thead>
+            <tbody>
+              {displayedRows.length === 0 ? (
+                <tr>
+                  <td colSpan={10} className="py-6 text-center border border-slate-900 text-slate-600">
+                    No product-wise purchase records found.
+                  </td>
+                </tr>
+              ) : (
+                displayedRows.map((row) => (
+                  <tr key={row.uniqueKey} className="text-black">
+                    <td className="py-1.5 px-1.5 border border-slate-900 font-mono text-center whitespace-nowrap">
+                      {row.invoiceNo}
+                    </td>
+                    <td className="py-1.5 px-1.5 border border-slate-900 text-center whitespace-nowrap">
+                      {row.date}
+                    </td>
+                    <td className="py-1.5 px-2 border border-slate-900 text-left font-medium">
+                      {row.supplierName}
+                    </td>
+                    <td className="py-1.5 px-2 border border-slate-900 text-left">
+                      {row.productName}
+                    </td>
+                    <td className="py-1.5 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
+                      {formatTableNumber(row.price)}
+                    </td>
+                    <td className="py-1.5 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
+                      {row.quantity}
+                    </td>
+                    <td className="py-1.5 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
+                      {formatTableNumber(row.discount)}
+                    </td>
+                    <td className="py-1.5 px-1.5 border border-slate-900 text-right font-mono tabular-nums font-semibold">
+                      {formatTableNumber(row.total)}
+                    </td>
+                    <td className="py-1.5 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
+                      {formatTableNumber(row.paid)}
+                    </td>
+                    <td className="py-1.5 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
+                      {formatTableNumber(row.due)}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+            {displayedRows.length > 0 && (
+              <tfoot>
+                <tr className="font-bold text-black bg-slate-50">
+                  <td colSpan={5} className="py-2 px-2 border border-slate-900 text-center">
+                    Grand Total
+                  </td>
+                  <td className="py-2 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
+                    {summaryTotals.totalQty}
+                  </td>
+                  <td className="py-2 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
+                    {formatTableNumber(summaryTotals.totalDiscount)}
+                  </td>
+                  <td className="py-2 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
+                    {formatTableNumber(summaryTotals.totalPurchaseValue)}
+                  </td>
+                  <td className="py-2 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
+                    {formatTableNumber(summaryTotals.totalPaid)}
+                  </td>
+                  <td className="py-2 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
+                    {formatTableNumber(summaryTotals.totalDue)}
+                  </td>
+                </tr>
+              </tfoot>
+            )}
+          </table>
+        )}
+
+        {activeTab === 'grn_history' && (
+          <table className="w-full border-collapse border border-slate-900 text-[10px]">
+            <thead>
+              <tr className="bg-[#C9C9C9] text-black font-bold text-center">
+                <th className="py-2 px-1.5 border border-slate-900">GRN #</th>
+                <th className="py-2 px-1.5 border border-slate-900">PO / Invoice</th>
+                <th className="py-2 px-2 border border-slate-900">Supplier</th>
+                <th className="py-2 px-1.5 border border-slate-900">Received Date</th>
+                <th className="py-2 px-1.5 border border-slate-900">Received By</th>
+                <th className="py-2 px-2 border border-slate-900">Batches &amp; Items</th>
+                <th className="py-2 px-1.5 border border-slate-900">Total Cost</th>
+              </tr>
+            </thead>
+            <tbody>
+              {grns.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="py-6 text-center border border-slate-900 text-slate-600">
+                    No GRN records found.
+                  </td>
+                </tr>
+              ) : (
+                grns.map((grn) => (
+                  <tr key={grn.id} className="text-black">
+                    <td className="py-1.5 px-1.5 border border-slate-900 font-mono text-center">
+                      {grn.grnNumber}
+                    </td>
+                    <td className="py-1.5 px-1.5 border border-slate-900 font-mono text-center">
+                      {grn.invoiceRefNumber || grn.poNumber || '—'}
+                    </td>
+                    <td className="py-1.5 px-2 border border-slate-900 font-medium">
+                      {grn.supplierName}
+                    </td>
+                    <td className="py-1.5 px-1.5 border border-slate-900 text-center whitespace-nowrap">
+                      {formatDateDhaka(grn.receivedDate)}
+                    </td>
+                    <td className="py-1.5 px-1.5 border border-slate-900 text-center">
+                      {grn.receivedBy}
+                    </td>
+                    <td className="py-1.5 px-2 border border-slate-900">
+                      {(grn.items || [])
+                        .map((gi) => `${gi.itemName} (${gi.receivedQty}u, Lot ${gi.batchNumber})`)
+                        .join('; ')}
+                    </td>
+                    <td className="py-1.5 px-1.5 border border-slate-900 text-right font-mono tabular-nums font-semibold">
+                      {formatTableNumber(grn.totalCostBDT)}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        )}
+
+        <ReportPrintFooter preparedBy={currentUser?.name} />
+      </div>
     </div>
   );
 };

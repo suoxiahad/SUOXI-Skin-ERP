@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="suoxiBg" x1="48" y1="464" x2="464" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#087A3B" />
+      <stop offset="55%" stop-color="#0DA54F" />
+      <stop offset="100%" stop-color="#34D399" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="116" fill="url(#suoxiBg)" />
+  <path
+    d="M256 108C264 176 312 224 380 232C312 240 264 288 256 356C248 288 200 240 132 232C200 224 248 176 256 108Z"
+    fill="#FFFFFF"
+  />
+  <path
+    d="M368 320C372 348 392 368 420 372C392 376 372 396 368 424C364 396 344 376 316 372C344 368 364 348 368 320Z"
+    fill="#D1FAE5"
+  />
+  <circle cx="152" cy="144" r="18" fill="#D1FAE5" />
+</svg>

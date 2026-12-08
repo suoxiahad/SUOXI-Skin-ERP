@@ -840,7 +840,7 @@ export const Sidebar: React.FC = () => {
 
   return (
     <aside
-      className={`relative z-20 flex flex-col h-screen transition-all duration-300 border-r border-slate-200/80 bg-white shadow-xs ${
+      className={`no-print print:hidden relative z-20 flex flex-col h-screen transition-all duration-300 border-r border-slate-200/80 bg-white shadow-xs ${
         isCollapsed ? 'w-20' : 'w-64'
       }`}
     >

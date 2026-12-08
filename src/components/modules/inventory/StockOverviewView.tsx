@@ -17,6 +17,7 @@ import type { InventoryItem, PurchaseOrder, StockAdjustment } from '../../../typ
 import { formatBDT, formatDateDhaka, getDhakaDateOffsetISO } from '../../../utils/format.ts';
 import { TableSkeleton } from '../../common/Skeleton.tsx';
 import { EmptyState } from '../../common/EmptyState.tsx';
+import { ReportPrintHeader, ReportPrintFooter } from '../../common/ReportPrintHeader.tsx';
 
 interface ComputedStockRow {
   item: InventoryItem;
@@ -34,7 +35,7 @@ interface ComputedStockRow {
 }
 
 export const StockOverviewView: React.FC = () => {
-  const { addToast, navigate, language, activeBranchId } = useApp();
+  const { addToast, navigate, language, activeBranchId, branches, currentUser } = useApp();
   const isBn = language === 'bn';
 
   const [inventoryItems, setInventoryItems] = useState<InventoryItem[]>([]);
@@ -393,8 +394,32 @@ export const StockOverviewView: React.FC = () => {
     }
   };
 
+  const printDateRangeLabel = useMemo(() => {
+    if (dateFilter === 'today') return `Today (${todayDhaka})`;
+    if (dateFilter === 'yesterday') return `Yesterday (${yesterdayDhaka})`;
+    if (dateFilter === 'week') return `${weekAgoDhaka} to ${todayDhaka}`;
+    if (dateFilter === 'month') return `This Month (${monthPrefix})`;
+    if (dateFilter === 'custom') return `${customFrom || 'Start'} to ${customTo || 'Today'}`;
+    return 'All Time';
+  }, [dateFilter, todayDhaka, yesterdayDhaka, weekAgoDhaka, monthPrefix, customFrom, customTo]);
+
+  const printBranchName = useMemo(() => {
+    if (!activeBranchId || activeBranchId === 'all') return 'All Branches';
+    return branches.find((b) => b.id === activeBranchId)?.name || activeBranchId;
+  }, [activeBranchId, branches]);
+
+  const printFilterSummary = useMemo(() => {
+    const parts: string[] = [];
+    if (categoryFilter !== 'all') parts.push(`Category: ${categoryFilter}`);
+    if (alertFilter === 'low_stock') parts.push('Low Stock Only');
+    if (alertFilter === 'expiring') parts.push('Expiring Soon Only');
+    if (searchQuery.trim()) parts.push(`Search: "${searchQuery.trim()}"`);
+    return parts.length > 0 ? parts.join(' • ') : undefined;
+  }, [categoryFilter, alertFilter, searchQuery]);
+
   return (
     <div className="w-full space-y-5 animate-in fade-in duration-200">
+      <div className="space-y-5 no-print print:hidden">
       {/* Top Header Card */}
       <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div className="flex items-center gap-3.5">
@@ -950,6 +975,140 @@ export const StockOverviewView: React.FC = () => {
           </div>
         </div>
       )}
+      </div>
+
+      {/* Dedicated Official A4 Print View (Hidden on screen, visible on print) */}
+      <div className="hidden print:block print-page bg-white text-black">
+        <ReportPrintHeader
+          title="Inventory & Warehouse Management Report"
+          dateRangeLabel={printDateRangeLabel}
+          branchName={printBranchName}
+          filterSummary={printFilterSummary}
+        />
+
+        <table className="w-full border-collapse border border-slate-900 text-[10px]">
+          <thead>
+            <tr className="bg-[#C9C9C9] text-black font-bold text-center">
+              <th rowSpan={2} className="py-2 px-1.5 border border-slate-900 whitespace-nowrap">
+                Product ID
+              </th>
+              <th rowSpan={2} className="py-2 px-2 border border-slate-900 text-center">
+                Product Name
+              </th>
+              <th rowSpan={2} className="py-2 px-1.5 border border-slate-900 text-center">
+                Category
+              </th>
+              <th colSpan={3} className="py-1.5 px-1.5 border border-slate-900 text-center">
+                Purchases
+              </th>
+              <th colSpan={2} className="py-1.5 px-1.5 border border-slate-900 text-center">
+                Sale
+              </th>
+              <th rowSpan={2} className="py-2 px-1.5 border border-slate-900 whitespace-nowrap">
+                Stock Qty
+              </th>
+              <th rowSpan={2} className="py-2 px-1.5 border border-slate-900 whitespace-nowrap">
+                Rate
+              </th>
+              <th rowSpan={2} className="py-2 px-1.5 border border-slate-900 whitespace-nowrap">
+                Stock Value
+              </th>
+            </tr>
+            <tr className="bg-[#C9C9C9] text-black font-bold text-center">
+              <th className="py-1.5 px-1.5 border border-slate-900 whitespace-nowrap">Purchase</th>
+              <th className="py-1.5 px-1.5 border border-slate-900 whitespace-nowrap">Return</th>
+              <th className="py-1.5 px-1.5 border border-slate-900 whitespace-nowrap">Damage</th>
+              <th className="py-1.5 px-1.5 border border-slate-900 whitespace-nowrap">Sold</th>
+              <th className="py-1.5 px-1.5 border border-slate-900 whitespace-nowrap">Return</th>
+            </tr>
+          </thead>
+          <tbody>
+            {filteredRows.length === 0 ? (
+              <tr>
+                <td colSpan={11} className="py-6 text-center border border-slate-900 text-slate-600">
+                  No inventory stock records found.
+                </td>
+              </tr>
+            ) : (
+              filteredRows.map((row) => {
+                const { item } = row;
+                return (
+                  <tr key={item.id} className="text-black">
+                    <td className="py-1.5 px-1.5 border border-slate-900 font-mono text-center whitespace-nowrap">
+                      {item.itemCode}
+                    </td>
+                    <td className="py-1.5 px-2 border border-slate-900 text-left font-medium">
+                      {item.name}
+                    </td>
+                    <td className="py-1.5 px-1.5 border border-slate-900 text-center">
+                      {item.category}
+                    </td>
+                    <td className="py-1.5 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
+                      {row.purchasedQty}
+                    </td>
+                    <td className="py-1.5 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
+                      {row.purchaseReturnQty}
+                    </td>
+                    <td className="py-1.5 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
+                      {row.damageQty}
+                    </td>
+                    <td className="py-1.5 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
+                      {row.soldQty}
+                    </td>
+                    <td className="py-1.5 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
+                      {row.saleReturnQty}
+                    </td>
+                    <td className="py-1.5 px-1.5 border border-slate-900 text-center font-mono whitespace-nowrap">
+                      {row.currentStock} {item.unit || 'Pcs'}
+                    </td>
+                    <td className="py-1.5 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
+                      {formatNumber(row.rate)}
+                    </td>
+                    <td className="py-1.5 px-1.5 border border-slate-900 text-right font-mono tabular-nums font-semibold">
+                      {formatNumber(row.stockValue)}
+                    </td>
+                  </tr>
+                );
+              })
+            )}
+          </tbody>
+          {filteredRows.length > 0 && (
+            <tfoot>
+              <tr className="font-bold text-black bg-slate-50">
+                <td colSpan={3} className="py-2 px-2 border border-slate-900 text-center">
+                  Grand Total
+                </td>
+                <td className="py-2 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
+                  {formatNumber(grandTotals.totalPurchases)}
+                </td>
+                <td className="py-2 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
+                  {formatNumber(grandTotals.totalPurchaseReturns)}
+                </td>
+                <td className="py-2 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
+                  {formatNumber(grandTotals.totalDamages)}
+                </td>
+                <td className="py-2 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
+                  {formatNumber(grandTotals.totalSold)}
+                </td>
+                <td className="py-2 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
+                  {formatNumber(grandTotals.totalSalesReturns)}
+                </td>
+                <td className="py-2 px-1.5 border border-slate-900 text-center font-mono tabular-nums whitespace-nowrap">
+                  {formatNumber(grandTotals.totalStockQty)} units
+                </td>
+                <td className="py-2 px-1.5 border border-slate-900 text-right font-mono">
+                  —
+                </td>
+                <td className="py-2 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
+                  {formatNumber(grandTotals.totalStockValue)}
+                </td>
+              </tr>
+            </tfoot>
+          )}
+        </table>
+
+        <ReportPrintFooter preparedBy={currentUser?.name} />
+      </div>
     </div>
   );
 };

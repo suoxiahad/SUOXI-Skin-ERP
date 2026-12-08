@@ -263,4 +263,14 @@ samp {
     break-before: page !important;
     border-top: none !important;
   }
+  thead {
+    display: table-header-group;
+  }
+  tfoot {
+    display: table-row-group;
+  }
+  tr {
+    page-break-inside: avoid;
+    break-inside: avoid;
+  }
 }

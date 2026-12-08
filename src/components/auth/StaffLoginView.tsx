@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext.tsx';
 import { api } from '../../api/client.ts';
+import { PWAInstallButton } from '../common/PWAInstallButton.tsx';
 
 interface WarningPopupState {
   title: string;
@@ -736,6 +737,10 @@ export const StaffLoginView: React.FC = () => {
                 <p className="text-[11px] font-semibold tracking-wide text-slate-400">
                   Developed &amp; Designed By SUOXI IT
                 </p>
+
+                <div className="pt-1 flex justify-center">
+                  <PWAInstallButton variant="login" />
+                </div>
               </div>
             </div>
           )}

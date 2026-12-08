@@ -8,6 +8,7 @@ import {
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext.tsx';
 import { canSearchPatients } from '../../utils/rbac.ts';
+import { PWAInstallButton } from '../common/PWAInstallButton.tsx';
 
 export const Topbar: React.FC = () => {
   const {
@@ -49,7 +50,7 @@ export const Topbar: React.FC = () => {
   const currentBranch = branches.find((b) => b.id === activeBranchId) || branches[0];
 
   return (
-    <header className="sticky top-0 z-30 flex items-center justify-between h-16 px-4 sm:px-6 bg-white/90 backdrop-blur-md border-b border-slate-200">
+    <header className="no-print print:hidden sticky top-0 z-30 flex items-center justify-between h-16 px-4 sm:px-6 bg-white/90 backdrop-blur-md border-b border-slate-200">
       {/* Left: Global Search (Only when role has patients:read) */}
       <div className="flex items-center gap-3 flex-1 max-w-md">
         {showPatientSearch && (
@@ -143,6 +144,9 @@ export const Topbar: React.FC = () => {
             </span>
           </div>
         </div>
+
+        {/* Install PWA App Button (auto-hidden when already installed) */}
+        <PWAInstallButton variant="topbar" />
 
         {/* Direct One-Click Logout Button */}
         <button

@@ -26,6 +26,7 @@ import type { InventoryItem, Invoice, InvoiceRefund } from '../../../types/index
 import { formatDateDhaka } from '../../../utils/format.ts';
 import { TableSkeleton } from '../../common/Skeleton.tsx';
 import { A4InvoiceModal } from './A4InvoiceModal.tsx';
+import { ReportPrintHeader, ReportPrintFooter } from '../../common/ReportPrintHeader.tsx';
 
 type DateFilterPreset = 'today' | 'yesterday' | 'this_week' | 'this_month' | 'all' | 'custom';
 type ActiveTab = 'summary' | 'treatment_wise' | 'product_wise';
@@ -56,7 +57,7 @@ interface ProductReportRow {
 }
 
 export const SalesReportView: React.FC = () => {
-  const { addToast, language, branches, activeBranchId } = useApp();
+  const { addToast, language, branches, activeBranchId, currentUser } = useApp();
   const isBn = language === 'bn';
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('summary');
@@ -519,8 +520,32 @@ export const SalesReportView: React.FC = () => {
     });
   };
 
+  const printDateRangeLabel = useMemo(() => {
+    if (datePreset === 'today') return `Today (${todayDhakaStr})`;
+    if (datePreset === 'yesterday') return `Yesterday (${yesterdayDhakaStr})`;
+    if (datePreset === 'this_week') return `${weekAgoDhakaStr} to ${todayDhakaStr}`;
+    if (datePreset === 'this_month') return `This Month (${currentMonthPrefix})`;
+    if (datePreset === 'custom') {
+      return `${customStartDate || 'Start'} to ${customEndDate || 'Today'}`;
+    }
+    return 'All Time';
+  }, [datePreset, todayDhakaStr, yesterdayDhakaStr, weekAgoDhakaStr, currentMonthPrefix, customStartDate, customEndDate]);
+
+  const printBranchName = useMemo(() => {
+    if (selectedBranch === 'all') return 'All Branches';
+    return branches.find((b) => b.id === selectedBranch)?.name || selectedBranch;
+  }, [selectedBranch, branches]);
+
+  const printTitle =
+    activeTab === 'summary'
+      ? 'Sales Report Summary'
+      : activeTab === 'treatment_wise'
+      ? 'Item-Wise Treatment Sales Report'
+      : 'Item-Wise Product Sales Report';
+
   return (
     <div className="w-full space-y-5 animate-in fade-in duration-150">
+      <div className="space-y-5 no-print print:hidden">
       {/* Top Header Card */}
       <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
@@ -1121,6 +1146,212 @@ export const SalesReportView: React.FC = () => {
           onClose={() => setSelectedInvoiceForA4(null)}
         />
       )}
+      </div>
+
+      {/* Dedicated Official A4 Print View (Hidden on screen, visible on print) */}
+      <div className="hidden print:block print-page bg-white text-black">
+        <ReportPrintHeader
+          title={printTitle}
+          dateRangeLabel={printDateRangeLabel}
+          branchName={printBranchName}
+          filterSummary={searchQuery.trim() ? `Search: "${searchQuery.trim()}"` : undefined}
+        />
+
+        {activeTab === 'summary' && (
+          <table className="w-full border-collapse border border-slate-900 text-[11px] text-center">
+            <thead>
+              <tr className="bg-[#C9C9C9] text-black font-bold">
+                <th className="py-2 px-1.5 border border-slate-900 leading-tight">Total Invoice</th>
+                <th className="py-2 px-1.5 border border-slate-900 leading-tight">Total Aesthetic Income</th>
+                <th className="py-2 px-1.5 border border-slate-900 leading-tight whitespace-nowrap">Discount</th>
+                <th className="py-2 px-1.5 border border-slate-900 leading-tight">Net Patient Revenue</th>
+                <th className="py-2 px-1.5 border border-slate-900 leading-tight">Product Sales</th>
+                <th className="py-2 px-1.5 border border-slate-900 leading-tight">Total Revenue</th>
+                <th className="py-2 px-1.5 border border-slate-900 leading-tight whitespace-nowrap">Due</th>
+                <th className="py-2 px-1.5 border border-slate-900 leading-tight">Due Received</th>
+                <th className="py-2 px-1.5 border border-slate-900 leading-tight">Total Collection</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr className="font-mono text-black">
+                <td className="py-2.5 px-1.5 border border-slate-900 tabular-nums font-semibold">
+                  {salesSummary.totalInvoice}
+                </td>
+                <td className="py-2.5 px-1.5 border border-slate-900 tabular-nums">
+                  {formatTableNumber(salesSummary.totalAestheticIncome)}
+                </td>
+                <td className="py-2.5 px-1.5 border border-slate-900 tabular-nums">
+                  {formatTableNumber(salesSummary.discount)}
+                </td>
+                <td className="py-2.5 px-1.5 border border-slate-900 tabular-nums font-semibold">
+                  {formatTableNumber(salesSummary.netPatientRevenue)}
+                </td>
+                <td className="py-2.5 px-1.5 border border-slate-900 tabular-nums">
+                  {formatTableNumber(salesSummary.productSales)}
+                </td>
+                <td className="py-2.5 px-1.5 border border-slate-900 tabular-nums font-semibold">
+                  {formatTableNumber(salesSummary.totalRevenue)}
+                </td>
+                <td className="py-2.5 px-1.5 border border-slate-900 tabular-nums">
+                  {formatTableNumber(salesSummary.due)}
+                </td>
+                <td className="py-2.5 px-1.5 border border-slate-900 tabular-nums">
+                  {formatTableNumber(salesSummary.dueReceived)}
+                </td>
+                <td className="py-2.5 px-1.5 border border-slate-900 tabular-nums font-bold">
+                  {formatTableNumber(salesSummary.totalCollection)}
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        )}
+
+        {activeTab === 'treatment_wise' && (
+          <table className="w-full border-collapse border border-slate-900 text-[11px]">
+            <thead>
+              <tr className="bg-[#C9C9C9] text-black font-bold text-center">
+                <th className="py-2 px-2 border border-slate-900 whitespace-nowrap w-14">SL. No.</th>
+                <th className="py-2 px-2 border border-slate-900 text-center">Treatment Name</th>
+                <th className="py-2 px-2 border border-slate-900 leading-tight">Treatment Prices Per Session</th>
+                <th className="py-2 px-2 border border-slate-900 leading-tight">Total Session Sales</th>
+                <th className="py-2 px-2 border border-slate-900 leading-tight">Total Value</th>
+                <th className="py-2 px-2 border border-slate-900 whitespace-nowrap">Discount</th>
+                <th className="py-2 px-2 border border-slate-900 leading-tight">Net Revenue</th>
+              </tr>
+            </thead>
+            <tbody>
+              {treatmentWiseData.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="py-6 text-center border border-slate-900 text-slate-600">
+                    No treatment sales records found for this period.
+                  </td>
+                </tr>
+              ) : (
+                treatmentWiseData.map((row) => (
+                  <tr key={row.slNo} className="text-black">
+                    <td className="py-2 px-2 border border-slate-900 text-center font-mono">
+                      {row.slNo}
+                    </td>
+                    <td className="py-2 px-2 border border-slate-900 text-left font-medium">
+                      {row.treatmentName}
+                    </td>
+                    <td className="py-2 px-2 border border-slate-900 text-right font-mono tabular-nums">
+                      {formatTableNumber(row.pricePerSession)}
+                    </td>
+                    <td className="py-2 px-2 border border-slate-900 text-right font-mono tabular-nums">
+                      {row.totalSessionSales}
+                    </td>
+                    <td className="py-2 px-2 border border-slate-900 text-right font-mono tabular-nums">
+                      {formatTableNumber(row.totalValue)}
+                    </td>
+                    <td className="py-2 px-2 border border-slate-900 text-right font-mono tabular-nums">
+                      {formatTableNumber(row.discount)}
+                    </td>
+                    <td className="py-2 px-2 border border-slate-900 text-right font-mono tabular-nums font-semibold">
+                      {formatTableNumber(row.netRevenue)}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+            {treatmentWiseData.length > 0 && (
+              <tfoot>
+                <tr className="font-bold text-black bg-slate-50">
+                  <td colSpan={3} className="py-2 px-2 border border-slate-900 text-center">
+                    Grand Total
+                  </td>
+                  <td className="py-2 px-2 border border-slate-900 text-right font-mono tabular-nums">
+                    {treatmentWiseTotals.totalSessionSales}
+                  </td>
+                  <td className="py-2 px-2 border border-slate-900 text-right font-mono tabular-nums">
+                    {formatTableNumber(treatmentWiseTotals.totalValue)}
+                  </td>
+                  <td className="py-2 px-2 border border-slate-900 text-right font-mono tabular-nums">
+                    {formatTableNumber(treatmentWiseTotals.discount)}
+                  </td>
+                  <td className="py-2 px-2 border border-slate-900 text-right font-mono tabular-nums">
+                    {formatTableNumber(treatmentWiseTotals.netRevenue)}
+                  </td>
+                </tr>
+              </tfoot>
+            )}
+          </table>
+        )}
+
+        {activeTab === 'product_wise' && (
+          <table className="w-full border-collapse border border-slate-900 text-[11px]">
+            <thead>
+              <tr className="bg-[#C9C9C9] text-black font-bold text-center">
+                <th className="py-2 px-2 border border-slate-900 whitespace-nowrap w-14">SL. No.</th>
+                <th className="py-2 px-2 border border-slate-900 text-center">Product Name</th>
+                <th className="py-2 px-2 border border-slate-900 leading-tight">Product Price Per Quantity</th>
+                <th className="py-2 px-2 border border-slate-900 leading-tight">Total Sale Quantity</th>
+                <th className="py-2 px-2 border border-slate-900 leading-tight">Total value</th>
+                <th className="py-2 px-2 border border-slate-900 whitespace-nowrap">Discount</th>
+                <th className="py-2 px-2 border border-slate-900 leading-tight">Net Revenue</th>
+              </tr>
+            </thead>
+            <tbody>
+              {productWiseData.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="py-6 text-center border border-slate-900 text-slate-600">
+                    No product sales records found for this period.
+                  </td>
+                </tr>
+              ) : (
+                productWiseData.map((row) => (
+                  <tr key={row.slNo} className="text-black">
+                    <td className="py-2 px-2 border border-slate-900 text-center font-mono">
+                      {row.slNo}
+                    </td>
+                    <td className="py-2 px-2 border border-slate-900 text-left font-medium">
+                      {row.productName}
+                    </td>
+                    <td className="py-2 px-2 border border-slate-900 text-right font-mono tabular-nums">
+                      {formatTableNumber(row.pricePerQty)}
+                    </td>
+                    <td className="py-2 px-2 border border-slate-900 text-right font-mono tabular-nums">
+                      {row.totalSaleQty}
+                    </td>
+                    <td className="py-2 px-2 border border-slate-900 text-right font-mono tabular-nums">
+                      {formatTableNumber(row.totalValue)}
+                    </td>
+                    <td className="py-2 px-2 border border-slate-900 text-right font-mono tabular-nums">
+                      {formatTableNumber(row.discount)}
+                    </td>
+                    <td className="py-2 px-2 border border-slate-900 text-right font-mono tabular-nums font-semibold">
+                      {formatTableNumber(row.netRevenue)}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+            {productWiseData.length > 0 && (
+              <tfoot>
+                <tr className="font-bold text-black bg-slate-50">
+                  <td colSpan={3} className="py-2 px-2 border border-slate-900 text-center">
+                    Grand Total
+                  </td>
+                  <td className="py-2 px-2 border border-slate-900 text-right font-mono tabular-nums">
+                    {productWiseTotals.totalSaleQty}
+                  </td>
+                  <td className="py-2 px-2 border border-slate-900 text-right font-mono tabular-nums">
+                    {formatTableNumber(productWiseTotals.totalValue)}
+                  </td>
+                  <td className="py-2 px-2 border border-slate-900 text-right font-mono tabular-nums">
+                    {formatTableNumber(productWiseTotals.discount)}
+                  </td>
+                  <td className="py-2 px-2 border border-slate-900 text-right font-mono tabular-nums">
+                    {formatTableNumber(productWiseTotals.netRevenue)}
+                  </td>
+                </tr>
+              </tfoot>
+            )}
+          </table>
+        )}
+
+        <ReportPrintFooter preparedBy={currentUser?.name} />
+      </div>
     </div>
   );
 };

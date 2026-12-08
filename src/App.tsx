@@ -61,6 +61,7 @@ import {
   getDefaultHomePathForUser,
 } from './utils/rbac.ts';
 import { CheckCircle, AlertCircle, Info, X, ShieldAlert } from 'lucide-react';
+import { OfflineIndicator } from './components/common/OfflineIndicator.tsx';
 
 const AppContent: React.FC = () => {
   const {
@@ -239,7 +240,7 @@ const AppContent: React.FC = () => {
   return (
     <>
       <div
-        className={`flex h-screen w-screen overflow-hidden bg-[#F5F7FA] ${
+        className={`flex h-screen w-screen overflow-hidden bg-[#F5F7FA] print:h-auto print:w-full print:overflow-visible print:bg-white ${
           activePrescriptionPrintId ? 'no-print' : ''
         }`}
       >
@@ -247,10 +248,10 @@ const AppContent: React.FC = () => {
         <Sidebar />
 
         {/* Main Content Area */}
-        <div className="flex-1 flex flex-col h-full overflow-hidden">
+        <div className="flex-1 flex flex-col h-full overflow-hidden print:h-auto print:overflow-visible">
           <Topbar />
 
-          <main className="flex-1 overflow-y-auto p-4 sm:p-6">
+          <main className="flex-1 overflow-y-auto p-4 sm:p-6 print:overflow-visible print:p-0">
             <div className="w-full">
               {isViewAllowed ? (
                 renderActiveView()
@@ -299,7 +300,7 @@ const AppContent: React.FC = () => {
         )}
 
         {/* Toast Notification Container */}
-        <div className="fixed bottom-4 right-4 z-50 flex flex-col gap-2 max-w-sm w-full pointer-events-none">
+        <div className="no-print print:hidden fixed bottom-4 right-4 z-50 flex flex-col gap-2 max-w-sm w-full pointer-events-none">
           {toasts.map((toast) => (
             <div
               key={toast.id}
@@ -344,6 +345,7 @@ export default function App() {
     <I18nProvider>
       <AppProvider>
         <AppContent />
+        <OfflineIndicator />
       </AppProvider>
     </I18nProvider>
   );
