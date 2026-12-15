@@ -408,8 +408,17 @@ export const PrescriptionListView: React.FC = () => {
                     patientPhone: activeModalRx.patientPhone,
                     patientAddress: activeModalRx.patientAddress,
                     dateStr: activeModalRx.createdAt,
-                    hydrationLevel: activeModalRx.skinAnalysis?.hydration || 'Normal-Hydrated',
-                    pigmentationLevel: activeModalRx.skinAnalysis?.pigmentation || 'Assessed',
+                    showSkinAnalysis: Boolean(
+                      activeModalRx.skinAnalysis &&
+                        (activeModalRx.skinAnalysis.performed === true ||
+                          (activeModalRx.skinAnalysis.performed !== false &&
+                            Boolean(
+                              activeModalRx.skinAnalysis.hydration?.trim() ||
+                                activeModalRx.skinAnalysis.pigmentation?.trim()
+                            )))
+                    ),
+                    hydrationLevel: activeModalRx.skinAnalysis?.hydration || '',
+                    pigmentationLevel: activeModalRx.skinAnalysis?.pigmentation || '',
                     chiefComplaints: activeModalRx.chiefComplaints,
                     pastHistory: activeModalRx.pastHistory,
                     operationHistory: activeModalRx.operationHistory,

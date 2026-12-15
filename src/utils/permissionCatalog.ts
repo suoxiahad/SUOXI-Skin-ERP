@@ -73,6 +73,10 @@ export const PERMISSION_CATALOG: PermissionModuleGroup[] = [
       { key: 'files:read', label: 'View Medical Photos & Consent Forms' },
       { key: 'files:upload', label: 'Upload Clinical Photos & Documents' },
       { key: 'files:delete', label: 'Archive / Delete Clinical Photos & Documents' },
+      { key: 'evaluations:read', label: 'View Assistant Evaluation Reports & Scores' },
+      { key: 'evaluations:create', label: 'Evaluate Assistant After Treatment' },
+      { key: 'evaluations:manage', label: 'Resolve Critical Incidents & Manage Evaluations' },
+      { key: 'evaluations:own', label: 'View Own Evaluation Feedback Summary' },
     ],
   },
   {
@@ -342,6 +346,13 @@ export const MENU_PERMISSION_TREE: MenuGroupDefinition[] = [
         label: 'Rx Protocols',
         labelBn: 'আরএক্স প্রোটোকল',
         requiredReadPermissions: ['rx_protocols:read'],
+      },
+      {
+        key: 'menu:assistant-evaluations',
+        viewId: 'assistant-evaluations',
+        label: 'Assistant Evaluations',
+        labelBn: 'অ্যাসিস্ট্যান্ট মূল্যায়ন',
+        requiredReadPermissions: ['evaluations:read', 'evaluations:create', 'evaluations:manage', 'evaluations:own'],
       },
     ],
   },
@@ -696,6 +707,14 @@ export function legacyCanAccessViewByPermissions(
       return isAnyPermissionKeyGranted(granted, ['files:read', 'files:upload', 'files:*']);
     case 'rx-protocols':
       return isAnyPermissionKeyGranted(granted, ['rx_protocols:*', 'rx_protocols:read', 'rx_protocols:create']);
+    case 'assistant-evaluations':
+      return isAnyPermissionKeyGranted(granted, [
+        'evaluations:*',
+        'evaluations:read',
+        'evaluations:create',
+        'evaluations:manage',
+        'evaluations:own',
+      ]);
     case 'billing-counter':
     case 'billing-closing':
     case 'billing-sales-report':

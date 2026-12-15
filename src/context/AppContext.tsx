@@ -183,6 +183,20 @@ export function resolveRouteFromPath(rawPath: string): {
   ) {
     return { view: 'rx-protocols', packageTab: 'list', addTreatment: false, addCategory: false, addPackage: false, canonicalPath: '/consultation/protocols' };
   }
+  if (
+    clean === '/consultation/assistant-evaluations' ||
+    clean === '/assistant-evaluations' ||
+    clean === '/evaluations'
+  ) {
+    return {
+      view: 'assistant-evaluations',
+      packageTab: 'list',
+      addTreatment: false,
+      addCategory: false,
+      addPackage: false,
+      canonicalPath: '/consultation/assistant-evaluations',
+    };
+  }
 
   // 5. Clinical & Operations
   if (clean === '/calendar') {
@@ -336,6 +350,8 @@ export function getCanonicalPathFromState(
       return '/consultation/documents';
     case 'rx-protocols':
       return '/consultation/protocols';
+    case 'assistant-evaluations':
+      return '/consultation/assistant-evaluations';
     case 'reception-checkin':
     case 'reception':
       return '/crm/reception';

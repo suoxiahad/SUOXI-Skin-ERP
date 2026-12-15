@@ -89,6 +89,7 @@ const rxProtocolMedicineSchema = z.object({
   name: z.string().min(1),
   genericName: z.string().optional(),
   form: z.enum(['Tablet', 'Capsule', 'Cream', 'Gel', 'Serum', 'Sunscreen', 'Facewash', 'Lotion']),
+  routinePeriod: z.enum(['day', 'night', 'both']).optional(),
   dosage: z.string(),
   duration: z.string(),
   instructions: z.string(),
@@ -1035,6 +1036,7 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
         clinicalDiagnosis: z.string().min(2),
         skinAnalysis: z
           .object({
+            performed: z.boolean().optional(),
             hydration: z.string(),
             pigmentation: z.string(),
             elasticity: z.string(),
@@ -1096,6 +1098,7 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
         planNotes: z.string().optional(),
         skinAnalysis: z
           .object({
+            performed: z.boolean().optional(),
             hydration: z.string().optional(),
             pigmentation: z.string().optional(),
             elasticity: z.string().optional(),
@@ -1110,6 +1113,7 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
             name: z.string(),
             genericName: z.string().optional(),
             form: z.enum(['Tablet', 'Capsule', 'Cream', 'Gel', 'Serum', 'Sunscreen', 'Facewash', 'Lotion']),
+            routinePeriod: z.enum(['day', 'night', 'both']).optional(),
             dosage: z.string(),
             duration: z.string(),
             instructions: z.string(),

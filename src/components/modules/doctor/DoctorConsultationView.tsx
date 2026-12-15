@@ -34,6 +34,8 @@ import {
   CloudCheck,
   Pencil,
   Boxes,
+  UserCheck,
+  Moon,
 } from 'lucide-react';
 import { useApp } from '../../../context/AppContext.tsx';
 import { api } from '../../../api/client.ts';
@@ -69,7 +71,9 @@ import {
   type RxProtocolPreset,
 } from './consultationPresets.ts';
 import { LiveRxPreview } from './LiveRxPreview.tsx';
+import { classifyMedicinePeriod } from './PrescriptionSheetTemplate.tsx';
 import { PatientHistoryDrawer } from './PatientHistoryDrawer.tsx';
+import { AssistantEvaluationDrawer } from './AssistantEvaluationDrawer.tsx';
 import { PENDING_PROTOCOL_STORAGE_KEY } from './RxProtocolsView.tsx';
 import { ClinicalPresetsManager, type PresetSectionKey } from './ClinicalPresetsManager.tsx';
 import {
@@ -78,6 +82,7 @@ import {
   canCreatePrescription,
   canEditRxProtocols,
   canManageClinicalPresets,
+  canCreateAssistantEvaluation,
 } from '../../../utils/rbac.ts';
 
 const CUSTOM_PROTOCOLS_KEY = 'suoxi_custom_rx_protocols_v1';
@@ -111,6 +116,7 @@ export const DoctorConsultationView: React.FC = () => {
 
   const canManagePresets = canManageClinicalPresets(currentUser);
   const allowSaveTemplate = canEditRxProtocols(currentUser);
+  const allowEvaluateAssistant = canCreateAssistantEvaluation(currentUser);
   const allowFinalizeConsultation =
     canCreateConsultation(currentUser) ||
     canUpdateConsultation(currentUser) ||
@@ -152,6 +158,9 @@ export const DoctorConsultationView: React.FC = () => {
   const [showPreview, setShowPreview] = useState(true);
   const [focusLayout, setFocusLayout] = useState(false);
   const [isHistoryDrawerOpen, setIsHistoryDrawerOpen] = useState(false);
+  const [isEvaluationDrawerOpen, setIsEvaluationDrawerOpen] = useState(false);
+  const [lastFinalizedConsultationId, setLastFinalizedConsultationId] = useState<string | undefined>(undefined);
+  const [showPostTreatmentEvalPrompt, setShowPostTreatmentEvalPrompt] = useState(false);
   const [isProtocolsMenuOpen, setIsProtocolsMenuOpen] = useState(false);
   const [isManageSectionsOpen, setIsManageSectionsOpen] = useState(false);
   const [presetsModalSection, setPresetsModalSection] = useState<PresetSectionKey | null>(null);
@@ -196,6 +205,7 @@ export const DoctorConsultationView: React.FC = () => {
   const [targetZones, setTargetZones] = useState<string[]>([]);
   const [examFindings, setExamFindings] = useState<string[]>([]);
   const [examinationNotes, setExaminationNotes] = useState('');
+  const [isSkinAnalysisDone, setIsSkinAnalysisDone] = useState(false);
   const [hydration, setHydration] = useState('');
   const [pigmentation, setPigmentation] = useState('');
   const [sebum, setSebum] = useState('');
@@ -419,6 +429,12 @@ export const DoctorConsultationView: React.FC = () => {
       })
       .finally(() => setIsHistoryLoading(false));
 
+    // Default Skin Analyze scanner state to unchecked when switching patients
+    setIsSkinAnalysisDone(false);
+    setHydration('');
+    setPigmentation('');
+    setSebum('');
+
     // Restore autosaved local draft if available for this patient
     try {
       const savedDraft = localStorage.getItem(`suoxi_rx_draft_${activePatient.id}`);
@@ -430,6 +446,10 @@ export const DoctorConsultationView: React.FC = () => {
         if (parsed.operationHistoryNotes !== undefined) setOperationHistoryNotes(parsed.operationHistoryNotes);
         if (parsed.investigations !== undefined) setInvestigations(parsed.investigations);
         if (parsed.clinicalDiagnosis !== undefined) setClinicalDiagnosis(parsed.clinicalDiagnosis);
+        if (typeof parsed.isSkinAnalysisDone === 'boolean') setIsSkinAnalysisDone(parsed.isSkinAnalysisDone);
+        if (parsed.hydration !== undefined) setHydration(parsed.hydration);
+        if (parsed.pigmentation !== undefined) setPigmentation(parsed.pigmentation);
+        if (parsed.sebum !== undefined) setSebum(parsed.sebum);
         if (Array.isArray(parsed.medicines)) setMedicines(parsed.medicines);
         if (Array.isArray(parsed.adviceList)) setAdviceList(parsed.adviceList);
         if (Array.isArray(parsed.recommendedProcedures)) setRecommendedProcedures(parsed.recommendedProcedures);
@@ -456,6 +476,10 @@ export const DoctorConsultationView: React.FC = () => {
             operationHistoryNotes,
             investigations,
             clinicalDiagnosis,
+            isSkinAnalysisDone,
+            hydration,
+            pigmentation,
+            sebum,
             medicines,
             adviceList,
             recommendedProcedures,
@@ -480,6 +504,10 @@ export const DoctorConsultationView: React.FC = () => {
     operationHistoryNotes,
     investigations,
     clinicalDiagnosis,
+    isSkinAnalysisDone,
+    hydration,
+    pigmentation,
+    sebum,
     medicines,
     adviceList,
     recommendedProcedures,
@@ -643,11 +671,15 @@ export const DoctorConsultationView: React.FC = () => {
   // Medicine actions
   const handleAddMedicine = (preset?: RxMedicineDraft) => {
     const newItem: RxMedicineDraft = preset
-      ? { ...preset }
+      ? {
+          ...preset,
+          routinePeriod: preset.routinePeriod || classifyMedicinePeriod(preset),
+        }
       : {
           name: '',
           genericName: '',
           form: 'Cream',
+          routinePeriod: 'night',
           dosage: 'PM (Night)',
           duration: '30 days',
           instructions: '',
@@ -666,7 +698,39 @@ export const DoctorConsultationView: React.FC = () => {
     value: string
   ) => {
     setMedicines((prev) =>
-      prev.map((item, idx) => (idx === index ? { ...item, [field]: value } : item))
+      prev.map((item, idx) => {
+        if (idx !== index) return item;
+        const updated = { ...item, [field]: value };
+        if (field === 'dosage') {
+          const inferred = classifyMedicinePeriod({ ...updated, routinePeriod: undefined });
+          updated.routinePeriod = inferred;
+        }
+        return updated;
+      })
+    );
+  };
+
+  const handleChangeMedicinePeriod = (
+    index: number,
+    period: 'day' | 'night' | 'both'
+  ) => {
+    setMedicines((prev) =>
+      prev.map((item, idx) => {
+        if (idx !== index) return item;
+        const defaultDosageByPeriod: Record<'day' | 'night' | 'both', string> = {
+          day: 'AM (Morning)',
+          night: 'PM (Night)',
+          both: 'AM + PM',
+        };
+        const isPresetDosage =
+          !item.dosage.trim() ||
+          ['AM (Morning)', 'PM (Night)', 'AM + PM'].includes(item.dosage.trim());
+        return {
+          ...item,
+          routinePeriod: period,
+          dosage: isPresetDosage ? defaultDosageByPeriod[period] : item.dosage,
+        };
+      })
     );
   };
 
@@ -801,22 +865,34 @@ export const DoctorConsultationView: React.FC = () => {
       setAdviceList(rx.adviceList);
     }
     if (rx.planNotes) setPlanNotes(rx.planNotes);
-    if (rx.skinAnalysis) {
-      if (rx.skinAnalysis.hydration) setHydration(rx.skinAnalysis.hydration);
-      if (rx.skinAnalysis.pigmentation) setPigmentation(rx.skinAnalysis.pigmentation);
-      if (rx.skinAnalysis.sebum) setSebum(rx.skinAnalysis.sebum);
-      if (
-        rx.skinAnalysis.skinType &&
-        ['oily', 'dry', 'combination', 'sensitive', 'normal'].includes(rx.skinAnalysis.skinType)
-      ) {
-        setSkinType(rx.skinAnalysis.skinType as 'oily' | 'dry' | 'combination' | 'sensitive' | 'normal');
-      }
+    const hadAnalysis = Boolean(
+      rx.skinAnalysis &&
+        (rx.skinAnalysis.performed === true ||
+          (rx.skinAnalysis.performed !== false &&
+            Boolean(rx.skinAnalysis.hydration?.trim() || rx.skinAnalysis.pigmentation?.trim())))
+    );
+    setIsSkinAnalysisDone(hadAnalysis);
+    if (hadAnalysis && rx.skinAnalysis) {
+      setHydration(rx.skinAnalysis.hydration || '');
+      setPigmentation(rx.skinAnalysis.pigmentation || '');
+      setSebum(rx.skinAnalysis.sebum || '');
+    } else {
+      setHydration('');
+      setPigmentation('');
+      setSebum('');
+    }
+    if (
+      rx.skinAnalysis?.skinType &&
+      ['oily', 'dry', 'combination', 'sensitive', 'normal'].includes(rx.skinAnalysis.skinType)
+    ) {
+      setSkinType(rx.skinAnalysis.skinType as 'oily' | 'dry' | 'combination' | 'sensitive' | 'normal');
     }
     setMedicines(
       rx.medicines.map((m) => ({
         name: m.name,
         genericName: m.genericName,
         form: m.form,
+        routinePeriod: m.routinePeriod || classifyMedicinePeriod(m),
         dosage: m.dosage,
         duration: m.duration,
         instructions: m.instructions,
@@ -1003,12 +1079,15 @@ export const DoctorConsultationView: React.FC = () => {
         chiefComplaints: cleanComplaints,
         examinationNotes: cleanExam,
         clinicalDiagnosis: cleanDiagnosis,
-        skinAnalysis: {
-          hydration: hydration || 'Normal',
-          pigmentation: pigmentation || 'Assessed',
-          elasticity: 'Firm',
-          sebum: sebum || skinType,
-        },
+        skinAnalysis: isSkinAnalysisDone
+          ? {
+              performed: true,
+              hydration: hydration.trim() || 'Normal-Hydrated',
+              pigmentation: pigmentation.trim() || 'Assessed',
+              elasticity: 'Firm',
+              sebum: sebum.trim() || skinType,
+            }
+          : undefined,
         recommendedProcedures:
           recommendedProcedures.length > 0
             ? recommendedProcedures
@@ -1034,13 +1113,16 @@ export const DoctorConsultationView: React.FC = () => {
         recommendedProcedures: recommendedProcedures,
         adviceList: adviceList,
         planNotes: planNotes.trim() || undefined,
-        skinAnalysis: {
-          hydration: hydration.trim() || 'Normal-Hydrated',
-          pigmentation: pigmentation.trim() || 'Assessed',
-          elasticity: 'Firm',
-          sebum: sebum || skinType,
-          skinType,
-        },
+        skinAnalysis: isSkinAnalysisDone
+          ? {
+              performed: true,
+              hydration: hydration.trim() || 'Normal-Hydrated',
+              pigmentation: pigmentation.trim() || 'Assessed',
+              elasticity: 'Firm',
+              sebum: sebum.trim() || skinType,
+              skinType,
+            }
+          : undefined,
         language: 'both',
         nextSessionDate: nextSessionDate || undefined,
         medicines: medicines.filter((m) => m.name.trim().length > 0),
@@ -1068,6 +1150,10 @@ export const DoctorConsultationView: React.FC = () => {
       setCreatedPrescription(rx);
       setPastPrescriptions((prev) => [rx, ...prev]);
       setPastConsultations((prev) => [consultation, ...prev]);
+      setLastFinalizedConsultationId(consultation.id);
+      if (allowEvaluateAssistant) {
+        setShowPostTreatmentEvalPrompt(true);
+      }
       setActivePrescriptionPrintId(rx.id);
       setPreviousPrescriptionId(undefined);
 
@@ -1147,6 +1233,17 @@ export const DoctorConsultationView: React.FC = () => {
             </button>
           )}
 
+          {allowEvaluateAssistant && (
+            <button
+              type="button"
+              onClick={() => setIsEvaluationDrawerOpen(true)}
+              className="px-3.5 py-2 rounded-xl bg-white border border-slate-200 hover:border-[#0DA54F]/50 hover:bg-emerald-50/40 text-slate-800 text-xs font-semibold flex items-center gap-2 transition-all shadow-2xs cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <UserCheck className="w-3.5 h-3.5 text-[#0DA54F]" />
+              <span className="font-bengali">অ্যাসিস্ট্যান্ট মূল্যায়ন</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => setAiModalMode('dictate')}
@@ -1157,6 +1254,36 @@ export const DoctorConsultationView: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {showPostTreatmentEvalPrompt && allowEvaluateAssistant && activePatient && (
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-4 py-3 flex flex-wrap items-center justify-between gap-3 animate-suoxi-enter">
+          <div className="flex items-center gap-2.5 text-xs text-slate-800 font-bengali">
+            <UserCheck className="w-4 h-4 text-[#0DA54F] shrink-0" />
+            <span>
+              <strong>{activePatient.name}</strong>-এর ট্রিটমেন্ট/কনসালটেশন সম্পন্ন হয়েছে — আপনার অ্যাসিস্ট্যান্টকে ২০ সেকেন্ডে মূল্যায়ন দিন।
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setShowPostTreatmentEvalPrompt(false)}
+              className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 cursor-pointer"
+            >
+              পরে করবো
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowPostTreatmentEvalPrompt(false);
+                setIsEvaluationDrawerOpen(true);
+              }}
+              className="px-3.5 py-1.5 rounded-lg bg-[#0DA54F] hover:bg-[#0a8740] text-white text-xs font-bold cursor-pointer font-bengali"
+            >
+              মূল্যায়ন দিন
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* 2. COLLAPSIBLE 3-STEP WORKFLOW BANNER */}
       {showOnboardingGuide && (
@@ -2099,44 +2226,65 @@ export const DoctorConsultationView: React.FC = () => {
                 </div>
               </div>
 
-              {/* Skin Diagnostics Vitals */}
-              <div className="grid grid-cols-3 gap-2 pt-1">
-                <div>
-                  <label className="block text-[10.5px] font-semibold text-slate-500 mb-1">
-                    Hydration
-                  </label>
+              {/* Skin Analyze (Scanner Report — Opt-In Toggle, Default Off) */}
+              <div className="pt-2 border-t border-slate-100 space-y-2.5">
+                <label className="flex items-start gap-2.5 cursor-pointer select-none">
                   <input
-                    type="text"
-                    value={hydration}
-                    onChange={(e) => setHydration(e.target.value)}
-                    placeholder="e.g. 42%"
-                    className="w-full text-xs rounded-lg border border-slate-300 px-2.5 py-1.5 bg-white tabular-nums focus:border-[#0DA54F] outline-none"
+                    type="checkbox"
+                    checked={isSkinAnalysisDone}
+                    onChange={(e) => setIsSkinAnalysisDone(e.target.checked)}
+                    className="mt-0.5 w-4 h-4 rounded border-slate-300 text-[#0DA54F] focus:ring-[#0DA54F] cursor-pointer"
                   />
-                </div>
-                <div>
-                  <label className="block text-[10.5px] font-semibold text-slate-500 mb-1">
-                    Pigmentation
-                  </label>
-                  <input
-                    type="text"
-                    value={pigmentation}
-                    onChange={(e) => setPigmentation(e.target.value)}
-                    placeholder="Epidermal"
-                    className="w-full text-xs rounded-lg border border-slate-300 px-2.5 py-1.5 bg-white focus:border-[#0DA54F] outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[10.5px] font-semibold text-slate-500 mb-1">
-                    Sebum
-                  </label>
-                  <input
-                    type="text"
-                    value={sebum}
-                    onChange={(e) => setSebum(e.target.value)}
-                    placeholder="Moderate"
-                    className="w-full text-xs rounded-lg border border-slate-300 px-2.5 py-1.5 bg-white focus:border-[#0DA54F] outline-none"
-                  />
-                </div>
+                  <div className="min-w-0">
+                    <span className="text-xs font-bold text-slate-900 block">
+                      Skin Analyze Done (Scanner Report)
+                    </span>
+                    <span className="text-[11px] text-slate-500 font-bengali block">
+                      স্ক্যানার দিয়ে Skin Analyze করা হলে টিক দিন — প্রেসক্রিপশনে সবুজ রিপোর্ট বক্স দেখাবে
+                    </span>
+                  </div>
+                </label>
+
+                {isSkinAnalysisDone && (
+                  <div className="grid grid-cols-3 gap-2 pt-1 animate-suoxi-enter">
+                    <div>
+                      <label className="block text-[10.5px] font-semibold text-slate-500 mb-1">
+                        Hydration
+                      </label>
+                      <input
+                        type="text"
+                        value={hydration}
+                        onChange={(e) => setHydration(e.target.value)}
+                        placeholder="e.g. 45% (Normal-Hydrated)"
+                        className="w-full text-xs rounded-lg border border-slate-300 px-2.5 py-1.5 bg-white tabular-nums focus:border-[#0DA54F] outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10.5px] font-semibold text-slate-500 mb-1">
+                        Pigmentation
+                      </label>
+                      <input
+                        type="text"
+                        value={pigmentation}
+                        onChange={(e) => setPigmentation(e.target.value)}
+                        placeholder="Level 2 (Epidermal)"
+                        className="w-full text-xs rounded-lg border border-slate-300 px-2.5 py-1.5 bg-white focus:border-[#0DA54F] outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10.5px] font-semibold text-slate-500 mb-1">
+                        Sebum
+                      </label>
+                      <input
+                        type="text"
+                        value={sebum}
+                        onChange={(e) => setSebum(e.target.value)}
+                        placeholder="Moderate"
+                        className="w-full text-xs rounded-lg border border-slate-300 px-2.5 py-1.5 bg-white focus:border-[#0DA54F] outline-none"
+                      />
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Target Aesthetic Zones */}
@@ -2349,12 +2497,20 @@ export const DoctorConsultationView: React.FC = () => {
 
           {/* 2B. Rx Medications & Topical Skincare */}
           <div className="bg-white rounded-2xl border border-slate-200/90 p-4 space-y-3">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-bold text-slate-900">
                 ℞ Medications &amp; Topical Skincare
               </span>
-              <span className="text-[11px] text-slate-400 tabular-nums">
-                {medicines.length} item{medicines.length === 1 ? '' : 's'}
+              <span className="text-[11px] text-slate-500 tabular-nums">
+                {medicines.length > 0
+                  ? `Day: ${medicines.filter((m) => {
+                      const p = classifyMedicinePeriod(m);
+                      return p === 'day' || p === 'both';
+                    }).length} · Night: ${medicines.filter((m) => {
+                      const p = classifyMedicinePeriod(m);
+                      return p === 'night' || p === 'both';
+                    }).length}`
+                  : '0 items'}
               </span>
             </div>
 
@@ -2397,6 +2553,19 @@ export const DoctorConsultationView: React.FC = () => {
                 <div className="flex flex-wrap gap-1.5 max-h-40 overflow-y-auto">
                   {sortedCatalogProducts.map((prod) => {
                     const form = inferMedicineFormFromProduct(prod.name, prod.category);
+                    const isSunscreen = form === 'Sunscreen' || /sunscreen|spf|\bday\b/i.test(prod.name);
+                    const isNightActive = /retinol|tretinoin|azelaic|kojic|arbutin|adapalene|night/i.test(prod.name);
+                    const defaultPeriod: 'day' | 'night' | 'both' = isSunscreen
+                      ? 'day'
+                      : isNightActive
+                      ? 'night'
+                      : 'both';
+                    const defaultDosage =
+                      defaultPeriod === 'day'
+                        ? 'AM (Morning)'
+                        : defaultPeriod === 'night'
+                        ? 'PM (Night)'
+                        : 'AM + PM';
                     return (
                       <button
                         key={prod.id}
@@ -2406,7 +2575,8 @@ export const DoctorConsultationView: React.FC = () => {
                             name: prod.name,
                             genericName: prod.brand || prod.category || '',
                             form,
-                            dosage: 'AM + PM',
+                            routinePeriod: defaultPeriod,
+                            dosage: defaultDosage,
                             duration: '30 days',
                             instructions: prod.usageProtocol || 'Apply evenly on clean skin as directed',
                             instructionsBn: 'পরিষ্কার ত্বকে নির্দেশনা অনুযায়ী ব্যবহার করুন',
@@ -2428,6 +2598,13 @@ export const DoctorConsultationView: React.FC = () => {
             <div className="space-y-2.5">
               {medicines.map((med, idx) => {
                 const isExpanded = expandedMedIndices[idx] ?? true;
+                const activePeriod = classifyMedicinePeriod(med);
+                const periodLabel =
+                  activePeriod === 'day'
+                    ? 'Day'
+                    : activePeriod === 'night'
+                    ? 'Night'
+                    : 'Day & Night';
                 return (
                   <div
                     key={idx}
@@ -2448,6 +2625,22 @@ export const DoctorConsultationView: React.FC = () => {
                           </span>
                           <span className="text-xs font-bold text-slate-900 truncate">
                             {med.form} {med.name || 'New Medication / Skincare'}
+                          </span>
+                          <span
+                            className={`text-[10.5px] font-semibold shrink-0 flex items-center gap-1 ${
+                              activePeriod === 'day'
+                                ? 'text-amber-600'
+                                : activePeriod === 'night'
+                                ? 'text-indigo-600'
+                                : 'text-[#0DA54F]'
+                            }`}
+                          >
+                            {activePeriod === 'night' ? (
+                              <Moon className="w-3 h-3" />
+                            ) : (
+                              <Sun className="w-3 h-3" />
+                            )}
+                            <span>{periodLabel}</span>
                           </span>
                         </div>
                         <p className="text-[11px] text-slate-500 pl-5 truncate mt-0.5 tabular-nums">
@@ -2485,6 +2678,49 @@ export const DoctorConsultationView: React.FC = () => {
                     {/* Expanded Inputs */}
                     {isExpanded && (
                       <div className="p-3 space-y-2.5 text-xs">
+                        {/* Day / Night Schedule Selector */}
+                        <div className="flex flex-wrap items-center justify-between gap-2 pb-1 border-b border-slate-200/70">
+                          <span className="text-[10.5px] font-semibold text-slate-600">
+                            Prescription Schedule (Day / Night)
+                          </span>
+                          <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-slate-200/70">
+                            <button
+                              type="button"
+                              onClick={() => handleChangeMedicinePeriod(idx, 'day')}
+                              className={`px-2.5 py-1 rounded-md text-[11px] font-semibold flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap ${
+                                activePeriod === 'day'
+                                  ? 'bg-white text-amber-700 shadow-2xs'
+                                  : 'text-slate-600 hover:text-slate-900'
+                              }`}
+                            >
+                              <Sun className="w-3 h-3" />
+                              <span>Day</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleChangeMedicinePeriod(idx, 'night')}
+                              className={`px-2.5 py-1 rounded-md text-[11px] font-semibold flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap ${
+                                activePeriod === 'night'
+                                  ? 'bg-white text-indigo-700 shadow-2xs'
+                                  : 'text-slate-600 hover:text-slate-900'
+                              }`}
+                            >
+                              <Moon className="w-3 h-3" />
+                              <span>Night</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleChangeMedicinePeriod(idx, 'both')}
+                              className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                                activePeriod === 'both'
+                                  ? 'bg-white text-[#0DA54F] shadow-2xs'
+                                  : 'text-slate-600 hover:text-slate-900'
+                              }`}
+                            >
+                              Day &amp; Night
+                            </button>
+                          </div>
+                        </div>
                         <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
                           <div className="sm:col-span-5">
                             <label className="block text-[10.5px] font-semibold text-slate-500 mb-0.5">
@@ -3156,6 +3392,7 @@ export const DoctorConsultationView: React.FC = () => {
               pastHistory={[...pastHistoryFlags, pastHistoryNotes.trim()].filter(Boolean).join(', ')}
               operationHistory={operationHistoryNotes}
               investigations={investigations}
+              showSkinAnalysis={isSkinAnalysisDone}
               hydration={hydration}
               pigmentation={pigmentation}
               fitzpatrickType={fitzpatrickType}
@@ -3251,6 +3488,16 @@ export const DoctorConsultationView: React.FC = () => {
         onCopyPrescription={(rx) => handleCopyFromHistory(rx, true)}
         onDocumentAdded={(doc) => setPatientDocuments((prev) => [doc, ...prev])}
         addToast={addToast}
+      />
+
+      {/* 7.5 SLIDE-OVER ASSISTANT EVALUATION DRAWER */}
+      <AssistantEvaluationDrawer
+        isOpen={isEvaluationDrawerOpen}
+        onClose={() => setIsEvaluationDrawerOpen(false)}
+        patient={activePatient}
+        consultationId={lastFinalizedConsultationId}
+        treatmentName={recommendedProcedures.join(', ') || clinicalDiagnosis}
+        onSubmitted={() => setShowPostTreatmentEvalPrompt(false)}
       />
 
       {/* 8. SAVE PROTOCOL TEMPLATE MODAL */}

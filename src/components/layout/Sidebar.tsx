@@ -121,7 +121,8 @@ export const Sidebar: React.FC = () => {
       path.startsWith('/consultation') ||
       path.startsWith('/prescription') ||
       path.startsWith('/rx-protocols') ||
-      ['consultation-desk', 'prescription-list', 'medical-documents', 'rx-protocols', 'doctor'].includes(view)
+      path.startsWith('/assistant-evaluations') ||
+      ['consultation-desk', 'prescription-list', 'medical-documents', 'rx-protocols', 'assistant-evaluations', 'doctor'].includes(view)
     ) {
       return 'consultation';
     }
@@ -407,6 +408,17 @@ export const Sidebar: React.FC = () => {
             currentPath === '/consultation/protocols' ||
             currentPath === '/rx-protocols' ||
             currentView === 'rx-protocols',
+        },
+        {
+          id: 'assistant-evaluations',
+          path: '/consultation/assistant-evaluations',
+          label: 'Assistant Evaluations',
+          icon: CheckSquare,
+          action: () => navigate('/consultation/assistant-evaluations'),
+          isActive:
+            currentPath === '/consultation/assistant-evaluations' ||
+            currentPath === '/assistant-evaluations' ||
+            currentView === 'assistant-evaluations',
         },
       ],
     },

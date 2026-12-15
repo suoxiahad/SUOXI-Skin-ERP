@@ -214,6 +214,7 @@ export interface Consultation {
   examinationNotes: string;
   clinicalDiagnosis: string;
   skinAnalysis?: {
+    performed?: boolean;
     hydration: string;
     pigmentation: string;
     elasticity: string;
@@ -232,6 +233,7 @@ export interface PrescriptionMedicine {
   name: string;
   genericName?: string;
   form: 'Tablet' | 'Capsule' | 'Cream' | 'Gel' | 'Serum' | 'Sunscreen' | 'Facewash' | 'Lotion';
+  routinePeriod?: 'day' | 'night' | 'both';
   dosage: string; // e.g. 1-0-1 or Apply at night
   duration: string; // e.g. 14 days, 1 month
   instructions: string; // e.g. After meal / 30 mins before sun exposure
@@ -277,6 +279,7 @@ export interface Prescription {
   investigations?: string;
   diagnosis: string;
   skinAnalysis?: {
+    performed?: boolean;
     hydration?: string;
     pigmentation?: string;
     elasticity?: string;
@@ -1284,5 +1287,92 @@ export interface ReceptionQueueItem {
   fitzpatrickScale?: string;
   allergies?: string[];
   createdAt?: string;
+}
+
+export type EvaluationCriterionKey =
+  | 'punctuality_preparation'
+  | 'hygiene_uniform'
+  | 'behavior_doctor'
+  | 'behavior_patient'
+  | 'following_instructions'
+  | 'procedure_assistance'
+  | 'equipment_preparation'
+  | 'sterilization_infection_control'
+  | 'speed_accuracy'
+  | 'responsibility_focus'
+  | 'patient_safety_privacy'
+  | 'teamwork_colleagues'
+  | 'willingness_to_learn'
+  | 'room_organization'
+  | 'problem_solving';
+
+export type EvaluationGroupKey =
+  | 'preparation_environment'
+  | 'clinical_safety'
+  | 'behavior_instruction'
+  | 'mindset_skills';
+
+export type CriticalIncidentCategory =
+  | 'hygiene_breach'
+  | 'patient_safety'
+  | 'equipment_error'
+  | 'professional_conduct'
+  | 'other';
+
+export type CriticalIncidentSeverity = 'moderate' | 'high' | 'critical';
+
+export type AssistantEvaluationScores = Partial<Record<EvaluationCriterionKey, number | null>>;
+
+export interface AssistantEvaluation {
+  id: string;
+  evaluationCode: string;
+  branchId: string;
+  branchName: string;
+  doctorId: string;
+  doctorName: string;
+  doctorNameBn?: string;
+  assistantId: string;
+  assistantName: string;
+  assistantNameBn?: string;
+  assistantDesignation?: string;
+  patientId: string;
+  patientCode?: string;
+  patientName: string;
+  consultationId?: string;
+  packageDeductionId?: string;
+  treatmentName?: string;
+  evaluationDate: string; // YYYY-MM-DD
+  scores: AssistantEvaluationScores;
+  totalObtained: number;
+  applicableMax: number; // Usually 100, or less if some items marked N/A
+  percentageScore: number;
+  comments?: string;
+  hasCriticalIncident: boolean;
+  incidentCategory?: CriticalIncidentCategory;
+  incidentSeverity?: CriticalIncidentSeverity;
+  criticalIncidentReport?: string;
+  incidentEscalatedToAdmin?: boolean;
+  incidentStatus?: 'open' | 'acknowledged' | 'resolved';
+  incidentResolutionNote?: string;
+  incidentResolvedByName?: string;
+  incidentResolvedAt?: string;
+  isLocked?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AssistantEvaluationSummaryItem {
+  assistantId: string;
+  assistantName: string;
+  assistantNameBn?: string;
+  assistantDesignation?: string;
+  branchId: string;
+  branchName: string;
+  totalEvaluations: number;
+  avgPercentage: number;
+  avgTotalObtained: number;
+  criticalIncidentCount: number;
+  lastEvaluatedAt: string;
+  criterionAverages: Record<EvaluationCriterionKey, number | null>;
 }
 

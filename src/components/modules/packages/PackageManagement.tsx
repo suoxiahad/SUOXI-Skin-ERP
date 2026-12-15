@@ -43,8 +43,10 @@ import {
   canAssignPatientPackage,
   canCollectPackagePayment,
   canDeductPackageSession,
+  canCreateAssistantEvaluation,
   hasAnyPermission,
 } from '../../../utils/rbac.ts';
+import { AssistantEvaluationDrawer } from '../doctor/AssistantEvaluationDrawer.tsx';
 
 export const PackageManagement: React.FC = () => {
   const {
@@ -65,6 +67,7 @@ export const PackageManagement: React.FC = () => {
   const allowAssignPackage = canAssignPatientPackage(currentUser);
   const allowCollectPayment = canCollectPackagePayment(currentUser);
   const allowDeductSession = canDeductPackageSession(currentUser);
+  const allowEvaluateAssistant = canCreateAssistantEvaluation(currentUser);
   const allowReadPatients = hasAnyPermission(currentUser, ['patients:read', 'patients:*']);
 
   // Data states
@@ -87,6 +90,13 @@ export const PackageManagement: React.FC = () => {
   const [nextSessionDate, setNextSessionDate] = useState('');
   const [nextSessionNotes, setNextSessionNotes] = useState('');
   const [isDeducting, setIsDeducting] = useState(false);
+  const [evalPromptTarget, setEvalPromptTarget] = useState<{
+    patient: Patient;
+    packageDeductionId: string;
+    treatmentName: string;
+    assistantName: string;
+  } | null>(null);
+  const [isEvalDrawerOpen, setIsEvalDrawerOpen] = useState(false);
 
   // Quick Installment / Advance Payment Modal (Zero-Due Protection)
   const [paymentPackage, setPaymentPackage] = useState<TreatmentPackage | null>(null);
@@ -320,6 +330,29 @@ export const PackageManagement: React.FC = () => {
 
       setPatientPackages((prev) => prev.map((p) => (p.id === res.package.id ? res.package : p)));
       setDeductionsHistory((prev) => [res.deduction, ...prev]);
+
+      const matchedPatient =
+        patients.find((p) => p.id === res.package.patientId) ||
+        ({
+          id: res.package.patientId,
+          patientIdCode: res.package.patientId,
+          name: res.package.patientName,
+          phone: '',
+          gender: 'female',
+          city: 'Dhaka',
+          branchId: currentUser?.branchId || 'br-shantinagar',
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        } as Patient);
+
+      if (allowEvaluateAssistant) {
+        setEvalPromptTarget({
+          patient: matchedPatient,
+          packageDeductionId: res.deduction.id,
+          treatmentName: `${res.package.packageName} (Session #${res.package.completedSessions})`,
+          assistantName: res.deduction.therapistName || therapistName,
+        });
+      }
 
       addToast({
         type: 'success',
@@ -2228,6 +2261,41 @@ export const PackageManagement: React.FC = () => {
           </div>
         </div>
       )}
+
+      {evalPromptTarget && allowEvaluateAssistant && (
+        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 max-w-xl w-[calc(100%-2rem)] bg-white border border-emerald-200 shadow-xl rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 animate-suoxi-enter">
+          <div className="text-xs text-slate-800 font-bengali">
+            <strong>{evalPromptTarget.patient.name}</strong>-এর সেশন সম্পন্ন! অ্যাসিস্ট্যান্ট{' '}
+            <strong>{evalPromptTarget.assistantName}</strong>-কে মূল্যায়ন দিন।
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setEvalPromptTarget(null)}
+              className="px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-medium text-slate-600 cursor-pointer"
+            >
+              বাদ দিন
+            </button>
+            <button
+              type="button"
+              onClick={() => setIsEvalDrawerOpen(true)}
+              className="px-3.5 py-1.5 rounded-lg bg-[#0DA54F] hover:bg-[#0a8740] text-white text-xs font-bold cursor-pointer font-bengali"
+            >
+              মূল্যায়ন দিন
+            </button>
+          </div>
+        </div>
+      )}
+
+      <AssistantEvaluationDrawer
+        isOpen={isEvalDrawerOpen}
+        onClose={() => setIsEvalDrawerOpen(false)}
+        patient={evalPromptTarget?.patient || null}
+        packageDeductionId={evalPromptTarget?.packageDeductionId}
+        treatmentName={evalPromptTarget?.treatmentName}
+        preselectedAssistantName={evalPromptTarget?.assistantName}
+        onSubmitted={() => setEvalPromptTarget(null)}
+      />
     </div>
   );
 };

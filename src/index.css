@@ -149,6 +149,10 @@ samp {
   font-variant-numeric: tabular-nums;
 }
 
+.font-architects {
+  font-family: 'Architects Daughter', cursive;
+}
+
 .animate-suoxi-enter {
   animation: suoxiFadeSlideUp 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
@@ -222,7 +226,7 @@ samp {
 @media print {
   @page {
     size: A4 portrait;
-    margin: 8mm;
+    margin: 8mm 8mm 13mm 8mm;
   }
   html,
   body {
@@ -272,5 +276,17 @@ samp {
   tr {
     page-break-inside: avoid;
     break-inside: avoid;
+  }
+  .rx-print-credit-fixed {
+    display: block !important;
+    position: fixed;
+    bottom: 0mm;
+    left: 0;
+    right: 0;
+    text-align: center;
+    font-family: 'Architects Daughter', cursive;
+    background: white;
+    padding-top: 2px;
+    z-index: 50;
   }
 }

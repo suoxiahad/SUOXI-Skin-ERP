@@ -9,10 +9,30 @@ export interface PrescriptionSheetMedicine {
   name: string;
   genericName?: string;
   form: string;
+  routinePeriod?: 'day' | 'night' | 'both';
   dosage: string;
   duration: string;
   instructions: string;
   instructionsBn?: string;
+}
+
+export function classifyMedicinePeriod(med: Pick<PrescriptionSheetMedicine, 'routinePeriod' | 'dosage' | 'instructions' | 'instructionsBn' | 'form'>): 'day' | 'night' | 'both' {
+  if (med.routinePeriod === 'day' || med.routinePeriod === 'night' || med.routinePeriod === 'both') {
+    return med.routinePeriod;
+  }
+  const blob = `${med.dosage || ''} ${med.instructions || ''} ${med.instructionsBn || ''}`.toLowerCase();
+  if (
+    /am\s*\+\s*pm|day\s*&\s*night|both|1\s*\+\s*0\s*\+\s*1|1\s*-\s*0\s*-\s*1|1\s*\+\s*1\s*\+\s*1|twice\s*daily|দিন ও রাত|সকাল ও রাত/.test(
+      blob
+    )
+  ) {
+    return 'both';
+  }
+  const hasDay = /\bam\b|morning|day|sunscreen|sun\s*exposure|1\s*\+\s*0\s*\+\s*0|1\s*-\s*0\s*-\s*0|সকাল|দিন/.test(blob) || med.form === 'Sunscreen';
+  const hasNight = /\bpm\b|night|evening|bedtime|0\s*\+\s*0\s*\+\s*1|0\s*-\s*0\s*-\s*1|রাত|ঘুমানো/.test(blob);
+  if (hasDay && hasNight) return 'both';
+  if (hasNight) return 'night';
+  return 'day';
 }
 
 export interface PrescriptionSheetData {
@@ -24,6 +44,7 @@ export interface PrescriptionSheetData {
   patientPhone?: string;
   patientAddress?: string;
   dateStr: string;
+  showSkinAnalysis?: boolean;
   hydrationLevel?: string;
   pigmentationLevel?: string;
   chiefComplaints?: string;
@@ -91,72 +112,6 @@ const LinearBarcodeSVG: React.FC<{ value: string; compact?: boolean }> = ({ valu
       {bars.rects.map((r, idx) => (
         <rect key={idx} x={r.x} y={0} width={r.w} height={28} fill="#0F172A" />
       ))}
-    </svg>
-  );
-};
-
-/** Deterministic crisp SVG QR matrix for "Scan to verify" */
-const VerificationQrSvg: React.FC<{ value: string; size?: number }> = ({ value, size = 56 }) => {
-  const modules = useMemo(() => {
-    const dim = 21;
-    const grid: boolean[][] = Array.from({ length: dim }, () => Array(dim).fill(false));
-
-    const drawFinder = (top: number, left: number) => {
-      for (let r = 0; r < 7; r++) {
-        for (let c = 0; c < 7; c++) {
-          const isOuter = r === 0 || r === 6 || c === 0 || c === 6;
-          const isInner = r >= 2 && r <= 4 && c >= 2 && c <= 4;
-          grid[top + r][left + c] = isOuter || isInner;
-        }
-      }
-    };
-
-    drawFinder(0, 0);
-    drawFinder(0, dim - 7);
-    drawFinder(dim - 7, 0);
-
-    // Timing patterns
-    for (let i = 8; i < dim - 8; i++) {
-      grid[6][i] = i % 2 === 0;
-      grid[i][6] = i % 2 === 0;
-    }
-
-    // Deterministic data fill seeded by value string
-    let seed = 2166136261;
-    const src = value || 'SUOXI-RX';
-    for (let i = 0; i < src.length; i++) {
-      seed ^= src.charCodeAt(i);
-      seed = Math.imul(seed, 16777619);
-    }
-
-    for (let r = 0; r < dim; r++) {
-      for (let c = 0; c < dim; c++) {
-        const inTopLeft = r < 8 && c < 8;
-        const inTopRight = r < 8 && c >= dim - 8;
-        const inBottomLeft = r >= dim - 8 && c < 8;
-        if (inTopLeft || inTopRight || inBottomLeft || r === 6 || c === 6) continue;
-        seed ^= (r * 31 + c * 17) & 0xff;
-        seed = Math.imul(seed, 16777619);
-        grid[r][c] = ((seed >>> 3) & 1) === 1;
-      }
-    }
-    return grid;
-  }, [value]);
-
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 21 21"
-      className="bg-white border border-slate-200 p-[2px]"
-      shapeRendering="crispEdges"
-      aria-label="Prescription verification QR code"
-    >
-      {modules.map((row, r) =>
-        row.map((on, c) =>
-          on ? <rect key={`${r}-${c}`} x={c} y={r} width={1} height={1} fill="#0F172A" /> : null
-        )
-      )}
     </svg>
   );
 };
@@ -260,6 +215,64 @@ export const PrescriptionSheetTemplate: React.FC<PrescriptionSheetTemplateProps>
   const investigationBullets = splitToBullets(data.investigations);
   const diagnosisBullets = splitToBullets(data.diagnosis);
 
+  const dayMedicines = useMemo(
+    () =>
+      (data.medicines || []).filter((m) => {
+        const p = classifyMedicinePeriod(m);
+        return p === 'day' || p === 'both';
+      }),
+    [data.medicines]
+  );
+
+  const nightMedicines = useMemo(
+    () =>
+      (data.medicines || []).filter((m) => {
+        const p = classifyMedicinePeriod(m);
+        return p === 'night' || p === 'both';
+      }),
+    [data.medicines]
+  );
+
+  const renderMedicineColumn = (items: PrescriptionSheetMedicine[], emptyLabel: string) => {
+    if (items.length === 0) {
+      return (
+        <p className={`text-slate-400 italic ${isCompact ? 'text-[7.5px]' : 'text-[10px]'}`}>
+          {emptyLabel}
+        </p>
+      );
+    }
+    return (
+      <div className={isCompact ? 'space-y-1.5' : 'space-y-2.5'}>
+        {items.map((med, idx) => (
+          <div key={`${med.name}-${idx}`} className="leading-snug">
+            <p className={`font-bold text-slate-950 ${isCompact ? 'text-[8px]' : 'text-[10.5px]'}`}>
+              <span className="tabular-nums mr-1">{idx + 1}.</span>
+              <span>{med.form}</span>
+              {med.name ? ` — ${med.name}` : ' — Unnamed item'}
+            </p>
+            {med.genericName && (
+              <p className={`text-slate-700 ${isCompact ? 'text-[7px] pl-2.5' : 'text-[9.5px] pl-3.5'}`}>
+                {med.genericName}
+              </p>
+            )}
+            {(med.dosage || med.duration) && (
+              <p className={`text-slate-700 tabular-nums ${isCompact ? 'text-[7px] pl-2.5' : 'text-[9.5px] pl-3.5'}`}>
+                {[med.dosage, med.duration].filter(Boolean).join(' · ')}
+              </p>
+            )}
+            {(med.instructions || med.instructionsBn) && (
+              <p className={`text-slate-600 font-bengali ${isCompact ? 'text-[7px] pl-2.5' : 'text-[9.5px] pl-3.5'}`}>
+                {med.instructions}
+                {med.instructions && med.instructionsBn ? ' — ' : ''}
+                {med.instructionsBn}
+              </p>
+            )}
+          </div>
+        ))}
+      </div>
+    );
+  };
+
   const formattedSex = data.patientGender
     ? data.patientGender.charAt(0).toUpperCase() + data.patientGender.slice(1).toLowerCase()
     : 'Female';
@@ -357,27 +370,29 @@ export const PrescriptionSheetTemplate: React.FC<PrescriptionSheetTemplateProps>
               </div>
             </div>
 
-            {/* 4. Mint Green Skin Analysis Report Ribbon */}
-            <div
-              className={`rounded-md bg-[#BFEAD1] text-slate-800 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 ${
-                isCompact ? 'px-2.5 py-1.5 text-[8.5px]' : 'px-4 py-2 text-[11.5px]'
-              }`}
-              style={{ WebkitPrintColorAdjust: 'exact', printColorAdjust: 'exact' }}
-            >
-              <span className="font-bold text-slate-900">Skin Analysis Report</span>
-              <span className="tabular-nums">
-                Hydration Level:{' '}
-                <span className="font-medium text-slate-800">
-                  {data.hydrationLevel?.trim() || 'Normal-Hydrated'}
+            {/* 4. Mint Green Skin Analysis Report Ribbon (Shown only when Skin Analyze was performed) */}
+            {data.showSkinAnalysis && (
+              <div
+                className={`rounded-md bg-[#BFEAD1] text-slate-800 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 ${
+                  isCompact ? 'px-2.5 py-1.5 text-[8.5px]' : 'px-4 py-2 text-[11.5px]'
+                }`}
+                style={{ WebkitPrintColorAdjust: 'exact', printColorAdjust: 'exact' }}
+              >
+                <span className="font-bold text-slate-900">Skin Analysis Report</span>
+                <span className="tabular-nums">
+                  Hydration Level:{' '}
+                  <span className="font-medium text-slate-800">
+                    {data.hydrationLevel?.trim() || 'Normal-Hydrated'}
+                  </span>
                 </span>
-              </span>
-              <span>
-                Pigmentation:{' '}
-                <span className="font-medium text-slate-800">
-                  {data.pigmentationLevel?.trim() || 'Assessed'}
+                <span>
+                  Pigmentation:{' '}
+                  <span className="font-medium text-slate-800">
+                    {data.pigmentationLevel?.trim() || 'Assessed'}
+                  </span>
                 </span>
-              </span>
-            </div>
+              </div>
+            )}
 
             {/* 5. Main Two-Column Body + Faint Centered SUOXI Logo Watermark */}
             <div className={`relative ${isCompact ? 'min-h-[300px]' : 'min-h-[590px]'} flex flex-col`}>
@@ -536,7 +551,7 @@ export const PrescriptionSheetTemplate: React.FC<PrescriptionSheetTemplateProps>
                     )}
                   </div>
 
-                  {/* Skin Care Section */}
+                  {/* Skin Care Section (Separated Day & Night Columns) */}
                   <div className={isCompact ? 'space-y-1.5 pt-0.5' : 'space-y-2.5 pt-1'}>
                     <div>
                       <span
@@ -549,33 +564,28 @@ export const PrescriptionSheetTemplate: React.FC<PrescriptionSheetTemplateProps>
                     </div>
 
                     {data.medicines.length > 0 ? (
-                      <div className={isCompact ? 'space-y-2 pl-0.5' : 'space-y-3 pl-1'}>
-                        {data.medicines.map((med, idx) => (
-                          <div key={idx} className="leading-snug">
-                            <p className={`font-bold text-slate-950 ${isCompact ? 'text-[8.5px]' : 'text-[11px]'}`}>
-                              <span className="tabular-nums mr-1">{idx + 1}.</span>
-                              <span>{med.form}</span>
-                              {med.name ? ` — ${med.name}` : ' — Unnamed item'}
-                            </p>
-                            {med.genericName && (
-                              <p className={`text-slate-700 ${isCompact ? 'text-[7.5px] pl-3' : 'text-[10px] pl-3.5'}`}>
-                                {med.genericName}
-                              </p>
-                            )}
-                            {(med.dosage || med.duration) && (
-                              <p className={`text-slate-700 tabular-nums ${isCompact ? 'text-[7.5px] pl-3' : 'text-[10px] pl-3.5'}`}>
-                                {[med.dosage, med.duration].filter(Boolean).join(' · ')}
-                              </p>
-                            )}
-                            {(med.instructions || med.instructionsBn) && (
-                              <p className={`text-slate-600 font-bengali ${isCompact ? 'text-[7.5px] pl-3' : 'text-[10px] pl-3.5'}`}>
-                                {med.instructions}
-                                {med.instructions && med.instructionsBn ? ' — ' : ''}
-                                {med.instructionsBn}
-                              </p>
-                            )}
-                          </div>
-                        ))}
+                      <div className="grid grid-cols-2">
+                        <div className={`border-r border-slate-300 ${isCompact ? 'pr-2' : 'pr-3.5'}`}>
+                          <p
+                            className={`text-center font-bold text-slate-900 ${
+                              isCompact ? 'text-[8.5px] mb-1.5' : 'text-[12px] mb-2.5'
+                            }`}
+                          >
+                            Day
+                          </p>
+                          {renderMedicineColumn(dayMedicines, 'No daytime items')}
+                        </div>
+
+                        <div className={isCompact ? 'pl-2' : 'pl-3.5'}>
+                          <p
+                            className={`text-center font-bold text-slate-900 ${
+                              isCompact ? 'text-[8.5px] mb-1.5' : 'text-[12px] mb-2.5'
+                            }`}
+                          >
+                            Night
+                          </p>
+                          {renderMedicineColumn(nightMedicines, 'No nighttime items')}
+                        </div>
                       </div>
                     ) : (
                       <p className={`text-slate-400 italic ${isCompact ? 'text-[7.5px]' : 'text-[10px]'}`}>
@@ -611,8 +621,8 @@ export const PrescriptionSheetTemplate: React.FC<PrescriptionSheetTemplateProps>
             </div>
           </div>
 
-          {/* 6. FOOTER: Follow-up | Develop by SUOXI IT | QR Scan to verify | Doctor Signature */}
-          <div className={`border-t border-slate-300 ${isCompact ? 'pt-2 mt-2' : 'pt-3.5 mt-4'}`}>
+          {/* 6. FOOTER: Follow-up | Doctor Signature + Centered Architects Daughter Credit */}
+          <div className={`border-t border-slate-300 ${isCompact ? 'pt-2 mt-2 space-y-1.5' : 'pt-3.5 mt-4 space-y-2.5'}`}>
             <div className="flex items-end justify-between gap-3">
               {/* Left: Follow-Up */}
               <div className="min-w-0">
@@ -625,22 +635,6 @@ export const PrescriptionSheetTemplate: React.FC<PrescriptionSheetTemplateProps>
                     {data.nextSessionDate ? formatShortDate(data.nextSessionDate) : 'As advised'}
                   </span>
                 </p>
-              </div>
-
-              {/* Center: Credit */}
-              <div className={`text-slate-500 whitespace-nowrap ${isCompact ? 'text-[7.5px]' : 'text-[10px]'}`}>
-                Develop by SUOXI IT
-              </div>
-
-              {/* Center-Right: QR Code + Scan to verify */}
-              <div className="flex flex-col items-center shrink-0">
-                <VerificationQrSvg
-                  value={`SUOXI|${data.prescriptionCode || 'DRAFT'}|${data.patientCode || 'PT'}`}
-                  size={isCompact ? 38 : 58}
-                />
-                <span className={`text-slate-600 mt-0.5 whitespace-nowrap ${isCompact ? 'text-[7px]' : 'text-[9.5px]'}`}>
-                  Scan to verify
-                </span>
               </div>
 
               {/* Right: Signature */}
@@ -656,6 +650,14 @@ export const PrescriptionSheetTemplate: React.FC<PrescriptionSheetTemplateProps>
                 </div>
               </div>
             </div>
+
+            <p
+              className={`font-architects text-center text-slate-700 tracking-wide print:hidden ${
+                isCompact ? 'text-[8px]' : 'text-[11px]'
+              }`}
+            >
+              Developed &amp; Designed By SUOXI IT
+            </p>
           </div>
         </div>
       )}
@@ -767,19 +769,33 @@ export const PrescriptionSheetTemplate: React.FC<PrescriptionSheetTemplateProps>
           </div>
 
           {/* Page 2 Footer */}
-          <div className={`border-t border-slate-300 flex items-end justify-between gap-3 ${isCompact ? 'pt-2 mt-2' : 'pt-3.5 mt-4'}`}>
-            <p className={`text-slate-600 tabular-nums ${isCompact ? 'text-[7.5px]' : 'text-[10px]'}`}>
-              Next Visit: <strong>{data.nextSessionDate ? formatShortDate(data.nextSessionDate) : 'As advised'}</strong>
-            </p>
-            <span className={`text-slate-500 ${isCompact ? 'text-[7.5px]' : 'text-[10px]'}`}>
-              Develop by SUOXI IT · Page 2
-            </span>
-            <div className={`border-t-[1.5px] border-slate-900 text-center pt-1 ${isCompact ? 'w-20' : 'w-32'}`}>
-              <p className={`font-bold text-slate-950 ${isCompact ? 'text-[8.5px]' : 'text-[12px]'}`}>
-                {data.doctorName || 'Dr. Nusrat Jahan'}
+          <div className={`border-t border-slate-300 ${isCompact ? 'pt-2 mt-2 space-y-1.5' : 'pt-3.5 mt-4 space-y-2.5'}`}>
+            <div className="flex items-end justify-between gap-3">
+              <p className={`text-slate-600 tabular-nums ${isCompact ? 'text-[7.5px]' : 'text-[10px]'}`}>
+                Next Visit: <strong>{data.nextSessionDate ? formatShortDate(data.nextSessionDate) : 'As advised'}</strong>
               </p>
+              <div className={`border-t-[1.5px] border-slate-900 text-center pt-1 ${isCompact ? 'w-20' : 'w-32'}`}>
+                <p className={`font-bold text-slate-950 ${isCompact ? 'text-[8.5px]' : 'text-[12px]'}`}>
+                  {data.doctorName || 'Dr. Nusrat Jahan'}
+                </p>
+              </div>
             </div>
+
+            <p
+              className={`font-architects text-center text-slate-700 tracking-wide print:hidden ${
+                isCompact ? 'text-[8px]' : 'text-[11px]'
+              }`}
+            >
+              Developed &amp; Designed By SUOXI IT
+            </p>
           </div>
+        </div>
+      )}
+
+      {/* Fixed per-page print credit (repeats at bottom of every printed A4 page) */}
+      {!isCompact && (
+        <div className="hidden rx-print-credit-fixed text-[11px] text-slate-700 tracking-wide">
+          Developed &amp; Designed By SUOXI IT
         </div>
       )}
     </div>

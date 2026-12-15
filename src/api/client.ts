@@ -70,6 +70,11 @@ import type {
   ReceptionQueueStatus,
   ClinicPolicySummary,
   SystemHealthStatus,
+  AssistantEvaluation,
+  AssistantEvaluationScores,
+  AssistantEvaluationSummaryItem,
+  CriticalIncidentCategory,
+  CriticalIncidentSeverity,
 } from '../types/index.ts';
 import type {
   ReferrerDto,
@@ -616,6 +621,7 @@ export const api = {
       examinationNotes: string;
       clinicalDiagnosis: string;
       skinAnalysis?: {
+        performed?: boolean;
         hydration: string;
         pigmentation: string;
         elasticity: string;
@@ -653,6 +659,7 @@ export const api = {
       adviceList?: string[];
       planNotes?: string;
       skinAnalysis?: {
+        performed?: boolean;
         hydration?: string;
         pigmentation?: string;
         elasticity?: string;
@@ -665,6 +672,7 @@ export const api = {
         name: string;
         genericName?: string;
         form: string;
+        routinePeriod?: 'day' | 'night' | 'both';
         dosage: string;
         duration: string;
         instructions: string;
@@ -2301,6 +2309,89 @@ export const api = {
       const q = sp.toString() ? `?${sp.toString()}` : '';
       const res = await request<{ entries: StoreLedgerEntry[]; summary: StoreLedgerSummary }>(
         `/api/v1/store/ledger${q}`
+      );
+      return res.data;
+    },
+  },
+  assistantEvaluations: {
+    list: async (params?: {
+      branchId?: string;
+      assistantId?: string;
+      doctorId?: string;
+      patientId?: string;
+      fromDate?: string;
+      toDate?: string;
+      onlyCritical?: boolean;
+      search?: string;
+    }): Promise<AssistantEvaluation[]> => {
+      const sp = new URLSearchParams();
+      if (params?.branchId) sp.set('branchId', params.branchId);
+      if (params?.assistantId) sp.set('assistantId', params.assistantId);
+      if (params?.doctorId) sp.set('doctorId', params.doctorId);
+      if (params?.patientId) sp.set('patientId', params.patientId);
+      if (params?.fromDate) sp.set('fromDate', params.fromDate);
+      if (params?.toDate) sp.set('toDate', params.toDate);
+      if (params?.onlyCritical) sp.set('onlyCritical', 'true');
+      if (params?.search) sp.set('search', params.search);
+      const q = sp.toString() ? `?${sp.toString()}` : '';
+      const res = await request<AssistantEvaluation[]>(`/api/v1/assistant-evaluations${q}`);
+      return res.data;
+    },
+    summary: async (params?: {
+      branchId?: string;
+      assistantId?: string;
+      fromDate?: string;
+      toDate?: string;
+    }): Promise<AssistantEvaluationSummaryItem[]> => {
+      const sp = new URLSearchParams();
+      if (params?.branchId) sp.set('branchId', params.branchId);
+      if (params?.assistantId) sp.set('assistantId', params.assistantId);
+      if (params?.fromDate) sp.set('fromDate', params.fromDate);
+      if (params?.toDate) sp.set('toDate', params.toDate);
+      const q = sp.toString() ? `?${sp.toString()}` : '';
+      const res = await request<AssistantEvaluationSummaryItem[]>(
+        `/api/v1/assistant-evaluations/summary${q}`
+      );
+      return res.data;
+    },
+    create: async (data: {
+      branchId?: string;
+      assistantId: string;
+      assistantName: string;
+      assistantNameBn?: string;
+      assistantDesignation?: string;
+      patientId: string;
+      patientCode?: string;
+      patientName: string;
+      consultationId?: string;
+      packageDeductionId?: string;
+      treatmentName?: string;
+      evaluationDate: string;
+      scores: AssistantEvaluationScores;
+      comments?: string;
+      hasCriticalIncident: boolean;
+      incidentCategory?: CriticalIncidentCategory;
+      incidentSeverity?: CriticalIncidentSeverity;
+      criticalIncidentReport?: string;
+      incidentEscalatedToAdmin?: boolean;
+    }): Promise<AssistantEvaluation> => {
+      const res = await request<AssistantEvaluation>('/api/v1/assistant-evaluations', {
+        method: 'POST',
+        idempotent: true,
+        body: JSON.stringify(data),
+      });
+      return res.data;
+    },
+    resolveIncident: async (
+      id: string,
+      data: { status: 'acknowledged' | 'resolved'; resolutionNote?: string }
+    ): Promise<AssistantEvaluation> => {
+      const res = await request<AssistantEvaluation>(
+        `/api/v1/assistant-evaluations/${id}/resolve-incident`,
+        {
+          method: 'POST',
+          body: JSON.stringify(data),
+        }
       );
       return res.data;
     },

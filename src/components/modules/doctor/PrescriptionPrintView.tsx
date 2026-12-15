@@ -24,6 +24,15 @@ export const PrescriptionPrintView: React.FC = () => {
   if (!activePrescriptionPrintId || !prescription) return null;
 
   const lifestyle = prescription.lifestyleGuidance;
+  const hasSkinAnalysis = Boolean(
+    prescription.skinAnalysis &&
+      (prescription.skinAnalysis.performed === true ||
+        (prescription.skinAnalysis.performed !== false &&
+          Boolean(
+            prescription.skinAnalysis.hydration?.trim() ||
+              prescription.skinAnalysis.pigmentation?.trim()
+          )))
+  );
 
   const sheetData: PrescriptionSheetData = {
     prescriptionCode: prescription.prescriptionCode,
@@ -34,8 +43,9 @@ export const PrescriptionPrintView: React.FC = () => {
     patientPhone: prescription.patientPhone,
     patientAddress: prescription.patientAddress,
     dateStr: prescription.createdAt,
-    hydrationLevel: prescription.skinAnalysis?.hydration || 'Normal-Hydrated',
-    pigmentationLevel: prescription.skinAnalysis?.pigmentation || 'Assessed',
+    showSkinAnalysis: hasSkinAnalysis,
+    hydrationLevel: prescription.skinAnalysis?.hydration || '',
+    pigmentationLevel: prescription.skinAnalysis?.pigmentation || '',
     chiefComplaints: prescription.chiefComplaints,
     pastHistory: prescription.pastHistory,
     operationHistory: prescription.operationHistory,
@@ -69,12 +79,20 @@ export const PrescriptionPrintView: React.FC = () => {
 <head>
   <meta charset="utf-8" />
   <title>SUOXI Prescription - ${prescription.prescriptionCode}</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Architects+Daughter&family=Noto+Sans+Bengali:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" />
   ${styleLinks}
   <style>
-    @page { size: A4 portrait; margin: 8mm; }
+    @page { size: A4 portrait; margin: 8mm 8mm 13mm 8mm; }
     body { background: #ffffff !important; margin: 0; padding: 16px; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
     .rx-doc-wrap { max-width: 820px; margin: 0 auto; background: #ffffff; }
-    @media print { body { padding: 0; } .rx-doc-wrap { max-width: 100%; } .page-break-before { page-break-before: always; break-before: page; } }
+    .font-architects { font-family: 'Architects Daughter', cursive; }
+    @media print {
+      body { padding: 0; }
+      .rx-doc-wrap { max-width: 100%; }
+      .page-break-before { page-break-before: always; break-before: page; }
+      .print\\:hidden { display: none !important; }
+      .rx-print-credit-fixed { display: block !important; position: fixed; bottom: 0mm; left: 0; right: 0; text-align: center; font-family: 'Architects Daughter', cursive; background: #ffffff; padding-top: 2px; z-index: 50; }
+    }
   </style>
 </head>
 <body>

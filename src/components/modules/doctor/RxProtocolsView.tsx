@@ -18,6 +18,7 @@ import {
   AlertCircle,
   SlidersHorizontal,
   Boxes,
+  Moon,
 } from 'lucide-react';
 import { useApp } from '../../../context/AppContext.tsx';
 import { api } from '../../../api/client.ts';
@@ -38,6 +39,7 @@ import {
   type RxMedicineDraft,
 } from './consultationPresets.ts';
 import { ClinicalPresetsManager } from './ClinicalPresetsManager.tsx';
+import { classifyMedicinePeriod } from './PrescriptionSheetTemplate.tsx';
 
 export const PENDING_PROTOCOL_STORAGE_KEY = 'suoxi_pending_protocol_id';
 
@@ -396,11 +398,15 @@ export const RxProtocolsView: React.FC = () => {
 
   const addMedicine = (preset?: RxMedicineDraft) => {
     const item: RxMedicineDraft = preset
-      ? { ...preset }
+      ? {
+          ...preset,
+          routinePeriod: preset.routinePeriod || classifyMedicinePeriod(preset),
+        }
       : {
           name: '',
           genericName: '',
           form: 'Cream',
+          routinePeriod: 'night',
           dosage: 'PM (Night)',
           duration: '30 days',
           instructions: '',
@@ -412,7 +418,32 @@ export const RxProtocolsView: React.FC = () => {
   const updateMedicine = (idx: number, field: keyof RxMedicineDraft, val: string) => {
     setDraft((prev) => ({
       ...prev,
-      medicines: prev.medicines.map((m, i) => (i === idx ? { ...m, [field]: val } : m)),
+      medicines: prev.medicines.map((m, i) => {
+        if (i !== idx) return m;
+        const next = { ...m, [field]: val };
+        if (field === 'dosage') {
+          next.routinePeriod = classifyMedicinePeriod({ ...next, routinePeriod: undefined });
+        }
+        return next;
+      }),
+    }));
+  };
+
+  const changeMedicinePeriod = (idx: number, period: 'day' | 'night' | 'both') => {
+    setDraft((prev) => ({
+      ...prev,
+      medicines: prev.medicines.map((m, i) => {
+        if (i !== idx) return m;
+        const defaultDosage =
+          period === 'day' ? 'AM (Morning)' : period === 'night' ? 'PM (Night)' : 'AM + PM';
+        const isPreset =
+          !m.dosage.trim() || ['AM (Morning)', 'PM (Night)', 'AM + PM'].includes(m.dosage.trim());
+        return {
+          ...m,
+          routinePeriod: period,
+          dosage: isPreset ? defaultDosage : m.dosage,
+        };
+      }),
     }));
   };
 
@@ -1078,11 +1109,55 @@ export const RxProtocolsView: React.FC = () => {
               </p>
             ) : (
               <div className="space-y-3">
-                {draft.medicines.map((med, idx) => (
+                {draft.medicines.map((med, idx) => {
+                  const activePeriod = classifyMedicinePeriod(med);
+                  return (
                   <div
                     key={idx}
                     className="p-3 rounded-xl border border-slate-200 bg-slate-50/50 space-y-2 text-xs"
                   >
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-1 border-b border-slate-200/70">
+                      <span className="text-[10.5px] font-semibold text-slate-600">
+                        Schedule (Day / Night)
+                      </span>
+                      <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-slate-200/70">
+                        <button
+                          type="button"
+                          onClick={() => changeMedicinePeriod(idx, 'day')}
+                          className={`px-2 py-0.5 rounded-md text-[11px] font-semibold flex items-center gap-1 cursor-pointer ${
+                            activePeriod === 'day'
+                              ? 'bg-white text-amber-700 shadow-2xs'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          <Sun className="w-3 h-3" />
+                          <span>Day</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => changeMedicinePeriod(idx, 'night')}
+                          className={`px-2 py-0.5 rounded-md text-[11px] font-semibold flex items-center gap-1 cursor-pointer ${
+                            activePeriod === 'night'
+                              ? 'bg-white text-indigo-700 shadow-2xs'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          <Moon className="w-3 h-3" />
+                          <span>Night</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => changeMedicinePeriod(idx, 'both')}
+                          className={`px-2 py-0.5 rounded-md text-[11px] font-semibold cursor-pointer ${
+                            activePeriod === 'both'
+                              ? 'bg-white text-[#0DA54F] shadow-2xs'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          Day &amp; Night
+                        </button>
+                      </div>
+                    </div>
                     <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
                       <div className="sm:col-span-5">
                         <input
@@ -1158,7 +1233,8 @@ export const RxProtocolsView: React.FC = () => {
                       />
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>

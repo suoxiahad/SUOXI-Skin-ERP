@@ -44,6 +44,9 @@ import {
   validatePersistentCsrfToken,
 } from './server/repositories/pgSecurityStoreRepo.ts';
 import { createPgClinicStoreRouter } from './server/routes/pgClinicStoreRoutes.ts';
+import { createPgAssistantEvaluationRouter } from './server/routes/pgAssistantEvaluationRoutes.ts';
+import { buildAssistantSummaryList } from './server/repositories/pgAssistantEvaluationsRepo.ts';
+import { computeEvaluationTotals } from './src/constants/assistantEvaluationCriteria.ts';
 import { createPgCoreRouter } from './server/routes/pgCoreRoutes.ts';
 import { createPgExtendedRouter } from './server/routes/pgExtendedRoutes.ts';
 import { createPgOpsRouter } from './server/routes/pgOpsRoutes.ts';
@@ -134,6 +137,7 @@ import type {
   AdvanceWalletTransaction,
   PatientAdvanceWalletSummary,
   PaymentMethod,
+  AssistantEvaluation,
 } from './src/types/index.ts';
 import { computeBundleSessionAllocations } from './server/services/advanceWalletService.ts';
 import { normalizeClinicalPresets } from './server/repositories/pgOpsSettingsRepo.ts';
@@ -4712,6 +4716,15 @@ app.use(
   })
 );
 
+// Doctor-to-Assistant Post-Treatment Evaluations PostgreSQL Router
+app.use(
+  createPgAssistantEvaluationRouter({
+    getCurrentUser: () => getRequestAuthUser() || currentUser,
+    checkIdempotency,
+    saveIdempotency,
+  })
+);
+
 // Phase 2/3/4 Extended PostgreSQL Router (Catalog, Calendar, Clinical Sessions, Portal, Notifications, Webhooks, Reports, Refunds)
 app.use(
   createPgExtendedRouter({
@@ -6672,6 +6685,7 @@ app.post('/api/v1/consultations', (req, res) => {
     clinicalDiagnosis: z.string().min(2),
     skinAnalysis: z
       .object({
+        performed: z.boolean().optional(),
         hydration: z.string(),
         pigmentation: z.string(),
         elasticity: z.string(),
@@ -6814,6 +6828,7 @@ app.post('/api/v1/prescriptions', (req, res) => {
     planNotes: z.string().optional(),
     skinAnalysis: z
       .object({
+        performed: z.boolean().optional(),
         hydration: z.string().optional(),
         pigmentation: z.string().optional(),
         elasticity: z.string().optional(),
@@ -6828,6 +6843,7 @@ app.post('/api/v1/prescriptions', (req, res) => {
         name: z.string(),
         genericName: z.string().optional(),
         form: z.enum(['Tablet', 'Capsule', 'Cream', 'Gel', 'Serum', 'Sunscreen', 'Facewash', 'Lotion']),
+        routinePeriod: z.enum(['day', 'night', 'both']).optional(),
         dosage: z.string(),
         duration: z.string(),
         instructions: z.string(),
@@ -12051,6 +12067,9 @@ app.get('/api/v1/users', (req, res) => {
       'consultations:read',
       'consultations:create',
       'call_center:read',
+      'evaluations:read',
+      'evaluations:create',
+      'evaluations:manage',
     ]);
   if (!canLookupStaffDropdown) {
     return sendError(res, 403, 'FORBIDDEN', 'Missing permission to list staff directory');
@@ -13767,6 +13786,406 @@ app.get('/api/v1/advance-wallet/transactions', (req, res) => {
   }
   list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
   return sendSuccess(res, list);
+});
+
+// -------------------------------------------------------------
+// Endpoints: Assistant Evaluations (Preview / Prototype Store)
+// -------------------------------------------------------------
+const ASSISTANT_EVAL_STORAGE_FILE = path.resolve(process.cwd(), 'storage', 'assistant_evaluations.json');
+
+const initialAssistantEvaluations: AssistantEvaluation[] = [
+  {
+    id: 'ev-seed-1',
+    evaluationCode: 'AEV-2026-1001',
+    branchId: 'br-shantinagar',
+    branchName: 'Shantinagar',
+    doctorId: 'usr-101',
+    doctorName: 'Dr. Nusrat Jahan',
+    doctorNameBn: 'ডাঃ নুসরাত জাহান',
+    assistantId: 'usr-105',
+    assistantName: 'Rina Begum',
+    assistantNameBn: 'রিনা বেগম',
+    assistantDesignation: 'Lead Aesthetic & Laser Therapist',
+    patientId: 'pt-1',
+    patientCode: 'SX-2026-0841',
+    patientName: 'Taslima Akter',
+    consultationId: 'cons-1',
+    treatmentName: 'HydraFacial MD with GlySal Peel',
+    evaluationDate: '2026-12-12',
+    scores: {
+      punctuality_preparation: 5,
+      hygiene_uniform: 5,
+      behavior_doctor: 9,
+      behavior_patient: 10,
+      following_instructions: 9,
+      procedure_assistance: 10,
+      equipment_preparation: 5,
+      sterilization_infection_control: 10,
+      speed_accuracy: 5,
+      responsibility_focus: 5,
+      patient_safety_privacy: 5,
+      teamwork_colleagues: 5,
+      willingness_to_learn: 5,
+      room_organization: 5,
+      problem_solving: 4,
+    },
+    totalObtained: 97,
+    applicableMax: 100,
+    percentageScore: 97.0,
+    comments: 'রোগীর সাথে ব্যবহার অত্যন্ত প্রশংসনীয় ছিল। যন্ত্রপাতি ও ট্রে সময়মতো প্রস্তুত ছিল।',
+    hasCriticalIncident: false,
+    incidentEscalatedToAdmin: false,
+    createdAt: '2026-12-12T12:15:00Z',
+    updatedAt: '2026-12-12T12:15:00Z',
+  },
+  {
+    id: 'ev-seed-2',
+    evaluationCode: 'AEV-2026-1002',
+    branchId: 'br-shantinagar',
+    branchName: 'Shantinagar',
+    doctorId: 'usr-101',
+    doctorName: 'Dr. Nusrat Jahan',
+    doctorNameBn: 'ডাঃ নুসরাত জাহান',
+    assistantId: 'usr-105',
+    assistantName: 'Rina Begum',
+    assistantNameBn: 'রিনা বেগম',
+    assistantDesignation: 'Lead Aesthetic & Laser Therapist',
+    patientId: 'pat-1',
+    patientCode: 'SKC-000088',
+    patientName: 'Sumaiya Rahman',
+    treatmentName: 'Q-Switched Nd:YAG Laser Toning',
+    evaluationDate: '2026-12-13',
+    scores: {
+      punctuality_preparation: 4,
+      hygiene_uniform: 5,
+      behavior_doctor: 9,
+      behavior_patient: 9,
+      following_instructions: 9,
+      procedure_assistance: 9,
+      equipment_preparation: 4,
+      sterilization_infection_control: 9,
+      speed_accuracy: 4,
+      responsibility_focus: 5,
+      patient_safety_privacy: 5,
+      teamwork_colleagues: 5,
+      willingness_to_learn: 5,
+      room_organization: 4,
+      problem_solving: 5,
+    },
+    totalObtained: 91,
+    applicableMax: 100,
+    percentageScore: 91.0,
+    comments: 'প্রসিডিউরে চমৎকার ও দ্রুত সহযোগিতা করেছে।',
+    hasCriticalIncident: false,
+    incidentEscalatedToAdmin: false,
+    createdAt: '2026-12-13T16:30:00Z',
+    updatedAt: '2026-12-13T16:30:00Z',
+  },
+  {
+    id: 'ev-seed-3',
+    evaluationCode: 'AEV-2026-1003',
+    branchId: 'br-gulshan',
+    branchName: 'Gulshan Aesthetic Lounge',
+    doctorId: 'usr-102',
+    doctorName: 'Dr. Farhana Khan',
+    doctorNameBn: 'ডাঃ ফারহানা খান',
+    assistantId: 'usr-110',
+    assistantName: 'Nasreen Sultana',
+    assistantNameBn: 'নাসরিন সুলতানা',
+    assistantDesignation: 'Senior Skin & Laser Therapist',
+    patientId: 'pt-2',
+    patientCode: 'SX-2026-0842',
+    patientName: 'Md. Farhan Chowdhury',
+    treatmentName: 'Carbon Laser Peel (Hollywood Peel)',
+    evaluationDate: '2026-12-14',
+    scores: {
+      punctuality_preparation: 4,
+      hygiene_uniform: 5,
+      behavior_doctor: 8,
+      behavior_patient: 9,
+      following_instructions: 8,
+      procedure_assistance: 8,
+      equipment_preparation: 4,
+      sterilization_infection_control: 6,
+      speed_accuracy: 4,
+      responsibility_focus: 4,
+      patient_safety_privacy: 5,
+      teamwork_colleagues: 4,
+      willingness_to_learn: 5,
+      room_organization: 4,
+      problem_solving: 4,
+    },
+    totalObtained: 82,
+    applicableMax: 100,
+    percentageScore: 82.0,
+    comments: 'জীবাণুমুক্তকরণ (Sterilization) প্রোটোকল আরও সতর্কভাবে মানতে হবে।',
+    hasCriticalIncident: true,
+    incidentCategory: 'hygiene_breach',
+    incidentSeverity: 'moderate',
+    criticalIncidentReport: 'ট্রিটমেন্ট শুরুর আগে লেজার গগলস স্যানিটাইজ করতে দেরি হয়েছিল; সাথে সাথে স্যানিটাইজ করানো হয়েছে।',
+    incidentEscalatedToAdmin: true,
+    incidentStatus: 'open',
+    createdAt: '2026-12-14T15:40:00Z',
+    updatedAt: '2026-12-14T15:40:00Z',
+  },
+];
+
+function loadAssistantEvaluationsFromDisk(): AssistantEvaluation[] {
+  try {
+    if (fs.existsSync(ASSISTANT_EVAL_STORAGE_FILE)) {
+      const raw = fs.readFileSync(ASSISTANT_EVAL_STORAGE_FILE, 'utf-8');
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch (err) {
+    console.error('Failed to read assistant evaluations file:', err);
+  }
+  return [...initialAssistantEvaluations];
+}
+
+const assistantEvaluations: AssistantEvaluation[] = loadAssistantEvaluationsFromDisk();
+
+function saveAssistantEvaluationsToDisk(): void {
+  try {
+    const dir = path.dirname(ASSISTANT_EVAL_STORAGE_FILE);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(ASSISTANT_EVAL_STORAGE_FILE, JSON.stringify(assistantEvaluations, null, 2), 'utf-8');
+  } catch (err) {
+    console.error('Failed to write assistant evaluations file:', err);
+  }
+}
+
+app.get('/api/v1/assistant-evaluations', (req, res) => {
+  const actor = checkPreviewPermission(
+    res,
+    ['evaluations:read', 'evaluations:create', 'evaluations:manage', 'evaluations:own', 'evaluations:*'],
+    'Missing evaluation view permission'
+  );
+  if (!actor) return;
+
+  const granted = getActorPermissions(actor);
+  const hasFullRead =
+    hasPermissionCode(granted, 'evaluations:read') ||
+    hasPermissionCode(granted, 'evaluations:manage') ||
+    hasPermissionCode(granted, 'evaluations:*');
+  const hasCreateOnly = hasPermissionCode(granted, 'evaluations:create');
+  const canSeeAll = hasFullRead || hasCreateOnly;
+
+  const { branchId, assistantId, doctorId, patientId, fromDate, toDate, onlyCritical, search } =
+    req.query as Record<string, string>;
+
+  let list = [...assistantEvaluations];
+  if (!canSeeAll) {
+    list = list.filter((e) => e.assistantId === actor.id);
+  } else {
+    if (branchId && branchId !== 'all') list = list.filter((e) => e.branchId === branchId);
+    if (assistantId) list = list.filter((e) => e.assistantId === assistantId);
+    if (doctorId) list = list.filter((e) => e.doctorId === doctorId);
+    if (patientId) list = list.filter((e) => e.patientId === patientId);
+  }
+
+  if (fromDate) list = list.filter((e) => e.evaluationDate >= fromDate);
+  if (toDate) list = list.filter((e) => e.evaluationDate <= toDate);
+  if (onlyCritical === 'true') list = list.filter((e) => e.hasCriticalIncident);
+  if (search && search.trim()) {
+    const q = search.trim().toLowerCase();
+    list = list.filter(
+      (e) =>
+        e.assistantName.toLowerCase().includes(q) ||
+        e.doctorName.toLowerCase().includes(q) ||
+        e.patientName.toLowerCase().includes(q) ||
+        (e.patientCode || '').toLowerCase().includes(q) ||
+        e.evaluationCode.toLowerCase().includes(q) ||
+        (e.treatmentName || '').toLowerCase().includes(q)
+    );
+  }
+
+  list.sort((a, b) => (b.evaluationDate + b.createdAt).localeCompare(a.evaluationDate + a.createdAt));
+
+  const out = list.map((e) => {
+    const ageMs = Date.now() - new Date(e.createdAt).getTime();
+    const withLock = { ...e, isLocked: ageMs > 24 * 60 * 60 * 1000 };
+    if (canSeeAll) return withLock;
+    return {
+      ...withLock,
+      doctorId: 'confidential',
+      doctorName: 'মূল্যায়নকারী চিকিৎসক (Confidential)',
+      doctorNameBn: 'মূল্যায়নকারী চিকিৎসক',
+    };
+  });
+
+  return sendSuccess(res, out, { total: out.length });
+});
+
+app.get('/api/v1/assistant-evaluations/summary', (req, res) => {
+  const actor = checkPreviewPermission(
+    res,
+    ['evaluations:read', 'evaluations:manage', 'evaluations:own', 'evaluations:*'],
+    'Missing evaluation summary permission'
+  );
+  if (!actor) return;
+
+  const granted = getActorPermissions(actor);
+  const hasFullRead =
+    hasPermissionCode(granted, 'evaluations:read') ||
+    hasPermissionCode(granted, 'evaluations:manage') ||
+    hasPermissionCode(granted, 'evaluations:*');
+
+  const { branchId, assistantId, fromDate, toDate } = req.query as Record<string, string>;
+  let list = [...assistantEvaluations];
+  if (!hasFullRead) {
+    list = list.filter((e) => e.assistantId === actor.id);
+  } else {
+    if (branchId && branchId !== 'all') list = list.filter((e) => e.branchId === branchId);
+    if (assistantId) list = list.filter((e) => e.assistantId === assistantId);
+  }
+  if (fromDate) list = list.filter((e) => e.evaluationDate >= fromDate);
+  if (toDate) list = list.filter((e) => e.evaluationDate <= toDate);
+
+  const summaries = buildAssistantSummaryList(list);
+  return sendSuccess(res, summaries, { total: summaries.length });
+});
+
+app.post('/api/v1/assistant-evaluations', checkIdempotency, (req, res) => {
+  const actor = checkPreviewPermission(
+    res,
+    ['evaluations:create', 'evaluations:manage', 'evaluations:*'],
+    'Missing evaluations:create permission'
+  );
+  if (!actor) return;
+
+  const schema = z.object({
+    branchId: z.string().optional(),
+    assistantId: z.string().min(1),
+    assistantName: z.string().min(1),
+    assistantNameBn: z.string().optional(),
+    assistantDesignation: z.string().optional(),
+    patientId: z.string().min(1),
+    patientCode: z.string().optional(),
+    patientName: z.string().min(1),
+    consultationId: z.string().optional(),
+    packageDeductionId: z.string().optional(),
+    treatmentName: z.string().optional(),
+    evaluationDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    scores: z.record(z.string(), z.number().min(0).max(10).nullable()),
+    comments: z.string().max(2000).optional(),
+    hasCriticalIncident: z.boolean().default(false),
+    incidentCategory: z
+      .enum(['hygiene_breach', 'patient_safety', 'equipment_error', 'professional_conduct', 'other'])
+      .optional(),
+    incidentSeverity: z.enum(['moderate', 'high', 'critical']).optional(),
+    criticalIncidentReport: z.string().max(3000).optional(),
+    incidentEscalatedToAdmin: z.boolean().optional().default(true),
+  });
+
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return sendError(res, 400, 'VALIDATION_ERROR', 'Invalid assistant evaluation payload', parsed.error.format());
+  }
+
+  const d = parsed.data;
+  if (d.hasCriticalIncident && !(d.criticalIncidentReport || '').trim()) {
+    return sendError(res, 400, 'VALIDATION_ERROR', 'গুরুতর ঘটনা রিপোর্টের বিবরণ লিখুন');
+  }
+
+  const branch = resolvePrototypeBranch(d.branchId || actor.branchId);
+  const totals = computeEvaluationTotals(d.scores);
+  const now = new Date().toISOString();
+  const created: AssistantEvaluation = {
+    id: `ev-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    evaluationCode: `AEV-2026-${String(1001 + assistantEvaluations.length).padStart(4, '0')}`,
+    branchId: branch.id,
+    branchName: branch.name,
+    doctorId: actor.id,
+    doctorName: actor.name,
+    doctorNameBn: actor.nameBn,
+    assistantId: d.assistantId,
+    assistantName: d.assistantName,
+    assistantNameBn: d.assistantNameBn,
+    assistantDesignation: d.assistantDesignation,
+    patientId: d.patientId,
+    patientCode: d.patientCode,
+    patientName: d.patientName,
+    consultationId: d.consultationId,
+    packageDeductionId: d.packageDeductionId,
+    treatmentName: d.treatmentName,
+    evaluationDate: d.evaluationDate,
+    scores: d.scores,
+    totalObtained: totals.totalObtained,
+    applicableMax: totals.applicableMax,
+    percentageScore: totals.percentageScore,
+    comments: d.comments?.trim() || undefined,
+    hasCriticalIncident: d.hasCriticalIncident,
+    incidentCategory: d.hasCriticalIncident ? d.incidentCategory || 'other' : undefined,
+    incidentSeverity: d.hasCriticalIncident ? d.incidentSeverity || 'high' : undefined,
+    criticalIncidentReport: d.hasCriticalIncident ? d.criticalIncidentReport?.trim() : undefined,
+    incidentEscalatedToAdmin: Boolean(d.hasCriticalIncident && d.incidentEscalatedToAdmin),
+    incidentStatus: d.hasCriticalIncident ? 'open' : undefined,
+    isLocked: false,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  assistantEvaluations.unshift(created);
+  saveAssistantEvaluationsToDisk();
+
+  logAuditEvent(
+    d.hasCriticalIncident ? 'ASSISTANT_EVALUATION_CRITICAL_INCIDENT' : 'ASSISTANT_EVALUATION_CREATED',
+    'assistant_evaluation',
+    created.id,
+    `Evaluated ${created.assistantName} (${created.totalObtained}/${created.applicableMax} · ${created.percentageScore}%) for ${created.patientName}`,
+    created.branchId
+  );
+
+  const responsePayload = {
+    data: created,
+    meta: { requestId: crypto.randomUUID(), timestamp: now },
+  };
+  saveIdempotency(req.headers['idempotency-key'] as string | undefined, 201, responsePayload);
+  return sendSuccess(res, created, {}, 201);
+});
+
+app.post('/api/v1/assistant-evaluations/:id/resolve-incident', (req, res) => {
+  const actor = checkPreviewPermission(
+    res,
+    ['evaluations:manage', 'evaluations:*'],
+    'Missing evaluations:manage permission'
+  );
+  if (!actor) return;
+
+  const schema = z.object({
+    status: z.enum(['acknowledged', 'resolved']),
+    resolutionNote: z.string().max(2000).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return sendError(res, 400, 'VALIDATION_ERROR', 'Invalid resolution payload', parsed.error.format());
+  }
+
+  const target = assistantEvaluations.find((e) => e.id === req.params.id);
+  if (!target) {
+    return sendError(res, 404, 'NOT_FOUND', 'Evaluation not found');
+  }
+
+  const now = new Date().toISOString();
+  target.incidentStatus = parsed.data.status;
+  if (parsed.data.resolutionNote?.trim()) {
+    target.incidentResolutionNote = parsed.data.resolutionNote.trim();
+  }
+  target.incidentResolvedByName = actor.name;
+  target.incidentResolvedAt = now;
+  target.updatedAt = now;
+  saveAssistantEvaluationsToDisk();
+
+  logAuditEvent(
+    'ASSISTANT_INCIDENT_UPDATED',
+    'assistant_evaluation',
+    target.id,
+    `Marked incident ${target.evaluationCode} as ${parsed.data.status}`,
+    target.branchId
+  );
+
+  return sendSuccess(res, target);
 });
 
 // Central API Error Handler

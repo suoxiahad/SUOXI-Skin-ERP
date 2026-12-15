@@ -48,6 +48,7 @@ export const ROLE_DEFAULT_PERMISSIONS: Record<string, string[]> = {
     'files:*',
     'portal_accounts:*',
     'store:*',
+    'evaluations:*',
   ],
   doctor: [
     'patients:read',
@@ -65,6 +66,8 @@ export const ROLE_DEFAULT_PERMISSIONS: Record<string, string[]> = {
     'reports:read',
     'store:read',
     'store:request',
+    'evaluations:read',
+    'evaluations:create',
   ],
   receptionist: [
     'patients:read',
@@ -93,6 +96,7 @@ export const ROLE_DEFAULT_PERMISSIONS: Record<string, string[]> = {
     'files:upload',
     'store:read',
     'store:request',
+    'evaluations:own',
   ],
   cashier: [
     'patients:read',

@@ -38,6 +38,7 @@ export const CLIENT_ROLE_DEFAULT_PERMISSIONS: Record<string, string[]> = {
     'files:*',
     'portal_accounts:*',
     'store:*',
+    'evaluations:*',
   ],
   doctor: [
     'patients:read',
@@ -55,6 +56,8 @@ export const CLIENT_ROLE_DEFAULT_PERMISSIONS: Record<string, string[]> = {
     'reports:read',
     'store:read',
     'store:request',
+    'evaluations:read',
+    'evaluations:create',
   ],
   receptionist: [
     'patients:read',
@@ -83,6 +86,7 @@ export const CLIENT_ROLE_DEFAULT_PERMISSIONS: Record<string, string[]> = {
     'files:upload',
     'store:read',
     'store:request',
+    'evaluations:own',
   ],
   cashier: [
     'patients:read',
@@ -232,6 +236,7 @@ export function getDefaultHomePathForUser(user: User | null | undefined): string
     { view: 'prescription-list', path: '/consultation/prescriptions' },
     { view: 'medical-documents', path: '/consultation/documents' },
     { view: 'rx-protocols', path: '/consultation/protocols' },
+    { view: 'assistant-evaluations', path: '/consultation/assistant-evaluations' },
     { view: 'billing-counter', path: '/billing/counter' },
     { view: 'billing-invoices', path: '/billing/invoices' },
     { view: 'billing-closing', path: '/billing/closing' },
@@ -405,5 +410,17 @@ export function canUpdateStaffUser(user: User | null | undefined): boolean {
 
 export function canManageUserRoles(user: User | null | undefined): boolean {
   return hasAnyPermission(user, ['users:roles', 'users:*']);
+}
+
+export function canCreateAssistantEvaluation(user: User | null | undefined): boolean {
+  return hasAnyPermission(user, ['evaluations:create', 'evaluations:manage', 'evaluations:*']);
+}
+
+export function canManageAssistantEvaluations(user: User | null | undefined): boolean {
+  return hasAnyPermission(user, ['evaluations:manage', 'evaluations:*']);
+}
+
+export function canViewAllAssistantEvaluations(user: User | null | undefined): boolean {
+  return hasAnyPermission(user, ['evaluations:read', 'evaluations:create', 'evaluations:manage', 'evaluations:*']);
 }
 

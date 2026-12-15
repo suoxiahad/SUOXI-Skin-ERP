@@ -13,6 +13,7 @@ interface LiveRxPreviewProps {
   pastHistory?: string;
   operationHistory?: string;
   investigations: string;
+  showSkinAnalysis: boolean;
   hydration?: string;
   pigmentation?: string;
   fitzpatrickType: string;
@@ -44,9 +45,9 @@ export const LiveRxPreview: React.FC<LiveRxPreviewProps> = ({
   pastHistory,
   operationHistory,
   investigations,
+  showSkinAnalysis,
   hydration,
   pigmentation,
-  skinType,
   recommendedProcedures,
   medicines,
   adviceList,
@@ -75,8 +76,9 @@ export const LiveRxPreview: React.FC<LiveRxPreviewProps> = ({
     patientPhone: patient?.phone,
     patientAddress: patient?.address || patient?.city,
     dateStr: finalizedPrescription?.createdAt || todayStr,
-    hydrationLevel: hydration?.trim() || 'Normal-Hydrated',
-    pigmentationLevel: pigmentation?.trim() || `${skinType ? skinType.charAt(0).toUpperCase() + skinType.slice(1) : 'Assessed'}`,
+    showSkinAnalysis,
+    hydrationLevel: hydration?.trim() || '',
+    pigmentationLevel: pigmentation?.trim() || '',
     chiefComplaints,
     pastHistory,
     operationHistory,

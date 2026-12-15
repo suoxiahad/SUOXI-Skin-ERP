@@ -19,6 +19,7 @@ import { ConsultationView } from '../apps/web/src/components/consultations/Consu
 import { PrescriptionEditor } from '../apps/web/src/components/prescriptions/PrescriptionEditor.js';
 import { DoctorConsultationView } from './components/modules/doctor/DoctorConsultationView.tsx';
 import { RxProtocolsView } from './components/modules/doctor/RxProtocolsView.tsx';
+import { AssistantEvaluationsView } from './components/modules/doctor/AssistantEvaluationsView.tsx';
 import { PrescriptionListView } from './components/modules/consultation/PrescriptionListView.tsx';
 import { MedicalDocumentsView } from './components/modules/consultation/MedicalDocumentsView.tsx';
 import { PrescriptionPrintView } from './components/modules/doctor/PrescriptionPrintView.tsx';
@@ -164,6 +165,8 @@ const AppContent: React.FC = () => {
         return <MedicalDocumentsView />;
       case 'rx-protocols':
         return <RxProtocolsView />;
+      case 'assistant-evaluations':
+        return <AssistantEvaluationsView />;
       case 'reception-checkin':
       case 'reception':
         return <ReceptionCheckInView />;
