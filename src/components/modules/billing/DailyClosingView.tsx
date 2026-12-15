@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 import { useApp } from '../../../context/AppContext.tsx';
 import { api } from '../../../api/client.ts';
-import type { ClinicExpense, DailyClosingReport, Invoice, InvoiceRefund } from '../../../types/index.ts';
+import type { AdvanceWalletTransaction, ClinicExpense, DailyClosingReport, Invoice, InvoiceRefund } from '../../../types/index.ts';
 import { formatBDT, formatDateDhaka, getDhakaDateOffsetISO } from '../../../utils/format.ts';
 import { TableSkeleton } from '../../common/Skeleton.tsx';
 
@@ -31,6 +31,7 @@ export const DailyClosingView: React.FC = () => {
 
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [refunds, setRefunds] = useState<InvoiceRefund[]>([]);
+  const [advanceTransactions, setAdvanceTransactions] = useState<AdvanceWalletTransaction[]>([]);
   const [expenses, setExpenses] = useState<ClinicExpense[]>([]);
   const [closingHistory, setClosingHistory] = useState<DailyClosingReport[]>([]);
   const [isLoading, setIsLoading] = useState(true);
@@ -54,14 +55,16 @@ export const DailyClosingView: React.FC = () => {
   const loadData = async () => {
     setIsLoading(true);
     try {
-      const [invList, refList, expList, clsList] = await Promise.all([
+      const [invList, refList, advList, expList, clsList] = await Promise.all([
         api.invoices.list().catch(() => [] as Invoice[]),
         api.invoices.listRefunds().catch(() => [] as InvoiceRefund[]),
+        api.advanceWallet.listTransactions({ branchId: selectedBranchId }).catch(() => [] as AdvanceWalletTransaction[]),
         api.expenses.list({ branchId: selectedBranchId }).catch(() => [] as ClinicExpense[]),
         api.dailyClosings.list(selectedBranchId).catch(() => [] as DailyClosingReport[]),
       ]);
       setInvoices(invList);
       setRefunds(refList);
+      setAdvanceTransactions(advList);
       setExpenses(expList);
       setClosingHistory(clsList);
     } finally {
@@ -85,6 +88,8 @@ export const DailyClosingView: React.FC = () => {
     let bkashIn = 0;
     let nagadIn = 0;
     let bankIn = 0;
+    let advanceDepositTotal = 0;
+    let walletRedeemedTotal = 0;
     const processedInvoiceIds = new Set<string>();
 
     validBranchInvoices.forEach((inv) => {
@@ -96,12 +101,32 @@ export const DailyClosingView: React.FC = () => {
         const paidDay = (p.paidAt || inv.createdAt || '').slice(0, 10);
         if (paidDay !== closingDate) return;
         processedInvoiceIds.add(inv.id);
-        if (p.method === 'cash') cashIn += Number(p.amountBDT || 0);
-        else if (p.method === 'card') cardIn += Number(p.amountBDT || 0);
-        else if (p.method === 'bkash') bkashIn += Number(p.amountBDT || 0);
-        else if (p.method === 'nagad') nagadIn += Number(p.amountBDT || 0);
-        else if (p.method === 'bank_transfer') bankIn += Number(p.amountBDT || 0);
+        const amt = Number(p.amountBDT || 0);
+        if (p.method === 'wallet') {
+          walletRedeemedTotal += amt;
+          return;
+        }
+        if (p.method === 'cash') cashIn += amt;
+        else if (p.method === 'card') cardIn += amt;
+        else if (p.method === 'bkash') bkashIn += amt;
+        else if (p.method === 'nagad') nagadIn += amt;
+        else if (p.method === 'bank_transfer') bankIn += amt;
       });
+    });
+
+    // Include Prepaid Advance Wallet Deposits collected on closingDate into respective channel drawers
+    advanceTransactions.forEach((tx) => {
+      if (selectedBranchId && selectedBranchId !== 'all' && tx.branchId !== selectedBranchId) return;
+      if ((tx.createdAt || '').slice(0, 10) !== closingDate) return;
+      const amt = Number(tx.amountBDT || 0);
+      if (tx.type === 'deposit') {
+        advanceDepositTotal += amt;
+        if (tx.method === 'cash') cashIn += amt;
+        else if (tx.method === 'card') cardIn += amt;
+        else if (tx.method === 'bkash') bkashIn += amt;
+        else if (tx.method === 'nagad') nagadIn += amt;
+        else if (tx.method === 'bank_transfer') bankIn += amt;
+      }
     });
 
     // Deduct completed/approved refunds on closingDate
@@ -142,10 +167,12 @@ export const DailyClosingView: React.FC = () => {
       systemBkash: bkashIn,
       systemNagad: nagadIn,
       systemBank: bankIn,
+      advanceDepositTotal,
+      walletRedeemedTotal,
       totalRefunds,
       totalCollected,
     };
-  }, [invoices, refunds, expenses, closingDate, selectedBranchId, openingCashBDT]);
+  }, [invoices, refunds, advanceTransactions, expenses, closingDate, selectedBranchId, openingCashBDT]);
 
   const existingSubmissionForDate = useMemo(
     () => closingHistory.find((c) => c.closingDate === closingDate && c.branchId === selectedBranchId),
@@ -279,8 +306,14 @@ export const DailyClosingView: React.FC = () => {
             </div>
           </div>
           <p className="text-2xl font-mono font-black text-slate-900 mt-2.5">{formatBDT(summary.totalCollected)}</p>
-          <div className="mt-2 pt-2 border-t border-slate-100 flex items-center justify-between text-[11px] text-slate-500">
+          <div className="mt-2 pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-1 text-[11px] text-slate-500">
             <span>{summary.invoicesCount} Active Invoices</span>
+            {summary.advanceDepositTotal > 0 && (
+              <span className="text-[#0DA54F] font-semibold">+{formatBDT(summary.advanceDepositTotal)} Adv</span>
+            )}
+            {summary.walletRedeemedTotal > 0 && (
+              <span className="text-slate-600 font-medium">Wallet Used: {formatBDT(summary.walletRedeemedTotal)}</span>
+            )}
             {summary.totalRefunds > 0 && <span className="text-purple-700 font-semibold">-{formatBDT(summary.totalRefunds)} Refunded</span>}
           </div>
         </div>

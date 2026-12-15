@@ -48,6 +48,7 @@ export const InvoiceList: React.FC = () => {
 
   // Modals
   const [paymentInvoice, setPaymentInvoice] = useState<Invoice | null>(null);
+  const [paymentWalletBalance, setPaymentWalletBalance] = useState<number>(0);
   const [payAmount, setPayAmount] = useState<number>(0);
   const [payMethod, setPayMethod] = useState<PaymentMethod>('bkash');
   const [payRef, setPayRef] = useState('');
@@ -93,7 +94,15 @@ export const InvoiceList: React.FC = () => {
   const openPaymentModal = (inv: Invoice) => {
     setPaymentInvoice(inv);
     setPayAmount(inv.dueAmountBDT);
+    setPayMethod('bkash');
     setPayRef('');
+    setPaymentWalletBalance(0);
+    if (inv.patientId) {
+      api.advanceWallet
+        .getByPatient(inv.patientId)
+        .then((w) => setPaymentWalletBalance(Number(w?.balanceBDT || 0)))
+        .catch(() => setPaymentWalletBalance(0));
+    }
   };
 
   const getPaymentRefundedAmount = (paymentId: string): number => {
@@ -180,6 +189,15 @@ export const InvoiceList: React.FC = () => {
         type: 'error',
         title: 'Amount Exceeds Due',
         description: `Payment of ${formatBDT(payAmount)} exceeds remaining due of ${formatBDT(paymentInvoice.dueAmountBDT)}`,
+      });
+      return;
+    }
+
+    if (payMethod === 'wallet' && payAmount > paymentWalletBalance + 0.01) {
+      addToast({
+        type: 'error',
+        title: 'Insufficient Advance Wallet Balance',
+        description: `Available Advance Balance is ${formatBDT(paymentWalletBalance)}.`,
       });
       return;
     }
@@ -285,7 +303,9 @@ export const InvoiceList: React.FC = () => {
       return (
         inv.invoiceNumber.toLowerCase().includes(q) ||
         inv.patientName.toLowerCase().includes(q) ||
-        (inv.branchName && inv.branchName.toLowerCase().includes(q))
+        (inv.branchName && inv.branchName.toLowerCase().includes(q)) ||
+        (inv.staffEmployeeId && inv.staffEmployeeId.toLowerCase().includes(q)) ||
+        (inv.staffEmployeeName && inv.staffEmployeeName.toLowerCase().includes(q))
       );
     });
   }, [dateFilteredInvoices, searchQuery]);
@@ -626,7 +646,14 @@ export const InvoiceList: React.FC = () => {
                       </td>
 
                       <td className="py-2.5 px-4 font-semibold text-slate-800">
-                        {inv.patientName}
+                        <span>{inv.patientName}</span>
+                        {inv.discountCategory && inv.discountCategory !== 'general' && (
+                          <span className="block text-[10px] font-medium text-emerald-700 mt-0.5 font-mono">
+                            {inv.discountCategory === 'staff_own' ? 'Staff Own' : 'Staff Refer'}
+                            {inv.staffEmployeeId ? ` · ${inv.staffEmployeeId}` : ''}
+                            {inv.staffEmployeeName ? ` (${inv.staffEmployeeName})` : ''}
+                          </span>
+                        )}
                       </td>
 
                       <td className="py-2.5 px-4 text-slate-600 truncate max-w-[120px]">
@@ -753,6 +780,10 @@ export const InvoiceList: React.FC = () => {
                   <span>Current Outstanding Due:</span>
                   <span>{formatBDT(paymentInvoice.dueAmountBDT)}</span>
                 </div>
+                <div className="flex justify-between text-emerald-700 font-semibold pt-0.5">
+                  <span>Available Advance Wallet:</span>
+                  <span className="font-mono">{formatBDT(paymentWalletBalance)}</span>
+                </div>
               </div>
 
               <div>
@@ -761,7 +792,7 @@ export const InvoiceList: React.FC = () => {
                 </label>
                 <input
                   type="number"
-                  step="100"
+                  step="any"
                   min="1"
                   max={paymentInvoice.dueAmountBDT}
                   required
@@ -778,7 +809,13 @@ export const InvoiceList: React.FC = () => {
                 <label className="block text-xs font-bold text-slate-700 mb-1">Payment Method</label>
                 <select
                   value={payMethod}
-                  onChange={(e) => setPayMethod(e.target.value as PaymentMethod)}
+                  onChange={(e) => {
+                    const next = e.target.value as PaymentMethod;
+                    setPayMethod(next);
+                    if (next === 'wallet' && paymentWalletBalance > 0) {
+                      setPayAmount(Math.min(paymentInvoice.dueAmountBDT, paymentWalletBalance));
+                    }
+                  }}
                   className="w-full text-xs rounded-lg border border-slate-300 p-2 bg-white font-medium"
                 >
                   <option value="bkash">bKash Merchant Payment</option>
@@ -786,6 +823,9 @@ export const InvoiceList: React.FC = () => {
                   <option value="card">Credit / Debit Card (POS)</option>
                   <option value="cash">Cash (Dhaka Center Drawer)</option>
                   <option value="bank_transfer">Bank Transfer (EFT)</option>
+                  <option value="wallet" disabled={paymentWalletBalance <= 0}>
+                    Advance Wallet (Avail: {formatBDT(paymentWalletBalance)})
+                  </option>
                 </select>
               </div>
 

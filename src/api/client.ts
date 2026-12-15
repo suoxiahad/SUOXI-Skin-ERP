@@ -19,6 +19,8 @@ import type {
   InvoiceRefund,
   DailyClosingReport,
   PaymentRecord,
+  AdvanceWalletTransaction,
+  PatientAdvanceWalletSummary,
   ClinicExpense,
   ClinicExpenseCategory,
   PaymentMethod,
@@ -53,6 +55,9 @@ import type {
   ActiveSessionRecord,
   RxProtocol,
   ClinicalDeskPresets,
+  StaffDirectoryEmployee,
+  StaffDiscountCategory,
+  StaffDiscountVerifyResult,
   StoreItem,
   StoreItemCategory,
   StoreItemUnit,
@@ -844,7 +849,7 @@ export const api = {
       packageId: string,
       data: {
         amountBDT: number;
-        method: 'cash' | 'card' | 'bkash' | 'nagad' | 'bank_transfer';
+        method: 'cash' | 'card' | 'bkash' | 'nagad' | 'bank_transfer' | 'wallet';
         transactionRef?: string;
       }
     ): Promise<{ package: TreatmentPackage; invoice: Invoice; payment: PaymentRecord }> => {
@@ -857,6 +862,46 @@ export const api = {
         }
       );
       return res.data;
+    },
+  },
+
+  advanceWallet: {
+    getByPatient: async (patientId: string): Promise<PatientAdvanceWalletSummary> => {
+      const res = await request<PatientAdvanceWalletSummary>(
+        `/api/v1/patients/${encodeURIComponent(patientId)}/advance-wallet`
+      );
+      return res.data;
+    },
+    deposit: async (
+      patientId: string,
+      data: {
+        amountBDT: number;
+        method: 'cash' | 'card' | 'bkash' | 'nagad' | 'bank_transfer';
+        branchId?: string;
+        transactionRef?: string;
+        notes?: string;
+      }
+    ): Promise<{ wallet: PatientAdvanceWalletSummary; transaction: AdvanceWalletTransaction }> => {
+      const res = await request<{ wallet: PatientAdvanceWalletSummary; transaction: AdvanceWalletTransaction }>(
+        `/api/v1/patients/${encodeURIComponent(patientId)}/advance-wallet/deposit`,
+        {
+          method: 'POST',
+          idempotent: true,
+          body: JSON.stringify(data),
+        }
+      );
+      return res.data;
+    },
+    listTransactions: async (params?: {
+      branchId?: string;
+      patientId?: string;
+    }): Promise<AdvanceWalletTransaction[]> => {
+      const query = new URLSearchParams();
+      if (params?.branchId && params.branchId !== 'all') query.set('branchId', params.branchId);
+      if (params?.patientId) query.set('patientId', params.patientId);
+      const url = `/api/v1/advance-wallet/transactions${query.toString() ? `?${query.toString()}` : ''}`;
+      const res = await request<AdvanceWalletTransaction[]>(url);
+      return res.data || [];
     },
   },
 
@@ -879,9 +924,21 @@ export const api = {
         discountBDT?: number;
         itemType?: 'procedure' | 'package' | 'product';
         inventoryItemId?: string;
+        totalSessions?: number;
+        category?: string;
       }>;
       discountBDT?: number;
       vatPercent?: number;
+      discountCategory?: StaffDiscountCategory;
+      staffEmployeeId?: string;
+      discountApprovalToken?: string;
+      initialPayments?: Array<{
+        amountBDT: number;
+        method: PaymentMethod;
+        transactionRef?: string;
+      }>;
+      enforceZeroDue?: boolean;
+      createBundleSessions?: boolean;
     }): Promise<Invoice> => {
       const res = await request<Invoice>('/api/v1/invoices', {
         method: 'POST',
@@ -890,11 +947,92 @@ export const api = {
       });
       return res.data;
     },
+    listDiscountApprovers: async (branchId?: string): Promise<
+      Array<{
+        id: string;
+        name: string;
+        role: string;
+        branchId: string;
+        branchName: string;
+        maskedPhone: string;
+        hasPhone: boolean;
+      }>
+    > => {
+      const url = branchId
+        ? `/api/v1/billing/discount-approvers?branchId=${encodeURIComponent(branchId)}`
+        : '/api/v1/billing/discount-approvers';
+      const res = await request<
+        Array<{
+          id: string;
+          name: string;
+          role: string;
+          branchId: string;
+          branchName: string;
+          maskedPhone: string;
+          hasPhone: boolean;
+        }>
+      >(url);
+      return res.data || [];
+    },
+    requestDiscountOtp: async (data: {
+      approverUserId: string;
+      discountPercent: number;
+      discountBDT: number;
+      patientName?: string;
+    }): Promise<{
+      challengeId: string;
+      approverId: string;
+      approverName: string;
+      maskedPhone: string;
+      expiresInMinutes: number;
+      smsDispatched: boolean;
+      previewOtp?: string;
+    }> => {
+      const res = await request<{
+        challengeId: string;
+        approverId: string;
+        approverName: string;
+        maskedPhone: string;
+        expiresInMinutes: number;
+        smsDispatched: boolean;
+        previewOtp?: string;
+      }>('/api/v1/billing/discount-otp/request', {
+        method: 'POST',
+        body: JSON.stringify(data),
+      });
+      return res.data;
+    },
+    verifyDiscountOtp: async (data: {
+      challengeId: string;
+      otpCode: string;
+    }): Promise<{
+      approved: true;
+      approvalToken: string;
+      approverId: string;
+      approverName: string;
+      authorizedDiscountPercent: number;
+      authorizedDiscountBDT: number;
+      expiresAt: string;
+    }> => {
+      const res = await request<{
+        approved: true;
+        approvalToken: string;
+        approverId: string;
+        approverName: string;
+        authorizedDiscountPercent: number;
+        authorizedDiscountBDT: number;
+        expiresAt: string;
+      }>('/api/v1/billing/discount-otp/verify', {
+        method: 'POST',
+        body: JSON.stringify(data),
+      });
+      return res.data;
+    },
     recordPayment: async (
       invoiceId: string,
       data: {
         amountBDT: number;
-        method: 'cash' | 'card' | 'bkash' | 'nagad' | 'bank_transfer';
+        method: PaymentMethod;
         transactionRef?: string;
       }
     ): Promise<{ invoice: Invoice; payment: PaymentRecord }> => {
@@ -1851,6 +1989,80 @@ export const api = {
       const res = await request<any>('/api/v1/settings/sessions/revoke-all', {
         method: 'POST',
       });
+      return res.data;
+    },
+  },
+
+  staffDirectory: {
+    list: async (params?: { search?: string; status?: string }): Promise<StaffDirectoryEmployee[]> => {
+      const q = new URLSearchParams();
+      if (params?.search) q.set('search', params.search);
+      if (params?.status) q.set('status', params.status);
+      const url = `/api/v1/staff-directory${q.toString() ? `?${q.toString()}` : ''}`;
+      const res = await request<StaffDirectoryEmployee[]>(url);
+      return res.data || [];
+    },
+    upsert: async (data: {
+      id?: string;
+      employeeId: string;
+      fullName: string;
+      department?: string;
+      designation?: string;
+      phone?: string;
+      branchName?: string;
+      status?: 'active' | 'inactive';
+      notes?: string;
+    }): Promise<StaffDirectoryEmployee> => {
+      const res = await request<StaffDirectoryEmployee>('/api/v1/staff-directory', {
+        method: 'POST',
+        body: JSON.stringify(data),
+      });
+      return res.data;
+    },
+    bulkImport: async (
+      rows: Array<{
+        employeeId: string;
+        fullName: string;
+        department?: string;
+        designation?: string;
+        phone?: string;
+        branchName?: string;
+        status?: 'active' | 'inactive';
+      }>
+    ): Promise<{ totalProcessed: number; inserted: number; updated: number; skipped: number }> => {
+      const res = await request<{
+        totalProcessed: number;
+        inserted: number;
+        updated: number;
+        skipped: number;
+      }>('/api/v1/staff-directory/bulk-import', {
+        method: 'POST',
+        body: JSON.stringify({ rows }),
+      });
+      return res.data;
+    },
+    toggleStatus: async (id: string, status: 'active' | 'inactive'): Promise<StaffDirectoryEmployee> => {
+      const res = await request<StaffDirectoryEmployee>(`/api/v1/staff-directory/${id}/status`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status }),
+      });
+      return res.data;
+    },
+    remove: async (id: string): Promise<{ deleted: boolean; id: string }> => {
+      const res = await request<{ deleted: boolean; id: string }>(`/api/v1/staff-directory/${id}`, {
+        method: 'DELETE',
+      });
+      return res.data;
+    },
+    verifyForDiscount: async (
+      employeeId: string,
+      discountType: 'staff_own' | 'staff_refer'
+    ): Promise<StaffDiscountVerifyResult> => {
+      const q = new URLSearchParams({
+        employeeId: employeeId.trim(),
+        discountType,
+      });
+      const res = await request<StaffDiscountVerifyResult>(`/api/v1/staff-directory/verify?${q.toString()}`);
       return res.data;
     },
   },

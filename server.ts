@@ -71,6 +71,7 @@ import {
   validateDiscountPolicy,
   validateSchedulingPolicy,
 } from './server/utils/policyHelpers.ts';
+import { consumeDiscountApprovalToken } from './server/services/discountOtpService.ts';
 import type {
   User,
   Branch,
@@ -128,7 +129,13 @@ import type {
   ClinicalDeskPresets,
   ProductCatalogOptions,
   SystemHealthStatus,
+  StaffDirectoryEmployee,
+  StaffDiscountVerifyResult,
+  AdvanceWalletTransaction,
+  PatientAdvanceWalletSummary,
+  PaymentMethod,
 } from './src/types/index.ts';
+import { computeBundleSessionAllocations } from './server/services/advanceWalletService.ts';
 import { normalizeClinicalPresets } from './server/repositories/pgOpsSettingsRepo.ts';
 import { normalizeProductCatalogOptions } from './src/constants/productCatalogDefaults.ts';
 import { appointmentService } from './apps/api/src/services/appointmentService.js';
@@ -3745,6 +3752,10 @@ let securitySettings: ClinicSecuritySettings = {
   minPasswordLength: 8,
   requireSpecialCharacter: true,
   maxDiscountPercentWithoutApproval: 5,
+  staffOwnMaxDiscountPercent: 25,
+  staffReferMaxDiscountPercent: 10,
+  staffOwnMonthlyUsageLimit: 2,
+  staffReferMonthlyUsageLimit: 5,
   patientPortalLinkExpiryHours: 24,
   patientPortalOtpExpiryMinutes: 5,
   allowDataExport: true,
@@ -3755,6 +3766,369 @@ portalService.setSecurityPolicyProvider(() => securitySettings);
 
 let clinicalPresets: ClinicalDeskPresets = normalizeClinicalPresets({});
 let productCatalogOptions: ProductCatalogOptions = normalizeProductCatalogOptions({});
+
+// Persistent 300+ Staff Employee Directory & Preview Manager OTP Store
+const STAFF_DIRECTORY_STORAGE_FILE = path.resolve(process.cwd(), 'storage', 'staff-directory.json');
+
+function loadPersistedStaffDirectory(): StaffDirectoryEmployee[] {
+  try {
+    if (fs.existsSync(STAFF_DIRECTORY_STORAGE_FILE)) {
+      const raw = fs.readFileSync(STAFF_DIRECTORY_STORAGE_FILE, 'utf-8');
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return parsed;
+      }
+    }
+  } catch (err) {
+    console.error('Failed to load staff directory from disk:', err);
+  }
+  return [];
+}
+
+const staffEmployeeDirectory: StaffDirectoryEmployee[] = loadPersistedStaffDirectory();
+
+function saveStaffDirectoryToDisk(): void {
+  try {
+    const dir = path.dirname(STAFF_DIRECTORY_STORAGE_FILE);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    fs.writeFileSync(STAFF_DIRECTORY_STORAGE_FILE, JSON.stringify(staffEmployeeDirectory, null, 2), 'utf-8');
+  } catch (err) {
+    console.error('Failed to write staff directory to disk:', err);
+  }
+}
+
+// Persistent Patient Prepaid Advance Wallet Ledger (Preview/File Fallback)
+const ADVANCE_WALLET_STORAGE_FILE = path.resolve(process.cwd(), 'storage', 'advance-wallet.json');
+
+function loadPersistedAdvanceWallet(): AdvanceWalletTransaction[] {
+  try {
+    if (fs.existsSync(ADVANCE_WALLET_STORAGE_FILE)) {
+      const raw = fs.readFileSync(ADVANCE_WALLET_STORAGE_FILE, 'utf-8');
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return parsed;
+      }
+    }
+  } catch (err) {
+    console.error('Failed to load advance wallet ledger from disk:', err);
+  }
+  return [];
+}
+
+const advanceWalletTransactions: AdvanceWalletTransaction[] = loadPersistedAdvanceWallet();
+
+function saveAdvanceWalletToDisk(): void {
+  try {
+    const dir = path.dirname(ADVANCE_WALLET_STORAGE_FILE);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    fs.writeFileSync(ADVANCE_WALLET_STORAGE_FILE, JSON.stringify(advanceWalletTransactions, null, 2), 'utf-8');
+  } catch (err) {
+    console.error('Failed to write advance wallet ledger to disk:', err);
+  }
+}
+
+function derivePreviewPatientWallet(patientId: string): PatientAdvanceWalletSummary {
+  const txList = advanceWalletTransactions
+    .filter((t) => t.patientId === patientId)
+    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+
+  let credits = 0;
+  let debits = 0;
+  for (const tx of txList) {
+    if (tx.type === 'deposit' || tx.type === 'reversal') {
+      credits += Number(tx.amountBDT || 0);
+    } else if (tx.type === 'deduction' || tx.type === 'refund') {
+      debits += Number(tx.amountBDT || 0);
+    }
+  }
+  return {
+    patientId,
+    balanceBDT: Math.max(0, Number((credits - debits).toFixed(2))),
+    totalDepositedBDT: Number(credits.toFixed(2)),
+    totalDeductedBDT: Number(debits.toFixed(2)),
+    transactions: txList,
+  };
+}
+
+function deductPreviewAdvanceWallet(params: {
+  patient: Patient;
+  branchId: string;
+  branchName: string;
+  amountBDT: number;
+  invoiceId: string;
+  invoiceNumber: string;
+  notes?: string;
+  actorName: string;
+}): AdvanceWalletTransaction {
+  const current = derivePreviewPatientWallet(params.patient.id);
+  const amt = Number(Number(params.amountBDT).toFixed(2));
+  if (amt > current.balanceBDT + 0.01) {
+    throw new Error(
+      `Insufficient Patient Advance Balance. Available: ৳ ${current.balanceBDT.toLocaleString()}, Requested: ৳ ${amt.toLocaleString()}.`
+    );
+  }
+  const nextBalance = Math.max(0, Number((current.balanceBDT - amt).toFixed(2)));
+  const tx: AdvanceWalletTransaction = {
+    id: `adv-ded-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+    patientId: params.patient.id,
+    patientName: params.patient.name,
+    patientPhone: params.patient.phone,
+    branchId: params.branchId,
+    branchName: params.branchName,
+    type: 'deduction',
+    amountBDT: amt,
+    balanceAfterBDT: nextBalance,
+    method: 'wallet',
+    receiptNumber: `WDR-2026-${(advanceWalletTransactions.length + 1).toString().padStart(4, '0')}`,
+    transactionRef: params.invoiceNumber,
+    invoiceId: params.invoiceId,
+    invoiceNumber: params.invoiceNumber,
+    notes: params.notes || `Applied from Advance Wallet toward ${params.invoiceNumber}`,
+    createdAt: new Date().toISOString(),
+    createdBy: params.actorName,
+  };
+  advanceWalletTransactions.unshift(tx);
+  saveAdvanceWalletToDisk();
+  return tx;
+}
+
+function reversePreviewAdvanceWalletForInvoice(params: {
+  invoice: Invoice;
+  reason: string;
+  actorName: string;
+}): number {
+  const totalDeducted = advanceWalletTransactions
+    .filter((t) => t.invoiceId === params.invoice.id && t.type === 'deduction')
+    .reduce((s, t) => s + Number(t.amountBDT || 0), 0);
+  const alreadyReversed = advanceWalletTransactions
+    .filter((t) => t.invoiceId === params.invoice.id && t.type === 'reversal')
+    .reduce((s, t) => s + Number(t.amountBDT || 0), 0);
+  const toRestore = Math.max(0, Number((totalDeducted - alreadyReversed).toFixed(2)));
+  if (toRestore <= 0) return 0;
+
+  const pt = resolvePatientRecord(params.invoice.patientId);
+  const current = derivePreviewPatientWallet(params.invoice.patientId);
+  const nextBalance = Number((current.balanceBDT + toRestore).toFixed(2));
+  advanceWalletTransactions.unshift({
+    id: `adv-rev-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+    patientId: params.invoice.patientId,
+    patientName: pt?.name || params.invoice.patientName,
+    patientPhone: pt?.phone || params.invoice.patientPhone || '',
+    branchId: params.invoice.branchId,
+    branchName: params.invoice.branchName,
+    type: 'reversal',
+    amountBDT: toRestore,
+    balanceAfterBDT: nextBalance,
+    method: 'wallet',
+    receiptNumber: `WRV-2026-${(advanceWalletTransactions.length + 1).toString().padStart(4, '0')}`,
+    transactionRef: params.invoice.invoiceNumber,
+    invoiceId: params.invoice.id,
+    invoiceNumber: params.invoice.invoiceNumber,
+    notes: `Restored to Advance Wallet (Voided ${params.invoice.invoiceNumber}): ${params.reason}`,
+    createdAt: new Date().toISOString(),
+    createdBy: params.actorName,
+  });
+  saveAdvanceWalletToDisk();
+  return toRestore;
+}
+
+function getDhakaMonthPrefix(): string {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dhaka' }).format(new Date()).slice(0, 7);
+}
+
+function countMonthlyStaffUsage(employeeId: string, discountCategory: 'staff_own' | 'staff_refer'): number {
+  const monthPrefix = getDhakaMonthPrefix();
+  const normId = employeeId.trim().toUpperCase();
+  return invoices.filter(
+    (inv) =>
+      inv.status !== 'void' &&
+      inv.discountCategory === discountCategory &&
+      String(inv.staffEmployeeId || '').trim().toUpperCase() === normId &&
+      String(inv.createdAt || '').slice(0, 7) === monthPrefix
+  ).length;
+}
+
+function verifyPreviewStaffEmployee(
+  employeeId: string,
+  discountCategory: 'staff_own' | 'staff_refer'
+):
+  | { ok: true; data: StaffDiscountVerifyResult }
+  | { ok: false; statusCode: number; code: string; message: string } {
+  const cleanId = employeeId.trim().toUpperCase();
+  if (!cleanId) {
+    return {
+      ok: false,
+      statusCode: 400,
+      code: 'VALIDATION_ERROR',
+      message: 'Employee ID is required for Staff Discount verification.',
+    };
+  }
+
+  let matched = staffEmployeeDirectory.find((e) => e.employeeId.trim().toUpperCase() === cleanId);
+  let source: 'directory' | 'staff_user' = 'directory';
+  if (!matched) {
+    const staffUser = staffUsers.find((u) => (u.employeeId || '').trim().toUpperCase() === cleanId);
+    if (staffUser) {
+      source = 'staff_user';
+      matched = {
+        id: `usr-${staffUser.id}`,
+        employeeId: (staffUser.employeeId || cleanId).toUpperCase(),
+        fullName: staffUser.name,
+        department: staffUser.specialization || staffUser.role,
+        designation: staffUser.designation || staffUser.role,
+        phone: staffUser.phone,
+        branchName: staffUser.branchName,
+        status: staffUser.status === 'active' ? 'active' : 'inactive',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+    }
+  }
+
+  if (!matched) {
+    return {
+      ok: false,
+      statusCode: 404,
+      code: 'STAFF_ID_NOT_FOUND',
+      message: `Employee ID "${cleanId}" was not found in the active staff directory.`,
+    };
+  }
+
+  if (matched.status !== 'active') {
+    return {
+      ok: false,
+      statusCode: 403,
+      code: 'STAFF_INACTIVE',
+      message: `Employee ID "${matched.employeeId}" (${matched.fullName}) is inactive and not eligible for staff discounts.`,
+    };
+  }
+
+  const ownUsedThisMonth = countMonthlyStaffUsage(matched.employeeId, 'staff_own');
+  const referUsedThisMonth = countMonthlyStaffUsage(matched.employeeId, 'staff_refer');
+  const usedThisMonth = discountCategory === 'staff_own' ? ownUsedThisMonth : referUsedThisMonth;
+  const maxAllowedPercent =
+    discountCategory === 'staff_own'
+      ? Number(securitySettings.staffOwnMaxDiscountPercent ?? 25)
+      : Number(securitySettings.staffReferMaxDiscountPercent ?? 10);
+  const monthlyLimit =
+    discountCategory === 'staff_own'
+      ? Number(securitySettings.staffOwnMonthlyUsageLimit ?? 2)
+      : Number(securitySettings.staffReferMonthlyUsageLimit ?? 5);
+  const monthlyLimitExceeded = monthlyLimit > 0 && usedThisMonth >= monthlyLimit;
+  const currentMonthLabel = new Intl.DateTimeFormat('en-US', {
+    month: 'long',
+    year: 'numeric',
+    timeZone: 'Asia/Dhaka',
+  }).format(new Date());
+
+  return {
+    ok: true,
+    data: {
+      employeeId: matched.employeeId,
+      fullName: matched.fullName,
+      department: matched.department || '',
+      designation: matched.designation || '',
+      phone: matched.phone,
+      branchName: matched.branchName || '',
+      status: matched.status,
+      source,
+      discountCategory,
+      maxAllowedPercent,
+      monthlyLimit,
+      usedThisMonth,
+      remainingThisMonth: monthlyLimit > 0 ? Math.max(0, monthlyLimit - usedThisMonth) : null,
+      monthlyLimitExceeded,
+      ownUsedThisMonth,
+      referUsedThisMonth,
+      currentMonthLabel,
+    },
+  };
+}
+
+const previewDiscountOtpChallenges = new Map<
+  string,
+  {
+    challengeId: string;
+    requestedByUserId: string;
+    approverUserId: string;
+    approverName: string;
+    approverRole: string;
+    authorizedDiscountPercent: number;
+    authorizedDiscountBDT: number;
+    otpHash: string;
+    attempts: number;
+    expiresAt: number;
+  }
+>();
+
+const previewDiscountApprovalTokens = new Map<
+  string,
+  {
+    approvalToken: string;
+    requestedByUserId: string;
+    approverUserId: string;
+    approverName: string;
+    approverRole: string;
+    authorizedDiscountPercent: number;
+    authorizedDiscountBDT: number;
+    expiresAt: number;
+  }
+>();
+
+function canPreviewUserApproveDiscount(user: User): boolean {
+  if (user.role === 'super_admin' || user.role === 'admin_manager') return true;
+  const perms = getActorPermissions(user);
+  return (
+    perms.includes('*') ||
+    perms.includes('billing:discount_unlimited') ||
+    perms.includes('refunds:approve') ||
+    perms.includes('refunds:*') ||
+    perms.includes('settings:update') ||
+    perms.includes('settings:*')
+  );
+}
+
+function consumePreviewDiscountApprovalToken(params: {
+  approvalToken?: string;
+  actor: User;
+  requestedDiscountPercent: number;
+  requestedDiscountBDT: number;
+}):
+  | { valid: true; approverId: string; approverName: string; approverRole: string }
+  | { valid: false; reason: string } {
+  const token = String(params.approvalToken || '').trim();
+  if (!token) {
+    return { valid: false, reason: 'Manager OTP clearance is required.' };
+  }
+  const record = previewDiscountApprovalTokens.get(token);
+  if (!record || record.expiresAt <= Date.now()) {
+    if (record) previewDiscountApprovalTokens.delete(token);
+    return { valid: false, reason: 'Manager OTP approval expired. Please verify a fresh OTP.' };
+  }
+  if (record.requestedByUserId !== params.actor.id) {
+    return { valid: false, reason: 'Discount approval token does not match the current cashier session.' };
+  }
+  if (
+    params.requestedDiscountPercent > record.authorizedDiscountPercent + 0.05 ||
+    params.requestedDiscountBDT > record.authorizedDiscountBDT + 1
+  ) {
+    return {
+      valid: false,
+      reason: `Discount exceeds the OTP-authorized limit (${record.authorizedDiscountPercent}% / BDT ${record.authorizedDiscountBDT}).`,
+    };
+  }
+  previewDiscountApprovalTokens.delete(token);
+  return {
+    valid: true,
+    approverId: record.approverUserId,
+    approverName: record.approverName,
+    approverRole: record.approverRole,
+  };
+}
 
 interface PrototypeBackupSnapshot {
   branches: Branch[];
@@ -7186,7 +7560,17 @@ function computePackageFinancials(pkg: TreatmentPackage): TreatmentPackage {
   let totalPaid = 0;
   if (inv) {
     const validPayments = paymentRecords.filter((p) => p.invoiceId === inv.id && p.status === 'valid');
-    totalPaid = validPayments.reduce((sum, p) => sum + p.amountBDT, 0);
+    const invoicePaid = validPayments.reduce((sum, p) => sum + p.amountBDT, 0);
+    const siblings = packages.filter((p) => p.invoiceId === inv.id && p.status !== 'expired');
+    if (siblings.length > 1) {
+      const siblingSum = siblings.reduce((s, p) => s + Math.max(0, p.priceBDT), 0);
+      totalPaid =
+        siblingSum > 0
+          ? Math.min(pkg.priceBDT, Math.round(((invoicePaid * pkg.priceBDT) / siblingSum) * 100) / 100)
+          : invoicePaid;
+    } else {
+      totalPaid = invoicePaid;
+    }
   } else if (pkg.paidAmountBDT !== undefined) {
     totalPaid = pkg.paidAmountBDT;
   } else {
@@ -7520,7 +7904,7 @@ app.post('/api/v1/packages/:id/payments', checkIdempotency, (req, res) => {
 
   const schema = z.object({
     amountBDT: z.number().positive('Payment amount must be greater than zero'),
-    method: z.enum(['cash', 'card', 'bkash', 'nagad', 'bank_transfer']),
+    method: z.enum(['cash', 'card', 'bkash', 'nagad', 'bank_transfer', 'wallet']),
     transactionRef: z.string().optional(),
   });
 
@@ -7586,11 +7970,37 @@ app.post('/api/v1/packages/:id/payments', checkIdempotency, (req, res) => {
     );
   }
 
+  if (parsed.data.method === 'wallet') {
+    const pt = resolvePatientRecord(pkg.patientId);
+    if (!pt) {
+      return sendError(res, 404, 'NOT_FOUND', 'Patient not found for Advance Wallet deduction');
+    }
+    const currentWallet = derivePreviewPatientWallet(pt.id);
+    if (parsed.data.amountBDT > currentWallet.balanceBDT + 0.01) {
+      return sendError(
+        res,
+        422,
+        'INSUFFICIENT_ADVANCE_BALANCE',
+        `Insufficient Advance Balance. Available: ৳ ${currentWallet.balanceBDT.toLocaleString()}, Requested: ৳ ${parsed.data.amountBDT.toLocaleString()}.`
+      );
+    }
+    deductPreviewAdvanceWallet({
+      patient: pt,
+      branchId: invoice.branchId,
+      branchName: invoice.branchName,
+      amountBDT: parsed.data.amountBDT,
+      invoiceId: invoice.id,
+      invoiceNumber: invoice.invoiceNumber,
+      notes: `Package Installment (${pkg.packageName})`,
+      actorName: actor.name,
+    });
+  }
+
   // Append new payment record
   const payment: PaymentRecord = {
     id: `pay-${paymentRecords.length + 1}`,
     invoiceId: invoice.id,
-    receiptNumber: `RCP-2026-${(40 + paymentRecords.length + 1).toString().padStart(4, '0')}`,
+    receiptNumber: `${parsed.data.method === 'wallet' ? 'WLT' : 'RCP'}-2026-${(40 + paymentRecords.length + 1).toString().padStart(4, '0')}`,
     amountBDT: parsed.data.amountBDT,
     method: parsed.data.method,
     transactionRef:
@@ -7795,95 +8205,184 @@ app.get('/api/v1/invoices', (req, res) => {
   return sendSuccess(res, list);
 });
 
-app.post('/api/v1/invoices', checkIdempotency, (req, res) => {
-  const actor = checkPreviewPermission(
-    res,
-    ['billing:create', 'payments:create', 'billing:*', 'invoices:*'],
-    'Missing billing:create permission'
-  );
-  if (!actor) return;
+app.post('/api/v1/invoices', checkIdempotency, async (req, res) => {
+  try {
+    const actor = checkPreviewPermission(
+      res,
+      ['billing:create', 'payments:create', 'billing:*', 'invoices:*'],
+      'Missing billing:create permission'
+    );
+    if (!actor) return;
 
-  const schema = z.object({
-    patientId: z.string(),
-    branchId: z.string().default(resolvePrototypeBranch(actor.branchId).id),
-    items: z
-      .array(
-        z.object({
-          description: z.string().min(1),
-          quantity: z.number().min(1),
-          unitPriceBDT: z.number().min(0),
-          discountBDT: z.number().min(0).default(0),
-          itemType: z.enum(['procedure', 'package', 'product']).optional(),
-          inventoryItemId: z.string().optional(),
-        })
-      )
-      .min(1, 'Invoice must contain at least one item'),
-    discountBDT: z.number().min(0).default(0),
-    vatPercent: z.number().min(0).max(100).default(0),
-  });
+    const schema = z.object({
+      patientId: z.string(),
+      branchId: z.string().default(resolvePrototypeBranch(actor.branchId).id),
+      items: z
+        .array(
+          z.object({
+            description: z.string().min(1),
+            quantity: z.number().min(1),
+            unitPriceBDT: z.number().min(0),
+            discountBDT: z.number().min(0).default(0),
+            itemType: z.enum(['procedure', 'package', 'product']).optional(),
+            inventoryItemId: z.string().optional(),
+            totalSessions: z.number().int().min(1).optional(),
+            category: z.string().max(120).optional(),
+          })
+        )
+        .min(1, 'Invoice must contain at least one item'),
+      discountBDT: z.number().min(0).default(0),
+      vatPercent: z.number().min(0).max(100).default(0),
+      discountCategory: z.enum(['general', 'staff_own', 'staff_refer']).default('general'),
+      staffEmployeeId: z.string().trim().max(64).optional(),
+      discountApprovalToken: z.string().max(120).optional(),
+      initialPayments: z
+        .array(
+          z.object({
+            amountBDT: z.number().positive(),
+            method: z.enum(['cash', 'card', 'bkash', 'nagad', 'bank_transfer', 'wallet']),
+            transactionRef: z.string().optional(),
+          })
+        )
+        .optional(),
+      enforceZeroDue: z.boolean().optional(),
+      createBundleSessions: z.boolean().optional(),
+    });
 
-  const parsed = schema.safeParse(req.body);
-  if (!parsed.success) {
-    return sendError(res, 400, 'VALIDATION_ERROR', 'Invalid invoice items', parsed.error.format());
-  }
-
-  const data = parsed.data;
-  const patient = patients.find((p) => p.id === data.patientId);
-  if (!patient) {
-    return sendError(res, 404, 'NOT_FOUND', 'Patient not found');
-  }
-
-  // Validate stock availability before mutating inventory
-  const requestedByItem = new Map<string, number>();
-  for (const it of data.items) {
-    if (it.itemType === 'product' && it.inventoryItemId) {
-      requestedByItem.set(
-        it.inventoryItemId,
-        (requestedByItem.get(it.inventoryItemId) || 0) + Number(it.quantity)
-      );
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return sendError(res, 400, 'VALIDATION_ERROR', 'Invalid invoice items', parsed.error.format());
     }
-  }
-  const todayDhaka = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dhaka' }).format(new Date());
-  for (const [invId, qty] of requestedByItem.entries()) {
-    const invItem = inventoryItems.find((i) => i.id === invId);
-    if (!invItem) {
-      return sendError(res, 404, 'NOT_FOUND', `Inventory product '${invId}' not found`);
-    }
-    const isExpired = invItem.status === 'expired' || (Boolean(invItem.expiryDate) && invItem.expiryDate < todayDhaka);
-    if (isExpired) {
-      return sendError(
-        res,
-        422,
-        'EXPIRED_ITEM',
-        `Cannot sell expired product "${invItem.name}" (Expiry: ${invItem.expiryDate}).`
-      );
-    }
-    if (invItem.currentStock < qty) {
-      return sendError(
-        res,
-        422,
-        'INSUFFICIENT_STOCK',
-        `Insufficient stock for ${invItem.name}. Available: ${invItem.currentStock}, requested: ${qty}.`
-      );
-    }
-  }
 
-  const branch = branches.find((b) => b.id === data.branchId) || branches[0];
+    const data = parsed.data;
+    const patient = patients.find((p) => p.id === data.patientId);
+    if (!patient) {
+      return sendError(res, 404, 'NOT_FOUND', 'Patient not found');
+    }
 
-  const grossSubtotal = data.items.reduce((sum, it) => sum + Number(it.quantity) * Number(it.unitPriceBDT), 0);
-  const totalLineDiscount = data.items.reduce((sum, it) => sum + Number(it.discountBDT || 0), 0);
+    // Validate stock availability before mutating inventory
+    const requestedByItem = new Map<string, number>();
+    for (const it of data.items) {
+      if (it.itemType === 'product' && it.inventoryItemId) {
+        requestedByItem.set(
+          it.inventoryItemId,
+          (requestedByItem.get(it.inventoryItemId) || 0) + Number(it.quantity)
+        );
+      }
+    }
+    const todayDhaka = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dhaka' }).format(new Date());
+    for (const [invId, qty] of requestedByItem.entries()) {
+      const invItem = inventoryItems.find((i) => i.id === invId);
+      if (!invItem) {
+        return sendError(res, 404, 'NOT_FOUND', `Inventory product '${invId}' not found`);
+      }
+      const isExpired = invItem.status === 'expired' || (Boolean(invItem.expiryDate) && invItem.expiryDate < todayDhaka);
+      if (isExpired) {
+        return sendError(
+          res,
+          422,
+          'EXPIRED_ITEM',
+          `Cannot sell expired product "${invItem.name}" (Expiry: ${invItem.expiryDate}).`
+        );
+      }
+      if (invItem.currentStock < qty) {
+        return sendError(
+          res,
+          422,
+          'INSUFFICIENT_STOCK',
+          `Insufficient stock for ${invItem.name}. Available: ${invItem.currentStock}, requested: ${qty}.`
+        );
+      }
+    }
 
-  const discountCheck = validateDiscountPolicy({
-    grossSubtotal,
-    totalLineDiscount,
-    invoiceDiscount: Number(data.discountBDT || 0),
-    maxDiscountPercentWithoutApproval: securitySettings.maxDiscountPercentWithoutApproval ?? 5,
-    actorRole: actor.role,
-    canApproveUnlimitedDiscount: actorHasAnyPerm(actor, ['billing:discount_unlimited', 'billing:*']),
-  });
-  if (!discountCheck.allowed) {
-    return sendError(res, 403, discountCheck.code, discountCheck.message);
-  }
+    const branch = branches.find((b) => b.id === data.branchId) || branches[0];
+
+    const grossSubtotal = data.items.reduce((sum, it) => sum + Number(it.quantity) * Number(it.unitPriceBDT), 0);
+    const totalLineDiscount = data.items.reduce((sum, it) => sum + Number(it.discountBDT || 0), 0);
+    const totalDiscountBDT = totalLineDiscount + Number(data.discountBDT || 0);
+    const discountCategory = data.discountCategory || 'general';
+
+    let verifiedStaff: StaffDiscountVerifyResult | null = null;
+    if (discountCategory === 'staff_own' || discountCategory === 'staff_refer') {
+      if (!data.staffEmployeeId) {
+        return sendError(
+          res,
+          400,
+          'VALIDATION_ERROR',
+          'Staff Employee ID is required when applying a Staff Own or Staff Refer discount.'
+        );
+      }
+      const staffCheck = verifyPreviewStaffEmployee(data.staffEmployeeId, discountCategory);
+      if (!staffCheck.ok) {
+        return sendError(res, staffCheck.statusCode, staffCheck.code, staffCheck.message);
+      }
+      verifiedStaff = staffCheck.data;
+    }
+
+    const grantedPerms = getActorPermissions(actor);
+    const canApproveUnlimitedDiscount =
+      grantedPerms.includes('*') ||
+      grantedPerms.includes('billing:discount_unlimited') ||
+      actorHasAnyPerm(actor, ['refunds:approve', 'settings:update']);
+
+    const applicableMaxPct = verifiedStaff
+      ? verifiedStaff.maxAllowedPercent
+      : Number(securitySettings.maxDiscountPercentWithoutApproval ?? 5);
+
+    const discountCheck = validateDiscountPolicy({
+      grossSubtotal,
+      totalLineDiscount,
+      invoiceDiscount: Number(data.discountBDT || 0),
+      maxDiscountPercentWithoutApproval: applicableMaxPct,
+      actorRole: actor.role,
+      canApproveUnlimitedDiscount,
+    });
+
+    const needsMonthlyLimitOverride = Boolean(
+      verifiedStaff && verifiedStaff.monthlyLimitExceeded && !canApproveUnlimitedDiscount
+    );
+
+    let otpApprover: { approverId: string; approverName: string; approverRole: string } | null = null;
+    if (!discountCheck.allowed || needsMonthlyLimitOverride) {
+      const previewTokenRes = consumePreviewDiscountApprovalToken({
+        approvalToken: data.discountApprovalToken,
+        actor,
+        requestedDiscountPercent: discountCheck.discountPercent,
+        requestedDiscountBDT: totalDiscountBDT,
+      });
+      const tokenRes = previewTokenRes.valid
+        ? previewTokenRes
+        : await consumeDiscountApprovalToken({
+            approvalToken: data.discountApprovalToken,
+            actor,
+            requestedDiscountPercent: discountCheck.discountPercent,
+            requestedDiscountBDT: totalDiscountBDT,
+          });
+      if (!tokenRes.valid) {
+        const defaultMsg = needsMonthlyLimitOverride
+          ? `Monthly ${discountCategory === 'staff_own' ? 'Staff Own' : 'Staff Refer'} discount limit (${verifiedStaff?.usedThisMonth}/${verifiedStaff?.monthlyLimit}) reached for ${verifiedStaff?.employeeId}. Manager OTP clearance is required.`
+          : discountCheck.allowed
+          ? 'Manager OTP clearance is required.'
+          : discountCheck.message;
+        return sendError(
+          res,
+          403,
+          'DISCOUNT_APPROVAL_REQUIRED',
+          data.discountApprovalToken ? tokenRes.reason : defaultMsg
+        );
+      }
+      otpApprover = {
+        approverId: tokenRes.approverId,
+        approverName: tokenRes.approverName,
+        approverRole: tokenRes.approverRole,
+      };
+    }
+
+    const discountAuthorizedBy = otpApprover
+      ? otpApprover.approverName
+      : (!discountCheck.allowed || verifiedStaff?.monthlyLimitExceeded) && canApproveUnlimitedDiscount
+      ? actor.name
+      : undefined;
 
   let subtotal = 0;
   const computedItems = data.items.map((it, idx) => {
@@ -7902,12 +8401,149 @@ app.post('/api/v1/invoices', checkIdempotency, (req, res) => {
   });
 
   const vatAmount = (subtotal * data.vatPercent) / 100;
-  const totalAmount = subtotal + vatAmount - data.discountBDT;
+  const totalAmount = Math.max(0, Number((subtotal + vatAmount - data.discountBDT).toFixed(2)));
 
-  // Hard Rule 4: Paid and due are derived from payment records, starts at 0 paid
+  // Validate initialPayments, Strict No-Due Enforcement, and Advance Wallet balance BEFORE mutating state
+  const initialPaysInput = Array.isArray(data.initialPayments)
+    ? data.initialPayments.filter((p) => Number(p.amountBDT || 0) > 0)
+    : [];
+  const totalInitialPlanned = initialPaysInput.reduce((s, p) => s + Number(p.amountBDT || 0), 0);
+
+  if (data.enforceZeroDue && totalInitialPlanned + 0.01 < totalAmount) {
+    const dueGap = Math.max(0, Number((totalAmount - totalInitialPlanned).toFixed(2)));
+    return sendError(
+      res,
+      422,
+      'DUE_NOT_ALLOWED_FOR_TREATMENT',
+      `Due রেখে ট্রিটমেন্ট বিল অনুমোদিত নয়। সম্পূর্ণ বিল পরিশোধের জন্য আরও ৳ ${dueGap.toLocaleString()} পেমেন্ট অথবা Advance Wallet ব্যালেন্স প্রয়োজন।`
+    );
+  }
+
+  const walletRequestedTotal = initialPaysInput
+    .filter((p) => p.method === 'wallet')
+    .reduce((s, p) => s + Number(p.amountBDT || 0), 0);
+  if (walletRequestedTotal > 0) {
+    const currentWallet = derivePreviewPatientWallet(patient.id);
+    if (walletRequestedTotal > currentWallet.balanceBDT + 0.01) {
+      return sendError(
+        res,
+        422,
+        'INSUFFICIENT_ADVANCE_BALANCE',
+        `Insufficient Patient Advance Balance. Available: ৳ ${currentWallet.balanceBDT.toLocaleString()}, Requested: ৳ ${walletRequestedTotal.toLocaleString()}.`
+      );
+    }
+  }
+
+  const invoiceId = `inv-${invoices.length + 301}`;
+  const invoiceNumber = `INV-2026-${(590 + invoices.length + 1).toString().padStart(4, '0')}`;
+
+  const recordedPays: PaymentRecord[] = [];
+  let remainingDueForInitial = totalAmount;
+  for (const initPay of initialPaysInput) {
+    if (remainingDueForInitial <= 0.01) break;
+    const payAmt = Number(Math.min(Number(initPay.amountBDT || 0), remainingDueForInitial).toFixed(2));
+    if (payAmt <= 0) continue;
+
+    if (initPay.method === 'wallet') {
+      deductPreviewAdvanceWallet({
+        patient,
+        branchId: branch.id,
+        branchName: branch.name,
+        amountBDT: payAmt,
+        invoiceId,
+        invoiceNumber,
+        notes: `Applied from Advance Wallet toward ${invoiceNumber}`,
+        actorName: actor.name,
+      });
+    }
+
+    const payRec: PaymentRecord = {
+      id: `pay-${paymentRecords.length + 1}`,
+      invoiceId,
+      receiptNumber: `${initPay.method === 'wallet' ? 'WLT' : 'RCP'}-2026-${(40 + paymentRecords.length + 1)
+        .toString()
+        .padStart(4, '0')}`,
+      amountBDT: payAmt,
+      method: initPay.method as PaymentMethod,
+      transactionRef:
+        initPay.transactionRef ||
+        (initPay.method === 'wallet'
+          ? `ADV-WALLET-${invoiceNumber}`
+          : `${initPay.method.toUpperCase()}-${Math.floor(1000 + Math.random() * 9000)}`),
+      paidAt: new Date().toISOString(),
+      receivedBy: actor.name,
+      status: 'valid',
+    };
+    paymentRecords.push(payRec);
+    recordedPays.push(payRec);
+    remainingDueForInitial = Math.max(0, Number((remainingDueForInitial - payAmt).toFixed(2)));
+  }
+
+  const paidAmount = recordedPays.reduce((s, p) => s + p.amountBDT, 0);
+  const dueAmount = Math.max(0, Number((totalAmount - paidAmount).toFixed(2)));
+  const invStatus: Invoice['status'] =
+    dueAmount <= 0.01 && (totalAmount === 0 || paidAmount > 0)
+      ? 'paid'
+      : paidAmount > 0
+      ? 'partially_paid'
+      : 'unpaid';
+
+  const walletUsedBDT = Number(
+    recordedPays
+      .filter((p) => p.method === 'wallet')
+      .reduce((s, p) => s + p.amountBDT, 0)
+      .toFixed(2)
+  );
+
+  // Auto-create Session Wallets for Master Packages & Multi-Treatment Bundle Procedures
+  const bundleSpecs = computeBundleSessionAllocations(
+    data.items.map((rawIt, idx) => ({
+      ...computedItems[idx],
+      totalSessions: rawIt.totalSessions,
+      category: rawIt.category,
+    })),
+    data.discountBDT,
+    Boolean(data.createBundleSessions)
+  );
+  const bundlePackageIds: string[] = [];
+  if (bundleSpecs.length > 0) {
+    const bundleTotalPrice = bundleSpecs.reduce((s, b) => s + b.priceBDT, 0);
+    const expiryDate = new Date();
+    expiryDate.setMonth(expiryDate.getMonth() + 12);
+    const expiryStr = expiryDate.toISOString().slice(0, 10);
+    const todayStr = new Date().toISOString().slice(0, 10);
+    for (const spec of bundleSpecs) {
+      const pkgId = `pkg-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+      const allocPaid =
+        bundleTotalPrice > 0
+          ? Math.min(spec.priceBDT, Number(((paidAmount * spec.priceBDT) / bundleTotalPrice).toFixed(2)))
+          : 0;
+      const newPkg: TreatmentPackage = {
+        id: pkgId,
+        patientId: patient.id,
+        patientName: patient.name,
+        packageName: spec.packageName,
+        serviceCategory: spec.serviceCategory,
+        totalSessions: spec.totalSessions,
+        completedSessions: 0,
+        remainingSessions: spec.totalSessions,
+        priceBDT: spec.priceBDT,
+        paidAmountBDT: allocPaid,
+        dueAmountBDT: Math.max(0, Number((spec.priceBDT - allocPaid).toFixed(2))),
+        purchaseDate: todayStr,
+        expiryDate: expiryStr,
+        invoiceId,
+        status: 'active',
+      };
+      packages.unshift(newPkg);
+      bundlePackageIds.push(pkgId);
+    }
+  }
+
+  // Hard Rule 4: Paid and due are derived from payment records
   const newInvoice: Invoice = {
-    id: `inv-${invoices.length + 301}`,
-    invoiceNumber: `INV-2026-${(590 + invoices.length + 1).toString().padStart(4, '0')}`,
+    id: invoiceId,
+    invoiceNumber,
     patientId: patient.id,
     patientName: patient.name,
     patientPhone: patient.phone,
@@ -7921,11 +8557,19 @@ app.post('/api/v1/invoices', checkIdempotency, (req, res) => {
     vatPercent: data.vatPercent,
     vatAmountBDT: vatAmount,
     discountBDT: data.discountBDT,
+    discountCategory,
+    staffEmployeeId: verifiedStaff?.employeeId,
+    staffEmployeeName: verifiedStaff?.fullName,
+    staffDepartment: verifiedStaff ? verifiedStaff.department || verifiedStaff.designation || '' : undefined,
+    discountAuthorizedBy,
+    walletUsedBDT,
+    bundlePackageIds: bundlePackageIds.length > 0 ? bundlePackageIds : undefined,
     totalAmountBDT: totalAmount,
-    paidAmountBDT: 0.0, // Hard rule: derived
-    dueAmountBDT: totalAmount, // Hard rule: derived
-    status: 'unpaid',
-    payments: [],
+    paidAmountBDT: paidAmount,
+    dueAmountBDT: dueAmount,
+    status: invStatus,
+    paymentMethod: recordedPays[recordedPays.length - 1]?.method,
+    payments: recordedPays,
     createdAt: new Date().toISOString(),
     createdBy: actor.name,
   };
@@ -7975,6 +8619,14 @@ app.post('/api/v1/invoices', checkIdempotency, (req, res) => {
   saveIdempotency(idempotencyKey, 201, { data: newInvoice });
 
   return sendSuccess(res, newInvoice, {}, 201);
+  } catch (err) {
+    return sendError(
+      res,
+      500,
+      'INTERNAL_ERROR',
+      err instanceof Error ? err.message : 'Failed to create invoice'
+    );
+  }
 });
 
 // Record Payment & DERIVE Paid and Due (Hard Rule 4)
@@ -7988,7 +8640,7 @@ app.post('/api/v1/invoices/:id/payments', checkIdempotency, (req, res) => {
 
   const schema = z.object({
     amountBDT: z.number().positive('Payment amount must be greater than zero'),
-    method: z.enum(['cash', 'card', 'bkash', 'nagad', 'bank_transfer']),
+    method: z.enum(['cash', 'card', 'bkash', 'nagad', 'bank_transfer', 'wallet']),
     transactionRef: z.string().optional(),
   });
 
@@ -8020,11 +8672,37 @@ app.post('/api/v1/invoices/:id/payments', checkIdempotency, (req, res) => {
     );
   }
 
+  if (parsed.data.method === 'wallet') {
+    const pt = resolvePatientRecord(invoice.patientId);
+    if (!pt) {
+      return sendError(res, 404, 'NOT_FOUND', 'Patient not found for Advance Wallet deduction');
+    }
+    const currentWallet = derivePreviewPatientWallet(pt.id);
+    if (parsed.data.amountBDT > currentWallet.balanceBDT + 0.01) {
+      return sendError(
+        res,
+        422,
+        'INSUFFICIENT_ADVANCE_BALANCE',
+        `Insufficient Advance Balance. Available: ৳ ${currentWallet.balanceBDT.toLocaleString()}, Requested: ৳ ${parsed.data.amountBDT.toLocaleString()}.`
+      );
+    }
+    deductPreviewAdvanceWallet({
+      patient: pt,
+      branchId: invoice.branchId,
+      branchName: invoice.branchName,
+      amountBDT: parsed.data.amountBDT,
+      invoiceId: invoice.id,
+      invoiceNumber: invoice.invoiceNumber,
+      notes: `Applied from Advance Wallet toward Invoice ${invoice.invoiceNumber}`,
+      actorName: actor.name,
+    });
+  }
+
   // Record payment row (append-only)
   const payment: PaymentRecord = {
     id: `pay-${paymentRecords.length + 1}`,
     invoiceId: invoice.id,
-    receiptNumber: `RCP-2026-${(40 + paymentRecords.length + 1).toString().padStart(4, '0')}`,
+    receiptNumber: `${parsed.data.method === 'wallet' ? 'WLT' : 'RCP'}-2026-${(40 + paymentRecords.length + 1).toString().padStart(4, '0')}`,
     amountBDT: parsed.data.amountBDT,
     method: parsed.data.method,
     transactionRef: parsed.data.transactionRef || `${parsed.data.method.toUpperCase()}-${Math.floor(1000 + Math.random() * 9000)}`,
@@ -8099,6 +8777,13 @@ app.post('/api/v1/invoices/:id/void', (req, res) => {
     pay.status = 'reversed';
     pay.reversalReason = `Invoice ${invoice.invoiceNumber} voided: ${parsed.data.reason}`;
   }
+
+  // Restore any Advance Wallet deductions applied toward this invoice
+  reversePreviewAdvanceWalletForInvoice({
+    invoice,
+    reason: parsed.data.reason,
+    actorName: actor.name,
+  });
 
   // Restore retail stock deducted by this invoice
   for (const it of invoice.items) {
@@ -11450,18 +12135,11 @@ app.post('/api/v1/users', (req, res) => {
     password,
   } = req.body || {};
 
-  if (!name || !email || !role || !phone) {
-    return sendError(res, 400, 'BAD_REQUEST', 'Name, email, role, and phone are required');
+  const employeeId = typeof rawEmployeeId === 'string' ? rawEmployeeId.trim().toUpperCase() : '';
+  if (!employeeId || !name || !email || !role || !phone) {
+    return sendError(res, 400, 'BAD_REQUEST', 'Employee ID, name, email, role, and phone are required');
   }
-
-  let employeeId = typeof rawEmployeeId === 'string' ? rawEmployeeId.trim().toUpperCase() : '';
-  if (!employeeId) {
-    let nextNum = staffUsers.length + 1;
-    while (staffUsers.some((u) => u.employeeId?.toUpperCase() === String(nextNum).padStart(4, '0'))) {
-      nextNum += 1;
-    }
-    employeeId = String(nextNum).padStart(4, '0');
-  } else if (staffUsers.some((u) => u.employeeId?.toUpperCase() === employeeId)) {
+  if (staffUsers.some((u) => u.employeeId?.toUpperCase() === employeeId)) {
     return sendError(res, 409, 'DUPLICATE_EMPLOYEE_ID', `Employee ID '${employeeId}' is already assigned.`);
   }
 
@@ -11496,7 +12174,7 @@ app.post('/api/v1/users', (req, res) => {
         : undefined,
     roomNumber: roomNumber || undefined,
     certifications: Array.isArray(certifications) ? certifications : undefined,
-    shift: shift || 'morning',
+    shift: shift || 'full_day',
     status: 'active',
     createdAt: new Date().toISOString(),
   };
@@ -12222,6 +12900,10 @@ app.get('/api/v1/settings/policy-summary', (_req, res) => {
   return sendSuccess(res, {
     allowDataExport: Boolean(securitySettings.allowDataExport),
     maxDiscountPercentWithoutApproval: Number(securitySettings.maxDiscountPercentWithoutApproval ?? 5),
+    staffOwnMaxDiscountPercent: Number(securitySettings.staffOwnMaxDiscountPercent ?? 25),
+    staffReferMaxDiscountPercent: Number(securitySettings.staffReferMaxDiscountPercent ?? 10),
+    staffOwnMonthlyUsageLimit: Number(securitySettings.staffOwnMonthlyUsageLimit ?? 2),
+    staffReferMonthlyUsageLimit: Number(securitySettings.staffReferMonthlyUsageLimit ?? 5),
     maskPatientMobileInCallCenter: Boolean(securitySettings.maskPatientMobileInCallCenter),
     sessionTimeoutMinutes: Number(securitySettings.sessionTimeoutMinutes ?? 60),
   });
@@ -12524,6 +13206,567 @@ app.post('/api/v1/settings/sessions/revoke-all', (req, res) => {
   logAuditEvent('ALL_SESSIONS_REVOKED', 'security', actor.id, `Revoked ${count} other active terminal sessions across all branches`);
 
   return sendSuccess(res, { success: true, message: `Terminated ${count} concurrent sessions across all terminals` });
+});
+
+// -------------------------------------------------------------
+// Endpoints: 300+ Staff Employee Directory & Manager Discount OTP (Preview/File Fallback)
+// -------------------------------------------------------------
+
+app.get('/api/v1/staff-directory', (req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      ['users:read', 'users:create', 'users:update', 'users:roles', 'users:*'],
+      'Missing permission to read staff employee directory'
+    )
+  ) {
+    return;
+  }
+
+  const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+  const status = typeof req.query.status === 'string' ? req.query.status.trim().toLowerCase() : '';
+
+  const list = staffEmployeeDirectory
+    .filter((emp) => {
+      if ((status === 'active' || status === 'inactive') && emp.status !== status) return false;
+      if (!search) return true;
+      return (
+        emp.employeeId.toLowerCase().includes(search) ||
+        emp.fullName.toLowerCase().includes(search) ||
+        (emp.department && emp.department.toLowerCase().includes(search)) ||
+        (emp.designation && emp.designation.toLowerCase().includes(search)) ||
+        (emp.phone && emp.phone.toLowerCase().includes(search)) ||
+        (emp.branchName && emp.branchName.toLowerCase().includes(search))
+      );
+    })
+    .map((emp) => ({
+      ...emp,
+      ownUsedThisMonth: countMonthlyStaffUsage(emp.employeeId, 'staff_own'),
+      referUsedThisMonth: countMonthlyStaffUsage(emp.employeeId, 'staff_refer'),
+    }));
+
+  return sendSuccess(res, list);
+});
+
+app.post('/api/v1/staff-directory', (req, res) => {
+  const actor = checkPreviewPermission(res, ['users:update', 'users:create', 'users:*'], 'Missing users:update permission');
+  if (!actor) return;
+
+  const schema = z.object({
+    employeeId: z.string().trim().min(1).max(64),
+    fullName: z.string().trim().min(1).max(160),
+    department: z.string().trim().max(120).optional(),
+    designation: z.string().trim().max(120).optional(),
+    phone: z.string().trim().max(40).optional(),
+    branchName: z.string().trim().max(120).optional(),
+    status: z.enum(['active', 'inactive']).default('active'),
+    notes: z.string().trim().max(500).optional(),
+  });
+
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return sendError(res, 400, 'VALIDATION_ERROR', 'Invalid employee directory entry', parsed.error.format());
+  }
+
+  const cleanId = parsed.data.employeeId.trim().toUpperCase();
+  const now = new Date().toISOString();
+  const existingIdx = staffEmployeeDirectory.findIndex((e) => e.employeeId.trim().toUpperCase() === cleanId);
+
+  let saved: StaffDirectoryEmployee;
+  if (existingIdx !== -1) {
+    saved = {
+      ...staffEmployeeDirectory[existingIdx],
+      employeeId: cleanId,
+      fullName: parsed.data.fullName.trim(),
+      department: parsed.data.department || undefined,
+      designation: parsed.data.designation || undefined,
+      phone: parsed.data.phone || undefined,
+      branchName: parsed.data.branchName || undefined,
+      status: parsed.data.status,
+      notes: parsed.data.notes || undefined,
+      updatedAt: now,
+    };
+    staffEmployeeDirectory[existingIdx] = saved;
+  } else {
+    saved = {
+      id: `stdir-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+      employeeId: cleanId,
+      fullName: parsed.data.fullName.trim(),
+      department: parsed.data.department || undefined,
+      designation: parsed.data.designation || undefined,
+      phone: parsed.data.phone || undefined,
+      branchName: parsed.data.branchName || undefined,
+      status: parsed.data.status,
+      notes: parsed.data.notes || undefined,
+      createdAt: now,
+      updatedAt: now,
+    };
+    staffEmployeeDirectory.unshift(saved);
+  }
+
+  saveStaffDirectoryToDisk();
+  logAuditEvent(
+    'STAFF_DIRECTORY_UPSERT',
+    'staff_directory',
+    saved.id,
+    `${existingIdx !== -1 ? 'Updated' : 'Added'} directory employee ${saved.employeeId} (${saved.fullName})`
+  );
+
+  return sendSuccess(res, {
+    ...saved,
+    ownUsedThisMonth: countMonthlyStaffUsage(saved.employeeId, 'staff_own'),
+    referUsedThisMonth: countMonthlyStaffUsage(saved.employeeId, 'staff_refer'),
+  }, {}, 201);
+});
+
+app.post('/api/v1/staff-directory/bulk-import', (req, res) => {
+  const actor = checkPreviewPermission(res, ['users:update', 'users:create', 'users:*'], 'Missing users:update permission');
+  if (!actor) return;
+
+  const rowSchema = z.object({
+    employeeId: z.string().trim().min(1).max(64),
+    fullName: z.string().trim().min(1).max(160),
+    department: z.string().trim().max(120).optional(),
+    designation: z.string().trim().max(120).optional(),
+    phone: z.string().trim().max(40).optional(),
+    branchName: z.string().trim().max(120).optional(),
+    status: z.enum(['active', 'inactive']).optional(),
+    notes: z.string().trim().max(500).optional(),
+  });
+  const schema = z.object({
+    rows: z.array(rowSchema).min(1).max(2000),
+  });
+
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return sendError(res, 400, 'VALIDATION_ERROR', 'Invalid employee bulk import payload', parsed.error.format());
+  }
+
+  const deduped = new Map<string, z.infer<typeof rowSchema>>();
+  let skipped = 0;
+  for (const row of parsed.data.rows) {
+    const cleanId = row.employeeId.trim().toUpperCase();
+    const cleanName = row.fullName.trim();
+    if (!cleanId || !cleanName) {
+      skipped++;
+      continue;
+    }
+    deduped.set(cleanId, { ...row, employeeId: cleanId, fullName: cleanName });
+  }
+
+  let inserted = 0;
+  let updated = 0;
+  const now = new Date().toISOString();
+
+  for (const row of deduped.values()) {
+    const idx = staffEmployeeDirectory.findIndex((e) => e.employeeId.trim().toUpperCase() === row.employeeId);
+    if (idx !== -1) {
+      staffEmployeeDirectory[idx] = {
+        ...staffEmployeeDirectory[idx],
+        employeeId: row.employeeId,
+        fullName: row.fullName,
+        department: row.department || undefined,
+        designation: row.designation || undefined,
+        phone: row.phone || undefined,
+        branchName: row.branchName || undefined,
+        status: row.status === 'inactive' ? 'inactive' : 'active',
+        notes: row.notes || undefined,
+        updatedAt: now,
+      };
+      updated++;
+    } else {
+      staffEmployeeDirectory.push({
+        id: `stdir-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+        employeeId: row.employeeId,
+        fullName: row.fullName,
+        department: row.department || undefined,
+        designation: row.designation || undefined,
+        phone: row.phone || undefined,
+        branchName: row.branchName || undefined,
+        status: row.status === 'inactive' ? 'inactive' : 'active',
+        notes: row.notes || undefined,
+        createdAt: now,
+        updatedAt: now,
+      });
+      inserted++;
+    }
+  }
+
+  saveStaffDirectoryToDisk();
+  logAuditEvent(
+    'STAFF_DIRECTORY_BULK_IMPORT',
+    'staff_directory',
+    'bulk',
+    `Bulk imported employee directory: ${inserted} inserted, ${updated} updated, ${skipped} skipped`
+  );
+
+  return sendSuccess(res, {
+    totalProcessed: deduped.size,
+    inserted,
+    updated,
+    skipped,
+  });
+});
+
+app.patch('/api/v1/staff-directory/:id/status', (req, res) => {
+  const actor = checkPreviewPermission(res, ['users:update', 'users:*'], 'Missing users:update permission');
+  if (!actor) return;
+
+  const schema = z.object({ status: z.enum(['active', 'inactive']) });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return sendError(res, 400, 'VALIDATION_ERROR', 'Status must be active or inactive');
+  }
+
+  const idx = staffEmployeeDirectory.findIndex((e) => e.id === req.params.id);
+  if (idx === -1) {
+    return sendError(res, 404, 'NOT_FOUND', 'Employee directory record not found');
+  }
+
+  staffEmployeeDirectory[idx] = {
+    ...staffEmployeeDirectory[idx],
+    status: parsed.data.status,
+    updatedAt: new Date().toISOString(),
+  };
+  saveStaffDirectoryToDisk();
+
+  logAuditEvent(
+    'STAFF_DIRECTORY_STATUS_CHANGED',
+    'staff_directory',
+    staffEmployeeDirectory[idx].id,
+    `Set employee ${staffEmployeeDirectory[idx].employeeId} status to ${parsed.data.status}`
+  );
+
+  return sendSuccess(res, staffEmployeeDirectory[idx]);
+});
+
+app.delete('/api/v1/staff-directory/:id', (req, res) => {
+  const actor = checkPreviewPermission(res, ['users:update', 'users:*'], 'Missing users:update permission');
+  if (!actor) return;
+
+  const idx = staffEmployeeDirectory.findIndex((e) => e.id === req.params.id);
+  if (idx === -1) {
+    return sendError(res, 404, 'NOT_FOUND', 'Employee directory record not found');
+  }
+
+  const removed = staffEmployeeDirectory.splice(idx, 1)[0];
+  saveStaffDirectoryToDisk();
+  logAuditEvent(
+    'STAFF_DIRECTORY_DELETED',
+    'staff_directory',
+    removed.id,
+    `Removed employee ${removed.employeeId} (${removed.fullName}) from discount directory`
+  );
+
+  return sendSuccess(res, { id: removed.id, deleted: true });
+});
+
+app.get('/api/v1/staff-directory/verify', (req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      ['billing:create', 'billing:read', 'payments:create', 'billing:*', 'invoices:*'],
+      'Missing billing permission'
+    )
+  ) {
+    return;
+  }
+
+  const employeeId = typeof req.query.employeeId === 'string' ? req.query.employeeId.trim() : '';
+  const rawCategory = typeof req.query.discountCategory === 'string' ? req.query.discountCategory.trim() : 'staff_own';
+  const discountCategory = rawCategory === 'staff_refer' ? 'staff_refer' : 'staff_own';
+
+  const result = verifyPreviewStaffEmployee(employeeId, discountCategory);
+  if (!result.ok) {
+    return sendError(res, result.statusCode, result.code, result.message);
+  }
+  return sendSuccess(res, result.data);
+});
+
+app.get('/api/v1/billing/discount-approvers', (req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      ['billing:create', 'payments:create', 'billing:*', 'invoices:*'],
+      'Missing billing permission'
+    )
+  ) {
+    return;
+  }
+
+  const preferredBranchId = typeof req.query.branchId === 'string' ? req.query.branchId : undefined;
+  const list = staffUsers
+    .filter((u) => u.status === 'active' && canPreviewUserApproveDiscount(u))
+    .map((u) => {
+      const phoneCheck = normalizeBdSmsPhone(u.phone || '');
+      return {
+        id: u.id,
+        name: u.name,
+        role: u.role,
+        branchId: u.branchId || '',
+        branchName: u.branchName || '',
+        maskedPhone: phoneCheck.valid ? maskPhoneNumber(phoneCheck.normalizedPhone) : 'No phone configured',
+        hasPhone: phoneCheck.valid,
+      };
+    });
+
+  if (preferredBranchId) {
+    list.sort((a, b) => (a.branchId === preferredBranchId ? 0 : 1) - (b.branchId === preferredBranchId ? 0 : 1));
+  }
+
+  return sendSuccess(res, list);
+});
+
+app.post('/api/v1/billing/discount-otp/request', (req, res) => {
+  const actor = checkPreviewPermission(
+    res,
+    ['billing:create', 'payments:create', 'billing:*', 'invoices:*'],
+    'Missing billing permission'
+  );
+  if (!actor) return;
+
+  const schema = z.object({
+    approverUserId: z.string().min(1),
+    discountPercent: z.number().min(0).max(100),
+    discountBDT: z.number().min(0),
+    patientName: z.string().max(120).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return sendError(res, 400, 'VALIDATION_ERROR', 'Invalid discount OTP request', parsed.error.format());
+  }
+
+  const approver = staffUsers.find((u) => u.id === parsed.data.approverUserId && u.status === 'active');
+  if (!approver) {
+    return sendError(res, 404, 'APPROVER_NOT_FOUND', 'Selected Manager / Approver account was not found or is inactive.');
+  }
+  if (!canPreviewUserApproveDiscount(approver)) {
+    return sendError(res, 403, 'FORBIDDEN', 'Selected staff member does not have Manager Discount Approval authority.');
+  }
+
+  const phoneCheck = normalizeBdSmsPhone(approver.phone || '');
+  const masked = phoneCheck.valid ? maskPhoneNumber(phoneCheck.normalizedPhone) : approver.phone || 'Manager Phone';
+
+  const otpCode = String(crypto.randomInt(100000, 999999));
+  const challengeId = `dotp-${Date.now()}-${crypto.randomBytes(8).toString('hex')}`;
+  const otpHash = crypto.createHash('sha256').update(otpCode).digest('hex');
+
+  previewDiscountOtpChallenges.set(challengeId, {
+    challengeId,
+    requestedByUserId: actor.id,
+    approverUserId: approver.id,
+    approverName: approver.name,
+    approverRole: approver.role,
+    authorizedDiscountPercent: Number(parsed.data.discountPercent.toFixed(2)),
+    authorizedDiscountBDT: Number(parsed.data.discountBDT.toFixed(2)),
+    otpHash,
+    attempts: 0,
+    expiresAt: Date.now() + 5 * 60_000,
+  });
+
+  logAuditEvent(
+    'DISCOUNT_OTP_REQUESTED',
+    'billing',
+    challengeId,
+    `Requested ${parsed.data.discountPercent.toFixed(1)}% (BDT ${Math.round(parsed.data.discountBDT)}) discount OTP from ${approver.name}`
+  );
+
+  return sendSuccess(res, {
+    challengeId,
+    approverId: approver.id,
+    approverName: approver.name,
+    maskedPhone: masked,
+    expiresInMinutes: 5,
+    smsDispatched: false,
+    previewOtp: otpCode,
+  });
+});
+
+app.post('/api/v1/billing/discount-otp/verify', (req, res) => {
+  const actor = checkPreviewPermission(
+    res,
+    ['billing:create', 'payments:create', 'billing:*', 'invoices:*'],
+    'Missing billing permission'
+  );
+  if (!actor) return;
+
+  const schema = z.object({
+    challengeId: z.string().min(1),
+    otpCode: z.string().trim().min(4).max(10),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return sendError(res, 400, 'VALIDATION_ERROR', 'Challenge ID and 6-digit OTP code are required');
+  }
+
+  const ch = previewDiscountOtpChallenges.get(parsed.data.challengeId);
+  if (!ch || ch.expiresAt <= Date.now()) {
+    if (ch) previewDiscountOtpChallenges.delete(parsed.data.challengeId);
+    return sendError(res, 401, 'OTP_EXPIRED', 'Discount OTP expired or invalid. Please request a new OTP.');
+  }
+  if (ch.requestedByUserId !== actor.id) {
+    return sendError(res, 403, 'FORBIDDEN', 'This discount OTP challenge belongs to a different cashier session.');
+  }
+  if (ch.attempts >= 5) {
+    previewDiscountOtpChallenges.delete(parsed.data.challengeId);
+    return sendError(res, 429, 'TOO_MANY_REQUESTS', 'Too many incorrect OTP attempts. Please request a fresh Manager OTP.');
+  }
+
+  const suppliedHash = crypto.createHash('sha256').update(parsed.data.otpCode.trim()).digest('hex');
+  const bufA = Buffer.from(suppliedHash, 'utf8');
+  const bufB = Buffer.from(ch.otpHash, 'utf8');
+  if (bufA.length !== bufB.length || !crypto.timingSafeEqual(bufA, bufB)) {
+    ch.attempts += 1;
+    const remaining = Math.max(0, 5 - ch.attempts);
+    if (remaining === 0) previewDiscountOtpChallenges.delete(parsed.data.challengeId);
+    return sendError(
+      res,
+      remaining > 0 ? 401 : 429,
+      remaining > 0 ? 'INVALID_OTP' : 'TOO_MANY_REQUESTS',
+      remaining > 0
+        ? `Incorrect 6-digit Manager OTP (${remaining} attempt${remaining === 1 ? '' : 's'} remaining).`
+        : 'Too many incorrect OTP attempts. Please request a fresh Manager OTP.'
+    );
+  }
+
+  previewDiscountOtpChallenges.delete(parsed.data.challengeId);
+  const approvalToken = `dauth-${crypto.randomBytes(16).toString('hex')}`;
+  const expiresAtMs = Date.now() + 10 * 60_000;
+  previewDiscountApprovalTokens.set(approvalToken, {
+    approvalToken,
+    requestedByUserId: actor.id,
+    approverUserId: ch.approverUserId,
+    approverName: ch.approverName,
+    approverRole: ch.approverRole,
+    authorizedDiscountPercent: ch.authorizedDiscountPercent,
+    authorizedDiscountBDT: ch.authorizedDiscountBDT,
+    expiresAt: expiresAtMs,
+  });
+
+  logAuditEvent(
+    'DISCOUNT_OTP_VERIFIED',
+    'billing',
+    approvalToken,
+    `Manager OTP verified by ${ch.approverName} for up to ${ch.authorizedDiscountPercent}% (BDT ${ch.authorizedDiscountBDT})`
+  );
+
+  return sendSuccess(res, {
+    approved: true,
+    approvalToken,
+    approverId: ch.approverUserId,
+    approverName: ch.approverName,
+    authorizedDiscountPercent: ch.authorizedDiscountPercent,
+    authorizedDiscountBDT: ch.authorizedDiscountBDT,
+    expiresAt: new Date(expiresAtMs).toISOString(),
+  });
+});
+
+// -------------------------------------------------------------
+// Endpoints: Patient Prepaid Advance Wallet (Preview/File Fallback)
+// -------------------------------------------------------------
+
+app.get('/api/v1/patients/:id/advance-wallet', (req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      ['invoices:read', 'billing:read', 'billing:create', 'patients:read', 'billing:*', 'invoices:*'],
+      'Missing billing or patient read permission'
+    )
+  ) {
+    return;
+  }
+  const summary = derivePreviewPatientWallet(String(req.params.id));
+  return sendSuccess(res, summary);
+});
+
+app.post('/api/v1/patients/:id/advance-wallet/deposit', checkIdempotency, (req, res) => {
+  const actor = checkPreviewPermission(
+    res,
+    ['billing:create', 'payments:create', 'billing:*', 'invoices:*'],
+    'Missing billing:create permission'
+  );
+  if (!actor) return;
+
+  const schema = z.object({
+    amountBDT: z.number().positive('Advance deposit amount must be greater than zero'),
+    method: z.enum(['cash', 'card', 'bkash', 'nagad', 'bank_transfer']),
+    branchId: z.string().optional(),
+    transactionRef: z.string().optional(),
+    notes: z.string().max(400).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return sendError(res, 400, 'VALIDATION_ERROR', 'Invalid advance deposit payload', parsed.error.format());
+  }
+
+  const pt = resolvePatientRecord(String(req.params.id));
+  if (!pt) {
+    return sendError(res, 404, 'NOT_FOUND', 'Patient not found');
+  }
+
+  const branch = resolvePrototypeBranch(parsed.data.branchId || pt.branchId || actor.branchId);
+  const current = derivePreviewPatientWallet(pt.id);
+  const amt = Number(Number(parsed.data.amountBDT).toFixed(2));
+  const nextBalance = Number((current.balanceBDT + amt).toFixed(2));
+  const receiptNumber = `ADV-2026-${(advanceWalletTransactions.length + 1).toString().padStart(4, '0')}`;
+
+  const tx: AdvanceWalletTransaction = {
+    id: `adv-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+    patientId: pt.id,
+    patientName: pt.name,
+    patientPhone: pt.phone,
+    branchId: branch.id,
+    branchName: branch.name,
+    type: 'deposit',
+    amountBDT: amt,
+    balanceAfterBDT: nextBalance,
+    method: parsed.data.method,
+    receiptNumber,
+    transactionRef:
+      parsed.data.transactionRef || `${parsed.data.method.toUpperCase()}-${Math.floor(1000 + Math.random() * 9000)}`,
+    notes: parsed.data.notes?.trim() || 'Patient Prepaid Advance Deposit',
+    createdAt: new Date().toISOString(),
+    createdBy: actor.name,
+  };
+
+  advanceWalletTransactions.unshift(tx);
+  saveAdvanceWalletToDisk();
+
+  logAuditEvent(
+    'ADVANCE_WALLET_DEPOSIT',
+    'patient_advance_wallet',
+    pt.id,
+    `Collected ৳ ${amt.toLocaleString()} advance deposit via ${parsed.data.method} (${receiptNumber}) for ${pt.name}. New Advance Balance: ৳ ${nextBalance.toLocaleString()}`
+  );
+
+  const wallet = derivePreviewPatientWallet(pt.id);
+  const idempotencyKey = req.headers['idempotency-key'] as string;
+  saveIdempotency(idempotencyKey, 201, { data: { wallet, transaction: tx } });
+
+  return sendSuccess(res, { wallet, transaction: tx }, {}, 201);
+});
+
+app.get('/api/v1/advance-wallet/transactions', (req, res) => {
+  if (
+    !checkPreviewPermission(
+      res,
+      ['invoices:read', 'billing:read', 'billing:create', 'reports:read', 'billing:*', 'invoices:*'],
+      'Missing permission to read advance wallet ledger'
+    )
+  ) {
+    return;
+  }
+  const branchId = typeof req.query.branchId === 'string' ? req.query.branchId : undefined;
+  const patientId = typeof req.query.patientId === 'string' ? req.query.patientId : undefined;
+  let list = [...advanceWalletTransactions];
+  if (branchId && branchId !== 'all') {
+    list = list.filter((t) => t.branchId === branchId);
+  }
+  if (patientId) {
+    list = list.filter((t) => t.patientId === patientId);
+  }
+  list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  return sendSuccess(res, list);
 });
 
 // Central API Error Handler

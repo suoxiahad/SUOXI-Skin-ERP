@@ -405,7 +405,35 @@ export interface PackageDeduction {
   nextSessionNotes?: string;
 }
 
-export type PaymentMethod = 'cash' | 'card' | 'bkash' | 'nagad' | 'bank_transfer';
+export type PaymentMethod = 'cash' | 'card' | 'bkash' | 'nagad' | 'bank_transfer' | 'wallet';
+
+export interface AdvanceWalletTransaction {
+  id: string;
+  patientId: string;
+  patientName?: string;
+  patientPhone?: string;
+  branchId: string;
+  branchName?: string;
+  type: 'deposit' | 'deduction' | 'refund' | 'reversal';
+  amountBDT: number;
+  balanceAfterBDT: number;
+  method: PaymentMethod;
+  receiptNumber: string;
+  transactionRef?: string;
+  invoiceId?: string;
+  invoiceNumber?: string;
+  notes?: string;
+  createdAt: string;
+  createdBy: string;
+}
+
+export interface PatientAdvanceWalletSummary {
+  patientId: string;
+  balanceBDT: number;
+  totalDepositedBDT: number;
+  totalDeductedBDT: number;
+  transactions: AdvanceWalletTransaction[];
+}
 
 export interface PaymentRecord {
   id: string;
@@ -461,6 +489,51 @@ export interface Invoice {
   paymentMethod?: string;
   bankName?: string;
   accountNumber?: string;
+  discountCategory?: StaffDiscountCategory;
+  staffEmployeeId?: string;
+  staffEmployeeName?: string;
+  staffDepartment?: string;
+  discountAuthorizedBy?: string;
+  walletUsedBDT?: number;
+  bundlePackageIds?: string[];
+}
+
+export type StaffDiscountCategory = 'general' | 'staff_own' | 'staff_refer';
+
+export interface StaffDirectoryEmployee {
+  id: string;
+  employeeId: string;
+  fullName: string;
+  department?: string;
+  designation?: string;
+  phone?: string;
+  branchName?: string;
+  status: 'active' | 'inactive';
+  notes?: string;
+  ownUsedThisMonth?: number;
+  referUsedThisMonth?: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StaffDiscountVerifyResult {
+  employeeId: string;
+  fullName: string;
+  department: string;
+  designation: string;
+  phone?: string;
+  branchName?: string;
+  status: 'active' | 'inactive';
+  source: 'directory' | 'staff_user';
+  discountCategory: 'staff_own' | 'staff_refer';
+  maxAllowedPercent: number;
+  monthlyLimit: number;
+  usedThisMonth: number;
+  remainingThisMonth: number | null;
+  monthlyLimitExceeded: boolean;
+  ownUsedThisMonth: number;
+  referUsedThisMonth: number;
+  currentMonthLabel: string;
 }
 
 export interface InvoiceRefund {
@@ -949,6 +1022,10 @@ export interface ClinicSecuritySettings {
   minPasswordLength: number; // 8
   requireSpecialCharacter: boolean;
   maxDiscountPercentWithoutApproval: number; // e.g. 5
+  staffOwnMaxDiscountPercent: number; // e.g. 25
+  staffReferMaxDiscountPercent: number; // e.g. 10
+  staffOwnMonthlyUsageLimit: number; // e.g. 2 per month (0 = unlimited)
+  staffReferMonthlyUsageLimit: number; // e.g. 5 per month (0 = unlimited)
   patientPortalLinkExpiryHours: number; // e.g. 24
   patientPortalOtpExpiryMinutes: number; // e.g. 5
   allowDataExport: boolean;
@@ -982,6 +1059,10 @@ export interface ActiveSessionRecord {
 export interface ClinicPolicySummary {
   allowDataExport: boolean;
   maxDiscountPercentWithoutApproval: number;
+  staffOwnMaxDiscountPercent: number;
+  staffReferMaxDiscountPercent: number;
+  staffOwnMonthlyUsageLimit: number;
+  staffReferMonthlyUsageLimit: number;
   maskPatientMobileInCallCenter: boolean;
   sessionTimeoutMinutes: number;
 }

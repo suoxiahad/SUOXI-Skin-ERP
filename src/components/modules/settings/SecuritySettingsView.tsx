@@ -1178,6 +1178,98 @@ export const SecuritySettingsView: React.FC = () => {
                   Validity window of login 6-digit SMS verification code.
                 </p>
               </div>
+
+              {/* Staff Own Max Discount Cap */}
+              <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-200 space-y-2">
+                <label className="block font-bold text-slate-800">
+                  Staff Own Max Discount Limit (%)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={100}
+                  value={security.staffOwnMaxDiscountPercent ?? 25}
+                  onChange={(e) =>
+                    setSecurity({
+                      ...security,
+                      staffOwnMaxDiscountPercent: Math.min(100, Math.max(0, Number(e.target.value) || 0)),
+                    })
+                  }
+                  className="w-full border border-slate-200 rounded-lg px-2.5 py-1.5 bg-white font-mono tabular-nums"
+                />
+                <p className="text-[11px] text-slate-500">
+                  Maximum discount allowed for Staff Own bills without Manager OTP clearance.
+                </p>
+              </div>
+
+              {/* Staff Refer Max Discount Cap */}
+              <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-200 space-y-2">
+                <label className="block font-bold text-slate-800">
+                  Staff Refer Max Discount Limit (%)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={100}
+                  value={security.staffReferMaxDiscountPercent ?? 10}
+                  onChange={(e) =>
+                    setSecurity({
+                      ...security,
+                      staffReferMaxDiscountPercent: Math.min(100, Math.max(0, Number(e.target.value) || 0)),
+                    })
+                  }
+                  className="w-full border border-slate-200 rounded-lg px-2.5 py-1.5 bg-white font-mono tabular-nums"
+                />
+                <p className="text-[11px] text-slate-500">
+                  Maximum discount allowed for Staff Refer bills without Manager OTP clearance.
+                </p>
+              </div>
+
+              {/* Staff Own Monthly Usage Limit */}
+              <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-200 space-y-2">
+                <label className="block font-bold text-slate-800">
+                  Staff Own Monthly Limit (Uses / Month)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={50}
+                  value={security.staffOwnMonthlyUsageLimit ?? 2}
+                  onChange={(e) =>
+                    setSecurity({
+                      ...security,
+                      staffOwnMonthlyUsageLimit: Math.min(50, Math.max(0, Math.floor(Number(e.target.value) || 0))),
+                    })
+                  }
+                  className="w-full border border-slate-200 rounded-lg px-2.5 py-1.5 bg-white font-mono tabular-nums"
+                />
+                <p className="text-[11px] text-slate-500">
+                  Monthly Staff Own discount uses allowed per Employee ID before requiring Manager OTP (0 = unlimited).
+                </p>
+              </div>
+
+              {/* Staff Refer Monthly Usage Limit */}
+              <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-200 space-y-2">
+                <label className="block font-bold text-slate-800">
+                  Staff Refer Monthly Limit (Uses / Month)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={100}
+                  value={security.staffReferMonthlyUsageLimit ?? 5}
+                  onChange={(e) =>
+                    setSecurity({
+                      ...security,
+                      staffReferMonthlyUsageLimit: Math.min(100, Math.max(0, Math.floor(Number(e.target.value) || 0))),
+                    })
+                  }
+                  className="w-full border border-slate-200 rounded-lg px-2.5 py-1.5 bg-white font-mono tabular-nums"
+                />
+                <p className="text-[11px] text-slate-500">
+                  Monthly Staff Refer discount uses allowed per Employee ID before requiring Manager OTP (0 = unlimited).
+                </p>
+              </div>
             </div>
           </form>
 

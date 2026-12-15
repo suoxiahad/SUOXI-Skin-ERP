@@ -19,17 +19,19 @@ import {
   Building2,
   FileSpreadsheet,
   Layers,
+  BadgeCheck,
+  Wallet,
 } from 'lucide-react';
 import { useApp } from '../../../context/AppContext.tsx';
 import { api } from '../../../api/client.ts';
-import type { InventoryItem, Invoice, InvoiceRefund } from '../../../types/index.ts';
+import type { AdvanceWalletTransaction, InventoryItem, Invoice, InvoiceRefund } from '../../../types/index.ts';
 import { formatDateDhaka } from '../../../utils/format.ts';
 import { TableSkeleton } from '../../common/Skeleton.tsx';
 import { A4InvoiceModal } from './A4InvoiceModal.tsx';
 import { ReportPrintHeader, ReportPrintFooter } from '../../common/ReportPrintHeader.tsx';
 
 type DateFilterPreset = 'today' | 'yesterday' | 'this_week' | 'this_month' | 'all' | 'custom';
-type ActiveTab = 'summary' | 'treatment_wise' | 'product_wise';
+type ActiveTab = 'summary' | 'treatment_wise' | 'product_wise' | 'staff_discounts' | 'cash_ledger';
 
 export const formatTableNumber = (val: number | undefined | null): string => {
   if (val === undefined || val === null || isNaN(val)) return '0';
@@ -63,6 +65,7 @@ export const SalesReportView: React.FC = () => {
   const [activeTab, setActiveTab] = useState<ActiveTab>('summary');
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [refunds, setRefunds] = useState<InvoiceRefund[]>([]);
+  const [advanceTransactions, setAdvanceTransactions] = useState<AdvanceWalletTransaction[]>([]);
   const [inventoryItems, setInventoryItems] = useState<InventoryItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [allowDataExport, setAllowDataExport] = useState(true);
@@ -75,6 +78,7 @@ export const SalesReportView: React.FC = () => {
   // Search & Branch Filter
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedBranch, setSelectedBranch] = useState(activeBranchId && activeBranchId !== 'all' ? activeBranchId : 'all');
+  const [staffDiscountTypeFilter, setStaffDiscountTypeFilter] = useState<'all' | 'staff_own' | 'staff_refer'>('all');
 
   useEffect(() => {
     if (activeBranchId && activeBranchId !== 'all') {
@@ -102,14 +106,16 @@ export const SalesReportView: React.FC = () => {
   const fetchInvoices = async () => {
     setIsLoading(true);
     try {
-      const [list, refList, invList] = await Promise.all([
+      const [list, refList, invList, advList] = await Promise.all([
         api.invoices.list(),
         api.invoices.listRefunds().catch(() => [] as InvoiceRefund[]),
         api.inventory.list().catch(() => [] as InventoryItem[]),
+        api.advanceWallet.listTransactions().catch(() => [] as AdvanceWalletTransaction[]),
       ]);
       setInvoices(list);
       setRefunds(refList);
       setInventoryItems(invList);
+      setAdvanceTransactions(advList);
     } catch (err: unknown) {
       addToast({
         type: 'error',
@@ -129,42 +135,39 @@ export const SalesReportView: React.FC = () => {
       .catch(() => undefined);
   }, []);
 
-  // Filter invoices by Date Range & Branch
-  const filteredInvoices = useMemo(() => {
-    return invoices.filter((inv) => {
-      // Ignore voided invoices for revenue reporting
-      if (inv.status === 'void') return false;
+  const matchesDateRange = (isoDateTime?: string): boolean => {
+    const d = isoDateTime ? isoDateTime.slice(0, 10) : '';
+    if (!d) return datePreset === 'all';
+    if (datePreset === 'today') return d === todayDhakaStr;
+    if (datePreset === 'yesterday') return d === yesterdayDhakaStr;
+    if (datePreset === 'this_week') return d >= weekAgoDhakaStr && d <= todayDhakaStr;
+    if (datePreset === 'this_month') return d.startsWith(currentMonthPrefix);
+    if (datePreset === 'custom') {
+      if (customStartDate && d < customStartDate) return false;
+      if (customEndDate && d > customEndDate) return false;
+      return true;
+    }
+    return true;
+  };
 
-      // Branch filter
+  // Non-void invoices filtered by Branch (all dates, used for Payment-Date cash collection tracking)
+  const branchValidInvoices = useMemo(() => {
+    return invoices.filter((inv) => {
+      if (inv.status === 'void') return false;
       if (selectedBranch !== 'all' && inv.branchId !== selectedBranch && inv.branchName !== selectedBranch) {
         return false;
       }
-
-      // Date filter
-      const invDate = inv.createdAt ? inv.createdAt.slice(0, 10) : '';
-      if (!invDate) return true;
-
-      if (datePreset === 'today') {
-        return invDate === todayDhakaStr;
-      }
-      if (datePreset === 'yesterday') {
-        return invDate === yesterdayDhakaStr;
-      }
-      if (datePreset === 'this_week') {
-        return invDate >= weekAgoDhakaStr && invDate <= todayDhakaStr;
-      }
-      if (datePreset === 'this_month') {
-        return invDate.startsWith(currentMonthPrefix);
-      }
-      if (datePreset === 'custom') {
-        if (customStartDate && invDate < customStartDate) return false;
-        if (customEndDate && invDate > customEndDate) return false;
-        return true;
-      }
-
       return true;
     });
-  }, [invoices, selectedBranch, datePreset, todayDhakaStr, yesterdayDhakaStr, weekAgoDhakaStr, currentMonthPrefix, customStartDate, customEndDate]);
+  }, [invoices, selectedBranch]);
+
+  // Filter invoices by Date Range & Branch (Invoice Booked Date)
+  const filteredInvoices = useMemo(() => {
+    return branchValidInvoices.filter((inv) => {
+      if (!inv.createdAt) return true;
+      return matchesDateRange(inv.createdAt);
+    });
+  }, [branchValidInvoices, datePreset, todayDhakaStr, yesterdayDhakaStr, weekAgoDhakaStr, currentMonthPrefix, customStartDate, customEndDate]);
 
   // Classification Helper: Trust explicit itemType first, then fallback to description keywords for legacy rows
   const classifyInvoiceItem = (it: Invoice['items'][number]): 'product' | 'package' | 'procedure' => {
@@ -208,8 +211,8 @@ export const SalesReportView: React.FC = () => {
     return map;
   }, [inventoryItems]);
 
-  // 1. Sales Report Summary Data (Strict live numbers)
-  const salesSummary = useMemo(() => {
+  // 1. Sales Report Summary + Payment-Date Cash Collection & Advance Ledger
+  const { salesSummary, cashLedgerRows } = useMemo(() => {
     let totalAestheticIncome = 0;
     let packageSales = 0;
     let totalDiscount = 0;
@@ -217,14 +220,8 @@ export const SalesReportView: React.FC = () => {
     let productSales = 0;
     let retailCogs = 0;
     let totalDue = 0;
-    let totalCollection = 0;
-    let dueReceived = 0;
 
-    const invoiceIdsSet = new Set(filteredInvoices.map((i) => i.id));
-    const totalRefunded = refunds
-      .filter((r) => invoiceIdsSet.has(r.invoiceId) && (r.status === 'approved' || r.status === 'completed'))
-      .reduce((sum, r) => sum + Number(r.amountBDT || 0), 0);
-
+    // Booked revenue metrics from invoices created in selected date range
     filteredInvoices.forEach((inv) => {
       let invAestheticGross = 0;
       let invAestheticDiscount = 0;
@@ -251,7 +248,6 @@ export const SalesReportView: React.FC = () => {
         }
       });
 
-      // Overall invoice discount (if any extra at invoice level)
       const overallInvDiscount = inv.discountBDT || 0;
       const extraDiscount = Math.max(0, overallInvDiscount - invAestheticDiscount);
 
@@ -259,42 +255,172 @@ export const SalesReportView: React.FC = () => {
       totalDiscount += invAestheticDiscount + extraDiscount;
       productSales += invProductTotal;
       totalDue += inv.dueAmountBDT || 0;
+    });
 
-      // Actual cash/card/mfs collections on this invoice (real paidAmountBDT already nets refunds)
-      totalCollection += inv.paidAmountBDT || 0;
-      if (inv.payments && inv.payments.length > 0) {
-        inv.payments.forEach((p) => {
-          if (p.status === 'valid') {
-            const payDate = p.paidAt ? p.paidAt.slice(0, 10) : '';
-            const invDate = inv.createdAt ? inv.createdAt.slice(0, 10) : '';
-            if (payDate && invDate && payDate > invDate) {
-              dueReceived += p.amountBDT;
-            }
-          }
+    // Payment-Date Cash / Bank / MFS Collection across ALL branch invoices (captures prior-day Due Received today!)
+    let sameDayCashReceived = 0;
+    let dueReceived = 0;
+    let advanceDeposits = 0;
+    let advanceRedeemed = 0;
+    const channelTotals = {
+      cash: 0,
+      card: 0,
+      bkash: 0,
+      nagad: 0,
+      bank_transfer: 0,
+    };
+
+    const ledger: Array<{
+      id: string;
+      paidAt: string;
+      receiptNumber: string;
+      entryType: 'same_day_sale' | 'due_recovery' | 'advance_deposit' | 'wallet_redemption';
+      invoice?: Invoice;
+      referenceLabel: string;
+      patientName: string;
+      method: string;
+      amountBDT: number;
+      isCashInflow: boolean;
+    }> = [];
+
+    const branchInvIds = new Set(branchValidInvoices.map((i) => i.id));
+    branchValidInvoices.forEach((inv) => {
+      const invDate = (inv.createdAt || '').slice(0, 10);
+      (inv.payments || []).forEach((p) => {
+        if (p.status !== 'valid') return;
+        const payTimestamp = p.paidAt || inv.createdAt;
+        if (!matchesDateRange(payTimestamp)) return;
+        const payDate = (payTimestamp || '').slice(0, 10);
+        const amt = Number(p.amountBDT || 0);
+
+        if (p.method === 'wallet') {
+          advanceRedeemed += amt;
+          ledger.push({
+            id: p.id,
+            paidAt: payTimestamp,
+            receiptNumber: p.receiptNumber,
+            entryType: 'wallet_redemption',
+            invoice: inv,
+            referenceLabel: inv.invoiceNumber,
+            patientName: inv.patientName,
+            method: 'wallet',
+            amountBDT: amt,
+            isCashInflow: false,
+          });
+          return;
+        }
+
+        const isDueRecovery = Boolean(payDate && invDate && payDate > invDate);
+        if (isDueRecovery) {
+          dueReceived += amt;
+        } else {
+          sameDayCashReceived += amt;
+        }
+
+        if (p.method === 'cash') channelTotals.cash += amt;
+        else if (p.method === 'card') channelTotals.card += amt;
+        else if (p.method === 'bkash') channelTotals.bkash += amt;
+        else if (p.method === 'nagad') channelTotals.nagad += amt;
+        else if (p.method === 'bank_transfer') channelTotals.bank_transfer += amt;
+
+        ledger.push({
+          id: p.id,
+          paidAt: payTimestamp,
+          receiptNumber: p.receiptNumber,
+          entryType: isDueRecovery ? 'due_recovery' : 'same_day_sale',
+          invoice: inv,
+          referenceLabel: inv.invoiceNumber,
+          patientName: inv.patientName,
+          method: p.method,
+          amountBDT: amt,
+          isCashInflow: true,
+        });
+      });
+    });
+
+    // Advance Wallet Deposits collected in date range & branch (real cash/bank inflow on deposit date)
+    advanceTransactions.forEach((tx) => {
+      if (selectedBranch !== 'all' && tx.branchId !== selectedBranch && tx.branchName !== selectedBranch) {
+        return;
+      }
+      if (!matchesDateRange(tx.createdAt)) return;
+      const amt = Number(tx.amountBDT || 0);
+      if (tx.type === 'deposit') {
+        advanceDeposits += amt;
+        if (tx.method === 'cash') channelTotals.cash += amt;
+        else if (tx.method === 'card') channelTotals.card += amt;
+        else if (tx.method === 'bkash') channelTotals.bkash += amt;
+        else if (tx.method === 'nagad') channelTotals.nagad += amt;
+        else if (tx.method === 'bank_transfer') channelTotals.bank_transfer += amt;
+
+        ledger.push({
+          id: tx.id,
+          paidAt: tx.createdAt,
+          receiptNumber: tx.receiptNumber,
+          entryType: 'advance_deposit',
+          referenceLabel: tx.notes || 'Prepaid Advance Wallet',
+          patientName: tx.patientName || tx.patientId,
+          method: tx.method,
+          amountBDT: amt,
+          isCashInflow: true,
         });
       }
     });
 
+    // Refunds processed on Payment Date (within branch invoices)
+    const totalRefunded = refunds
+      .filter((r) => {
+        if (!branchInvIds.has(r.invoiceId)) return false;
+        if (r.status !== 'approved' && r.status !== 'completed') return false;
+        return matchesDateRange(r.paidAt || r.createdAt);
+      })
+      .reduce((sum, r) => sum + Number(r.amountBDT || 0), 0);
+
+    ledger.sort((a, b) => new Date(b.paidAt).getTime() - new Date(a.paidAt).getTime());
+
     netPatientRevenue = Math.max(0, totalAestheticIncome - totalDiscount);
     const totalRevenue = netPatientRevenue + productSales;
     const retailGrossMargin = productSales - retailCogs;
+    const totalCollection = Math.max(0, sameDayCashReceived + dueReceived + advanceDeposits - totalRefunded);
 
     return {
-      totalInvoice: filteredInvoices.length,
-      totalAestheticIncome,
-      packageSales,
-      discount: totalDiscount,
-      netPatientRevenue,
-      productSales,
-      retailCogs,
-      retailGrossMargin,
-      totalRevenue,
-      due: totalDue,
-      dueReceived,
-      totalRefunded,
-      totalCollection,
+      cashLedgerRows: ledger,
+      salesSummary: {
+        totalInvoice: filteredInvoices.length,
+        totalAestheticIncome,
+        packageSales,
+        discount: totalDiscount,
+        netPatientRevenue,
+        productSales,
+        retailCogs,
+        retailGrossMargin,
+        totalRevenue,
+        due: totalDue,
+        sameDayCashReceived,
+        dueReceived,
+        advanceDeposits,
+        advanceRedeemed,
+        totalRefunded,
+        totalCollection,
+        channelTotals,
+      },
     };
-  }, [filteredInvoices, refunds, inventoryCostById, inventoryCostByName]);
+  }, [
+    filteredInvoices,
+    branchValidInvoices,
+    advanceTransactions,
+    refunds,
+    inventoryCostById,
+    inventoryCostByName,
+    selectedBranch,
+    datePreset,
+    todayDhakaStr,
+    yesterdayDhakaStr,
+    weekAgoDhakaStr,
+    currentMonthPrefix,
+    customStartDate,
+    customEndDate,
+  ]);
 
   // 2. Item-Wise Treatment Sales Report Data (Matching Image 2)
   const treatmentWiseData = useMemo<TreatmentReportRow[]>(() => {
@@ -422,6 +548,110 @@ export const SalesReportView: React.FC = () => {
     };
   }, [productWiseData]);
 
+  // 4. Staff Discount (Own & Refer) Audit Data
+  const staffDiscountRows = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return filteredInvoices
+      .filter((inv) => {
+        if (inv.discountCategory !== 'staff_own' && inv.discountCategory !== 'staff_refer') return false;
+        if (staffDiscountTypeFilter !== 'all' && inv.discountCategory !== staffDiscountTypeFilter) return false;
+        if (!q) return true;
+        return (
+          (inv.staffEmployeeId && inv.staffEmployeeId.toLowerCase().includes(q)) ||
+          (inv.staffEmployeeName && inv.staffEmployeeName.toLowerCase().includes(q)) ||
+          (inv.staffDepartment && inv.staffDepartment.toLowerCase().includes(q)) ||
+          inv.invoiceNumber.toLowerCase().includes(q) ||
+          inv.patientName.toLowerCase().includes(q)
+        );
+      })
+      .map((inv, idx) => ({
+        slNo: idx + 1,
+        invoice: inv,
+        discountCategory: inv.discountCategory as 'staff_own' | 'staff_refer',
+        employeeId: inv.staffEmployeeId || '—',
+        employeeName: inv.staffEmployeeName || '—',
+        department: inv.staffDepartment || '—',
+        authorizedBy: inv.discountAuthorizedBy || 'Within Limit',
+        subtotalBDT: Number(inv.subtotalBDT || 0),
+        discountBDT: Number(inv.discountBDT || 0),
+        netTotalBDT: Number(inv.totalAmountBDT || 0),
+      }));
+  }, [filteredInvoices, staffDiscountTypeFilter, searchQuery]);
+
+  const staffEmployeeSummary = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        employeeId: string;
+        employeeName: string;
+        department: string;
+        ownCount: number;
+        referCount: number;
+        ownDiscountBDT: number;
+        referDiscountBDT: number;
+        totalDiscountBDT: number;
+        totalNetBillBDT: number;
+      }
+    >();
+
+    staffDiscountRows.forEach((row) => {
+      const key = row.employeeId !== '—' ? row.employeeId : `${row.employeeName}-${row.slNo}`;
+      const existing = map.get(key) || {
+        employeeId: row.employeeId,
+        employeeName: row.employeeName,
+        department: row.department,
+        ownCount: 0,
+        referCount: 0,
+        ownDiscountBDT: 0,
+        referDiscountBDT: 0,
+        totalDiscountBDT: 0,
+        totalNetBillBDT: 0,
+      };
+      if (row.discountCategory === 'staff_own') {
+        existing.ownCount += 1;
+        existing.ownDiscountBDT += row.discountBDT;
+      } else {
+        existing.referCount += 1;
+        existing.referDiscountBDT += row.discountBDT;
+      }
+      existing.totalDiscountBDT += row.discountBDT;
+      existing.totalNetBillBDT += row.netTotalBDT;
+      map.set(key, existing);
+    });
+
+    return Array.from(map.values()).sort((a, b) => b.totalDiscountBDT - a.totalDiscountBDT);
+  }, [staffDiscountRows]);
+
+  const staffDiscountTotals = useMemo(() => {
+    const ownRows = staffDiscountRows.filter((r) => r.discountCategory === 'staff_own');
+    const referRows = staffDiscountRows.filter((r) => r.discountCategory === 'staff_refer');
+    const ownDiscountBDT = ownRows.reduce((s, r) => s + r.discountBDT, 0);
+    const referDiscountBDT = referRows.reduce((s, r) => s + r.discountBDT, 0);
+    const totalNetBillBDT = staffDiscountRows.reduce((s, r) => s + r.netTotalBDT, 0);
+    return {
+      totalInvoices: staffDiscountRows.length,
+      ownCount: ownRows.length,
+      referCount: referRows.length,
+      ownDiscountBDT,
+      referDiscountBDT,
+      totalDiscountBDT: ownDiscountBDT + referDiscountBDT,
+      totalNetBillBDT,
+      uniqueStaffCount: staffEmployeeSummary.length,
+    };
+  }, [staffDiscountRows, staffEmployeeSummary]);
+
+  const filteredCashLedgerRows = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return cashLedgerRows;
+    return cashLedgerRows.filter(
+      (row) =>
+        row.receiptNumber.toLowerCase().includes(q) ||
+        row.patientName.toLowerCase().includes(q) ||
+        row.referenceLabel.toLowerCase().includes(q) ||
+        row.method.toLowerCase().includes(q)
+    );
+  }, [cashLedgerRows, searchQuery]);
+
   // CSV Export for Sales Reports
   const handleExportCSV = () => {
     if (!allowDataExport) {
@@ -445,8 +675,10 @@ export const SalesReportView: React.FC = () => {
         'Product Sales (BDT)',
         'Total Revenue (BDT)',
         'Due (BDT)',
-        'Due Received (BDT)',
-        'Total Collection (BDT)',
+        'Due Received by Payment Date (BDT)',
+        'Advance Wallet Deposits (BDT)',
+        'Advance Wallet Redeemed Non-Cash (BDT)',
+        'Total Cash Collection (BDT)',
       ];
       rows = [
         [
@@ -458,6 +690,8 @@ export const SalesReportView: React.FC = () => {
           salesSummary.totalRevenue,
           salesSummary.due,
           salesSummary.dueReceived,
+          salesSummary.advanceDeposits,
+          salesSummary.advanceRedeemed,
           salesSummary.totalCollection,
         ],
       ];
@@ -480,7 +714,7 @@ export const SalesReportView: React.FC = () => {
         r.discount,
         r.netRevenue,
       ]);
-    } else {
+    } else if (activeTab === 'product_wise') {
       headers = [
         'SL. No.',
         'Product Name',
@@ -498,6 +732,47 @@ export const SalesReportView: React.FC = () => {
         r.totalValue,
         r.discount,
         r.netRevenue,
+      ]);
+    } else if (activeTab === 'cash_ledger') {
+      headers = ['Payment Date', 'Receipt #', 'Entry Type', 'Patient', 'Reference / Invoice', 'Method', 'Amount (BDT)', 'Cash Inflow?'];
+      rows = filteredCashLedgerRows.map((r) => [
+        formatDateDhaka(r.paidAt),
+        r.receiptNumber,
+        r.entryType,
+        `"${r.patientName.replace(/"/g, '""')}"`,
+        `"${r.referenceLabel.replace(/"/g, '""')}"`,
+        r.method.toUpperCase(),
+        r.amountBDT,
+        r.isCashInflow ? 'YES' : 'NO (Advance Redemption)',
+      ]);
+    } else {
+      headers = [
+        'SL. No.',
+        'Invoice No.',
+        'Date',
+        'Discount Type',
+        'Employee ID',
+        'Staff Name',
+        'Department',
+        'Patient Name',
+        'Subtotal (BDT)',
+        'Staff Discount (BDT)',
+        'Net Bill (BDT)',
+        'Authorized By',
+      ];
+      rows = staffDiscountRows.map((r) => [
+        r.slNo,
+        r.invoice.invoiceNumber,
+        formatDateDhaka(r.invoice.createdAt),
+        r.discountCategory === 'staff_own' ? 'Staff Own' : 'Staff Refer',
+        `"${r.employeeId.replace(/"/g, '""')}"`,
+        `"${r.employeeName.replace(/"/g, '""')}"`,
+        `"${r.department.replace(/"/g, '""')}"`,
+        `"${r.invoice.patientName.replace(/"/g, '""')}"`,
+        r.subtotalBDT,
+        r.discountBDT,
+        r.netTotalBDT,
+        `"${r.authorizedBy.replace(/"/g, '""')}"`,
       ]);
     }
 
@@ -541,7 +816,11 @@ export const SalesReportView: React.FC = () => {
       ? 'Sales Report Summary'
       : activeTab === 'treatment_wise'
       ? 'Item-Wise Treatment Sales Report'
-      : 'Item-Wise Product Sales Report';
+      : activeTab === 'product_wise'
+      ? 'Item-Wise Product Sales Report'
+      : activeTab === 'cash_ledger'
+      ? 'Cash Collection & Advance Wallet Ledger (By Payment Date)'
+      : 'Staff Discount (Own & Refer) Audit Report';
 
   return (
     <div className="w-full space-y-5 animate-in fade-in duration-150">
@@ -648,11 +927,11 @@ export const SalesReportView: React.FC = () => {
           </span>
         </div>
 
-        {/* Card 4: Net Collection */}
+        {/* Card 4: Net Collection (Payment Date Cash + MFS + Card + Advance Deposits) */}
         <div className="group p-5 rounded-2xl bg-gradient-to-br from-white via-slate-50/50 to-slate-100/70 border border-slate-200 shadow-2xs hover:shadow-md hover:-translate-y-1 transition-all duration-300 relative overflow-hidden">
           <div className="flex items-center justify-between">
             <span className="text-xs font-bold text-slate-700 uppercase tracking-wider">
-              {isBn ? 'নিট আদায়' : 'Net Collection'}
+              {isBn ? 'নগদ ও ব্যাংক আদায়' : 'Cash & Bank Collection'}
             </span>
             <div className="w-8 h-8 rounded-xl bg-slate-100 text-slate-700 flex items-center justify-center transition-transform group-hover:scale-105 shadow-2xs">
               <Receipt className="w-4 h-4" />
@@ -662,7 +941,9 @@ export const SalesReportView: React.FC = () => {
             {formatTableNumber(salesSummary.totalCollection)}
           </p>
           <span className="text-[11px] text-slate-500 block mt-1">
-            {isBn ? `বকেয়া: ${formatTableNumber(salesSummary.due)}` : `Outstanding due: ${formatTableNumber(salesSummary.due)}`}
+            {isBn
+              ? `ডিউ আদায়: ${formatTableNumber(salesSummary.dueReceived)} · অ্যাডভান্স: ${formatTableNumber(salesSummary.advanceDeposits)}`
+              : `Due Rec: ${formatTableNumber(salesSummary.dueReceived)} · Adv Dep: ${formatTableNumber(salesSummary.advanceDeposits)}`}
           </span>
         </div>
 
@@ -680,7 +961,11 @@ export const SalesReportView: React.FC = () => {
             {formatTableNumber(salesSummary.totalRefunded)}
           </p>
           <span className="text-[11px] text-purple-700 block mt-1">
-            {isBn ? 'নিট আদায় থেকে সমন্বয়কৃত' : 'Deducted from Net Collection'}
+            {salesSummary.advanceRedeemed > 0
+              ? `Wallet Used (Non-Cash): ${formatTableNumber(salesSummary.advanceRedeemed)}`
+              : isBn
+              ? 'নিট আদায় থেকে সমন্বয়কৃত'
+              : 'Deducted from Net Collection'}
           </span>
         </div>
       </div>
@@ -691,38 +976,62 @@ export const SalesReportView: React.FC = () => {
         <div className="border-b border-slate-200 bg-slate-50/70 p-2.5 flex items-center gap-2 flex-wrap">
           <button
             onClick={() => setActiveTab('summary')}
-            className={`flex-1 sm:flex-none px-5 py-2.5 rounded-xl text-xs font-bold transition-all duration-200 flex items-center justify-center gap-2 cursor-pointer ${
+            className={`flex-1 sm:flex-none px-4 py-2.5 rounded-xl text-xs font-bold transition-all duration-200 flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap ${
               activeTab === 'summary'
                 ? 'bg-gradient-to-r from-[#0DA54F] to-[#0a8740] text-white shadow-sm -translate-y-0.5'
                 : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/60 active:scale-95'
             }`}
           >
             <FileSpreadsheet className="w-4 h-4" />
-            <span>Sales Report Summary</span>
+            <span>Sales Summary</span>
+          </button>
+
+          <button
+            onClick={() => setActiveTab('cash_ledger')}
+            className={`flex-1 sm:flex-none px-4 py-2.5 rounded-xl text-xs font-bold transition-all duration-200 flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap ${
+              activeTab === 'cash_ledger'
+                ? 'bg-gradient-to-r from-[#0DA54F] to-[#0a8740] text-white shadow-sm -translate-y-0.5'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/60 active:scale-95'
+            }`}
+          >
+            <Wallet className="w-4 h-4" />
+            <span>{isBn ? 'ক্যাশ ও অ্যাডভান্স লেজার' : 'Cash & Advance Ledger'}</span>
           </button>
 
           <button
             onClick={() => setActiveTab('treatment_wise')}
-            className={`flex-1 sm:flex-none px-5 py-2.5 rounded-xl text-xs font-bold transition-all duration-200 flex items-center justify-center gap-2 cursor-pointer ${
+            className={`flex-1 sm:flex-none px-4 py-2.5 rounded-xl text-xs font-bold transition-all duration-200 flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap ${
               activeTab === 'treatment_wise'
                 ? 'bg-gradient-to-r from-[#0DA54F] to-[#0a8740] text-white shadow-sm -translate-y-0.5'
                 : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/60 active:scale-95'
             }`}
           >
             <Stethoscope className="w-4 h-4" />
-            <span>Item-Wise Treatment Sales Report</span>
+            <span>Treatment Sales</span>
           </button>
 
           <button
             onClick={() => setActiveTab('product_wise')}
-            className={`flex-1 sm:flex-none px-5 py-2.5 rounded-xl text-xs font-bold transition-all duration-200 flex items-center justify-center gap-2 cursor-pointer ${
+            className={`flex-1 sm:flex-none px-4 py-2.5 rounded-xl text-xs font-bold transition-all duration-200 flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap ${
               activeTab === 'product_wise'
                 ? 'bg-gradient-to-r from-[#0DA54F] to-[#0a8740] text-white shadow-sm -translate-y-0.5'
                 : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/60 active:scale-95'
             }`}
           >
             <ShoppingBag className="w-4 h-4" />
-            <span>Item-Wise Product Sales Report</span>
+            <span>Product Sales</span>
+          </button>
+
+          <button
+            onClick={() => setActiveTab('staff_discounts')}
+            className={`flex-1 sm:flex-none px-4 py-2.5 rounded-xl text-xs font-bold transition-all duration-200 flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap ${
+              activeTab === 'staff_discounts'
+                ? 'bg-gradient-to-r from-[#0DA54F] to-[#0a8740] text-white shadow-sm -translate-y-0.5'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/60 active:scale-95'
+            }`}
+          >
+            <BadgeCheck className="w-4 h-4" />
+            <span>{isBn ? 'স্টাফ ডিসকাউন্ট অডিট' : 'Staff Discount Audit'}</span>
           </button>
         </div>
 
@@ -821,25 +1130,49 @@ export const SalesReportView: React.FC = () => {
               </select>
             </div>
 
-            {/* Keyword Search for Treatments / Products */}
-            {(activeTab === 'treatment_wise' || activeTab === 'product_wise') && (
-              <div className="relative">
-                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder={
-                    activeTab === 'treatment_wise'
-                      ? isBn
-                        ? 'ট্রিটমেন্টের নাম দিয়ে অনুসন্ধান...'
-                        : 'Search Treatment Name...'
-                      : isBn
-                      ? 'প্রডাক্টের নাম দিয়ে অনুসন্ধান...'
-                      : 'Search Product Name...'
-                  }
-                  className="pl-8 pr-3 py-1.5 text-xs rounded-lg border border-slate-200 bg-white text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-[#0DA54F] w-56 sm:w-72"
-                />
+            {/* Keyword Search & Category Filter */}
+            {(activeTab === 'treatment_wise' ||
+              activeTab === 'product_wise' ||
+              activeTab === 'staff_discounts' ||
+              activeTab === 'cash_ledger') && (
+              <div className="flex flex-wrap items-center gap-2">
+                {activeTab === 'staff_discounts' && (
+                  <select
+                    value={staffDiscountTypeFilter}
+                    onChange={(e) => setStaffDiscountTypeFilter(e.target.value as 'all' | 'staff_own' | 'staff_refer')}
+                    className="text-xs rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-semibold text-slate-700 cursor-pointer"
+                  >
+                    <option value="all">All Staff Discounts</option>
+                    <option value="staff_own">Staff Own Only</option>
+                    <option value="staff_refer">Staff Refer Only</option>
+                  </select>
+                )}
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder={
+                      activeTab === 'treatment_wise'
+                        ? isBn
+                          ? 'ট্রিটমেন্টের নাম দিয়ে অনুসন্ধান...'
+                          : 'Search Treatment Name...'
+                        : activeTab === 'product_wise'
+                        ? isBn
+                          ? 'প্রডাক্টের নাম দিয়ে অনুসন্ধান...'
+                          : 'Search Product Name...'
+                        : activeTab === 'cash_ledger'
+                        ? isBn
+                          ? 'রসিদ নং, পেশেন্ট বা মাধ্যম খুঁজুন...'
+                          : 'Search Receipt #, Patient, or Method...'
+                        : isBn
+                        ? 'Employee ID, স্টাফ নাম বা ইনভয়েস খুঁজুন...'
+                        : 'Search Employee ID, Staff, or Invoice...'
+                    }
+                    className="pl-8 pr-3 py-1.5 text-xs rounded-lg border border-slate-200 bg-white text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-[#0DA54F] w-56 sm:w-72"
+                  />
+                </div>
               </div>
             )}
           </div>
@@ -899,6 +1232,50 @@ export const SalesReportView: React.FC = () => {
                     </tr>
                   </tbody>
                 </table>
+
+                {/* Payment-Date Cash Collection & Advance Reconciliation Breakdown */}
+                <div className="mt-4 grid grid-cols-2 sm:grid-cols-5 gap-3">
+                  <div className="p-3 rounded-xl border border-slate-200 bg-slate-50/70">
+                    <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">
+                      Same-Day Invoice Cash
+                    </span>
+                    <span className="text-sm font-black font-mono tabular-nums text-slate-900 mt-1 block">
+                      {formatTableNumber(salesSummary.sameDayCashReceived)} BDT
+                    </span>
+                  </div>
+                  <div className="p-3 rounded-xl border border-slate-200 bg-slate-50/70">
+                    <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">
+                      Due Received (Pay Date)
+                    </span>
+                    <span className="text-sm font-black font-mono tabular-nums text-emerald-700 mt-1 block">
+                      {formatTableNumber(salesSummary.dueReceived)} BDT
+                    </span>
+                  </div>
+                  <div className="p-3 rounded-xl border border-slate-200 bg-slate-50/70">
+                    <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">
+                      Advance Deposits In
+                    </span>
+                    <span className="text-sm font-black font-mono tabular-nums text-[#0DA54F] mt-1 block">
+                      {formatTableNumber(salesSummary.advanceDeposits)} BDT
+                    </span>
+                  </div>
+                  <div className="p-3 rounded-xl border border-slate-200 bg-slate-50/70">
+                    <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">
+                      Wallet Redeemed (Non-Cash)
+                    </span>
+                    <span className="text-sm font-black font-mono tabular-nums text-slate-700 mt-1 block">
+                      {formatTableNumber(salesSummary.advanceRedeemed)} BDT
+                    </span>
+                  </div>
+                  <div className="p-3 rounded-xl border border-slate-200 bg-emerald-50/60">
+                    <span className="text-[10px] font-bold text-emerald-800 uppercase tracking-wider block">
+                      Net Cash / Bank Inflow
+                    </span>
+                    <span className="text-sm font-black font-mono tabular-nums text-[#0DA54F] mt-1 block">
+                      {formatTableNumber(salesSummary.totalCollection)} BDT
+                    </span>
+                  </div>
+                </div>
               </div>
             )}
 
@@ -1137,6 +1514,278 @@ export const SalesReportView: React.FC = () => {
             )}
           </div>
         )}
+
+        {/* Tab 4: Staff Discount Audit (Staff Own & Staff Refer by Employee ID) */}
+        {activeTab === 'staff_discounts' && (
+          <div className="p-4 sm:p-6 space-y-6">
+            {/* Staff Discount Summary Strip */}
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
+                <p className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Staff Own Discount</p>
+                <p className="text-xl font-bold text-emerald-700 font-mono tabular-nums mt-1">
+                  {formatTableNumber(staffDiscountTotals.ownDiscountBDT)} BDT
+                </p>
+                <p className="text-[11px] text-slate-500 mt-0.5">{staffDiscountTotals.ownCount} bills</p>
+              </div>
+              <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
+                <p className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Staff Refer Discount</p>
+                <p className="text-xl font-bold text-blue-700 font-mono tabular-nums mt-1">
+                  {formatTableNumber(staffDiscountTotals.referDiscountBDT)} BDT
+                </p>
+                <p className="text-[11px] text-slate-500 mt-0.5">{staffDiscountTotals.referCount} bills</p>
+              </div>
+              <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
+                <p className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Total Staff Discount</p>
+                <p className="text-xl font-bold text-slate-900 font-mono tabular-nums mt-1">
+                  {formatTableNumber(staffDiscountTotals.totalDiscountBDT)} BDT
+                </p>
+                <p className="text-[11px] text-slate-500 mt-0.5">{staffDiscountTotals.totalInvoices} total bills</p>
+              </div>
+              <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
+                <p className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Unique Employee IDs</p>
+                <p className="text-xl font-bold text-slate-900 font-mono tabular-nums mt-1">
+                  {staffDiscountTotals.uniqueStaffCount}
+                </p>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Net billed: {formatTableNumber(staffDiscountTotals.totalNetBillBDT)} BDT
+                </p>
+              </div>
+            </div>
+
+            {isLoading ? (
+              <TableSkeleton cols={8} rows={4} />
+            ) : staffDiscountRows.length === 0 ? (
+              <div className="p-10 text-center space-y-2 border border-dashed border-slate-200 rounded-xl">
+                <BadgeCheck className="w-10 h-10 text-slate-300 mx-auto" />
+                <h4 className="text-sm font-bold text-slate-800">
+                  {isBn ? 'কোনো স্টাফ ডিসকাউন্ট বিল পাওয়া যায়নি' : 'No Staff Own / Refer Discount Invoices Found'}
+                </h4>
+                <p className="text-xs text-slate-500 max-w-md mx-auto">
+                  Invoices issued using Staff Own or Staff Refer verification will appear here with Employee ID totals.
+                </p>
+              </div>
+            ) : (
+              <>
+                {/* Employee-Wise Monthly/Period Breakdown */}
+                <div className="space-y-2">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700">
+                    Employee-Wise Discount Summary
+                  </h3>
+                  <div className="overflow-x-auto border border-slate-200 rounded-xl">
+                    <table className="w-full text-left text-xs border-collapse">
+                      <thead className="bg-slate-50 text-slate-700 font-bold border-b border-slate-200 text-[11px]">
+                        <tr>
+                          <th className="py-2.5 px-3">Employee ID</th>
+                          <th className="py-2.5 px-3">Staff Name</th>
+                          <th className="py-2.5 px-3">Department</th>
+                          <th className="py-2.5 px-3 text-center">Own Bills</th>
+                          <th className="py-2.5 px-3 text-right">Own Discount</th>
+                          <th className="py-2.5 px-3 text-center">Refer Bills</th>
+                          <th className="py-2.5 px-3 text-right">Refer Discount</th>
+                          <th className="py-2.5 px-3 text-right">Total Discount</th>
+                          <th className="py-2.5 px-3 text-right">Total Net Billed</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {staffEmployeeSummary.map((emp) => (
+                          <tr key={emp.employeeId} className="hover:bg-slate-50/80">
+                            <td className="py-2.5 px-3 font-mono font-bold text-slate-900">{emp.employeeId}</td>
+                            <td className="py-2.5 px-3 font-semibold text-slate-800">{emp.employeeName}</td>
+                            <td className="py-2.5 px-3 text-slate-500">{emp.department}</td>
+                            <td className="py-2.5 px-3 text-center font-mono tabular-nums">{emp.ownCount}</td>
+                            <td className="py-2.5 px-3 text-right font-mono tabular-nums text-emerald-700 font-semibold">
+                              {formatTableNumber(emp.ownDiscountBDT)}
+                            </td>
+                            <td className="py-2.5 px-3 text-center font-mono tabular-nums">{emp.referCount}</td>
+                            <td className="py-2.5 px-3 text-right font-mono tabular-nums text-blue-700 font-semibold">
+                              {formatTableNumber(emp.referDiscountBDT)}
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-mono tabular-nums font-bold text-slate-900">
+                              {formatTableNumber(emp.totalDiscountBDT)}
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700">
+                              {formatTableNumber(emp.totalNetBillBDT)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                {/* Invoice-by-Invoice Staff Discount Audit Log */}
+                <div className="space-y-2">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700">
+                    Invoice-Wise Staff Discount Ledger
+                  </h3>
+                  <div className="overflow-x-auto border border-slate-200 rounded-xl">
+                    <table className="w-full text-left text-xs border-collapse">
+                      <thead className="bg-slate-50 text-slate-700 font-bold border-b border-slate-200 text-[11px]">
+                        <tr>
+                          <th className="py-2.5 px-3">SL.</th>
+                          <th className="py-2.5 px-3">Invoice #</th>
+                          <th className="py-2.5 px-3">Date</th>
+                          <th className="py-2.5 px-3">Type</th>
+                          <th className="py-2.5 px-3">Employee ID & Name</th>
+                          <th className="py-2.5 px-3">Patient</th>
+                          <th className="py-2.5 px-3 text-right">Subtotal</th>
+                          <th className="py-2.5 px-3 text-right">Discount</th>
+                          <th className="py-2.5 px-3 text-right">Net Payable</th>
+                          <th className="py-2.5 px-3">Authorized By</th>
+                          <th className="py-2.5 px-3 text-center no-print">View</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {staffDiscountRows.map((row) => (
+                          <tr key={row.invoice.id} className="hover:bg-slate-50/70">
+                            <td className="py-2 px-3 font-mono text-slate-500">{row.slNo}</td>
+                            <td className="py-2 px-3 font-mono font-bold text-slate-900">{row.invoice.invoiceNumber}</td>
+                            <td className="py-2 px-3 font-mono text-slate-600">{formatDateDhaka(row.invoice.createdAt)}</td>
+                            <td className="py-2 px-3 font-semibold">
+                              <span
+                                className={
+                                  row.discountCategory === 'staff_own' ? 'text-emerald-700' : 'text-blue-700'
+                                }
+                              >
+                                {row.discountCategory === 'staff_own' ? 'Staff Own' : 'Staff Refer'}
+                              </span>
+                            </td>
+                            <td className="py-2 px-3">
+                              <span className="font-mono font-bold text-slate-900">{row.employeeId}</span>
+                              <span className="text-slate-600 ml-1.5">{row.employeeName}</span>
+                            </td>
+                            <td className="py-2 px-3 text-slate-700">{row.invoice.patientName}</td>
+                            <td className="py-2 px-3 text-right font-mono tabular-nums">{formatTableNumber(row.subtotalBDT)}</td>
+                            <td className="py-2 px-3 text-right font-mono tabular-nums font-bold text-rose-700">
+                              {formatTableNumber(row.discountBDT)}
+                            </td>
+                            <td className="py-2 px-3 text-right font-mono tabular-nums font-bold text-slate-900">
+                              {formatTableNumber(row.netTotalBDT)}
+                            </td>
+                            <td className="py-2 px-3 text-slate-600">{row.authorizedBy}</td>
+                            <td className="py-2 px-3 text-center no-print">
+                              <button
+                                type="button"
+                                onClick={() => setSelectedInvoiceForA4(row.invoice)}
+                                className="p-1 text-slate-400 hover:text-slate-800 hover:bg-slate-100 rounded cursor-pointer"
+                                title="View A4 Invoice"
+                              >
+                                <Eye className="w-3.5 h-3.5" />
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
+        {/* Tab 5: Payment-Date Cash Collection & Advance Wallet Ledger */}
+        {activeTab === 'cash_ledger' && (
+          <div className="p-4 sm:p-6 space-y-5">
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+              {[
+                { label: 'Cash Drawer', val: salesSummary.channelTotals.cash },
+                { label: 'Card POS', val: salesSummary.channelTotals.card },
+                { label: 'bKash MFS', val: salesSummary.channelTotals.bkash },
+                { label: 'Nagad MFS', val: salesSummary.channelTotals.nagad },
+                { label: 'Bank EFT', val: salesSummary.channelTotals.bank_transfer },
+              ].map((ch) => (
+                <div key={ch.label} className="p-3 rounded-xl border border-slate-200 bg-slate-50/70">
+                  <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">{ch.label}</span>
+                  <span className="text-base font-black font-mono tabular-nums text-slate-900 mt-1 block">
+                    {formatTableNumber(ch.val)} BDT
+                  </span>
+                </div>
+              ))}
+            </div>
+
+            {isLoading ? (
+              <TableSkeleton cols={7} rows={4} />
+            ) : filteredCashLedgerRows.length === 0 ? (
+              <div className="p-10 text-center space-y-2 border border-dashed border-slate-200 rounded-xl">
+                <Wallet className="w-10 h-10 text-slate-300 mx-auto" />
+                <h4 className="text-sm font-bold text-slate-800">
+                  {isBn ? 'এই সময়সীমায় কোনো পেমেন্ট রসিদ পাওয়া যায়নি' : 'No Payment Receipts Found'}
+                </h4>
+                <p className="text-xs text-slate-500">
+                  Cash collections, due recoveries, and advance wallet deposits matching the Payment Date filter appear here.
+                </p>
+              </div>
+            ) : (
+              <div className="overflow-x-auto border border-slate-200 rounded-xl">
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead className="bg-slate-50 text-slate-700 font-bold border-b border-slate-200 text-[11px]">
+                    <tr>
+                      <th className="py-2.5 px-3">Payment Date</th>
+                      <th className="py-2.5 px-3">Receipt #</th>
+                      <th className="py-2.5 px-3">Type</th>
+                      <th className="py-2.5 px-3">Patient</th>
+                      <th className="py-2.5 px-3">Invoice / Source</th>
+                      <th className="py-2.5 px-3">Method</th>
+                      <th className="py-2.5 px-3 text-right">Amount (BDT)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {filteredCashLedgerRows.map((row) => (
+                      <tr key={`${row.entryType}-${row.id}`} className="hover:bg-slate-50/70">
+                        <td className="py-2 px-3 font-mono text-slate-700">{formatDateDhaka(row.paidAt)}</td>
+                        <td className="py-2 px-3 font-mono font-bold text-slate-900">{row.receiptNumber}</td>
+                        <td className="py-2 px-3 font-semibold">
+                          <span
+                            className={
+                              row.entryType === 'advance_deposit'
+                                ? 'text-[#0DA54F]'
+                                : row.entryType === 'due_recovery'
+                                ? 'text-blue-700'
+                                : row.entryType === 'wallet_redemption'
+                                ? 'text-slate-500'
+                                : 'text-slate-800'
+                            }
+                          >
+                            {row.entryType === 'advance_deposit'
+                              ? 'Advance Deposit'
+                              : row.entryType === 'due_recovery'
+                              ? 'Due Received'
+                              : row.entryType === 'wallet_redemption'
+                              ? 'Advance Redeemed (Non-Cash)'
+                              : 'Invoice Settlement'}
+                          </span>
+                        </td>
+                        <td className="py-2 px-3 font-semibold text-slate-800">{row.patientName}</td>
+                        <td className="py-2 px-3 text-slate-600 font-mono">
+                          {row.invoice ? (
+                            <button
+                              type="button"
+                              onClick={() => setSelectedInvoiceForA4(row.invoice || null)}
+                              className="text-[#0DA54F] hover:underline font-bold cursor-pointer"
+                            >
+                              {row.referenceLabel}
+                            </button>
+                          ) : (
+                            <span>{row.referenceLabel}</span>
+                          )}
+                        </td>
+                        <td className="py-2 px-3 font-mono uppercase text-slate-700">{row.method.replace('_', ' ')}</td>
+                        <td
+                          className={`py-2 px-3 text-right font-mono font-bold tabular-nums ${
+                            row.isCashInflow ? 'text-[#0DA54F]' : 'text-slate-500'
+                          }`}
+                        >
+                          {formatTableNumber(row.amountBDT)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* A4 Invoice Preview Modal when clicking any invoice */}
@@ -1347,6 +1996,122 @@ export const SalesReportView: React.FC = () => {
                 </tr>
               </tfoot>
             )}
+          </table>
+        )}
+
+        {activeTab === 'staff_discounts' && (
+          <table className="w-full border-collapse border border-slate-900 text-[11px]">
+            <thead>
+              <tr className="bg-[#C9C9C9] text-black font-bold text-center">
+                <th className="py-2 px-1.5 border border-slate-900 w-10">SL</th>
+                <th className="py-2 px-1.5 border border-slate-900">Invoice #</th>
+                <th className="py-2 px-1.5 border border-slate-900">Date</th>
+                <th className="py-2 px-1.5 border border-slate-900">Type</th>
+                <th className="py-2 px-1.5 border border-slate-900">Employee ID</th>
+                <th className="py-2 px-1.5 border border-slate-900">Staff Name</th>
+                <th className="py-2 px-1.5 border border-slate-900">Patient</th>
+                <th className="py-2 px-1.5 border border-slate-900">Discount</th>
+                <th className="py-2 px-1.5 border border-slate-900">Net Bill</th>
+                <th className="py-2 px-1.5 border border-slate-900">Authorized By</th>
+              </tr>
+            </thead>
+            <tbody>
+              {staffDiscountRows.length === 0 ? (
+                <tr>
+                  <td colSpan={10} className="py-6 text-center border border-slate-900 text-slate-600">
+                    No Staff Own or Staff Refer discount invoices recorded in this period.
+                  </td>
+                </tr>
+              ) : (
+                staffDiscountRows.map((row) => (
+                  <tr key={row.invoice.id} className="text-black">
+                    <td className="py-1.5 px-1.5 border border-slate-900 text-center font-mono">{row.slNo}</td>
+                    <td className="py-1.5 px-1.5 border border-slate-900 font-mono">{row.invoice.invoiceNumber}</td>
+                    <td className="py-1.5 px-1.5 border border-slate-900 font-mono">{formatDateDhaka(row.invoice.createdAt)}</td>
+                    <td className="py-1.5 px-1.5 border border-slate-900">
+                      {row.discountCategory === 'staff_own' ? 'Staff Own' : 'Staff Refer'}
+                    </td>
+                    <td className="py-1.5 px-1.5 border border-slate-900 font-mono font-semibold">{row.employeeId}</td>
+                    <td className="py-1.5 px-1.5 border border-slate-900">{row.employeeName}</td>
+                    <td className="py-1.5 px-1.5 border border-slate-900">{row.invoice.patientName}</td>
+                    <td className="py-1.5 px-1.5 border border-slate-900 text-right font-mono tabular-nums font-semibold">
+                      {formatTableNumber(row.discountBDT)}
+                    </td>
+                    <td className="py-1.5 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
+                      {formatTableNumber(row.netTotalBDT)}
+                    </td>
+                    <td className="py-1.5 px-1.5 border border-slate-900">{row.authorizedBy}</td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+            {staffDiscountRows.length > 0 && (
+              <tfoot>
+                <tr className="font-bold text-black bg-slate-50">
+                  <td colSpan={7} className="py-2 px-2 border border-slate-900 text-center">
+                    Grand Total (Own: {formatTableNumber(staffDiscountTotals.ownDiscountBDT)} · Refer: {formatTableNumber(staffDiscountTotals.referDiscountBDT)})
+                  </td>
+                  <td className="py-2 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
+                    {formatTableNumber(staffDiscountTotals.totalDiscountBDT)}
+                  </td>
+                  <td className="py-2 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
+                    {formatTableNumber(staffDiscountTotals.totalNetBillBDT)}
+                  </td>
+                  <td className="py-2 px-1.5 border border-slate-900 text-center font-mono">
+                    {staffDiscountTotals.uniqueStaffCount} Staff
+                  </td>
+                </tr>
+              </tfoot>
+            )}
+          </table>
+        )}
+
+        {activeTab === 'cash_ledger' && (
+          <table className="w-full border-collapse border border-slate-900 text-[11px]">
+            <thead>
+              <tr className="bg-[#C9C9C9] text-black font-bold text-center">
+                <th className="py-2 px-1.5 border border-slate-900">Payment Date</th>
+                <th className="py-2 px-1.5 border border-slate-900">Receipt #</th>
+                <th className="py-2 px-1.5 border border-slate-900">Type</th>
+                <th className="py-2 px-1.5 border border-slate-900">Patient</th>
+                <th className="py-2 px-1.5 border border-slate-900">Invoice / Reference</th>
+                <th className="py-2 px-1.5 border border-slate-900">Method</th>
+                <th className="py-2 px-1.5 border border-slate-900">Amount</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filteredCashLedgerRows.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="py-6 text-center border border-slate-900 text-slate-600">
+                    No cash receipts or advance deposits found for this period.
+                  </td>
+                </tr>
+              ) : (
+                filteredCashLedgerRows.map((row) => (
+                  <tr key={`${row.entryType}-${row.id}`} className="text-black">
+                    <td className="py-1.5 px-1.5 border border-slate-900 font-mono">{formatDateDhaka(row.paidAt)}</td>
+                    <td className="py-1.5 px-1.5 border border-slate-900 font-mono">{row.receiptNumber}</td>
+                    <td className="py-1.5 px-1.5 border border-slate-900">{row.entryType.replace('_', ' ')}</td>
+                    <td className="py-1.5 px-1.5 border border-slate-900">{row.patientName}</td>
+                    <td className="py-1.5 px-1.5 border border-slate-900 font-mono">{row.referenceLabel}</td>
+                    <td className="py-1.5 px-1.5 border border-slate-900 font-mono uppercase">{row.method}</td>
+                    <td className="py-1.5 px-1.5 border border-slate-900 text-right font-mono tabular-nums font-semibold">
+                      {formatTableNumber(row.amountBDT)}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+            <tfoot>
+              <tr className="font-bold text-black bg-slate-50">
+                <td colSpan={6} className="py-2 px-2 border border-slate-900 text-right">
+                  Net Cash / Bank Inflow (Same-Day: {formatTableNumber(salesSummary.sameDayCashReceived)} · Due Rec: {formatTableNumber(salesSummary.dueReceived)} · Adv Dep: {formatTableNumber(salesSummary.advanceDeposits)} · Refunds: -{formatTableNumber(salesSummary.totalRefunded)}):
+                </td>
+                <td className="py-2 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
+                  {formatTableNumber(salesSummary.totalCollection)}
+                </td>
+              </tr>
+            </tfoot>
           </table>
         )}
 

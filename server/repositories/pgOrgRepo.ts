@@ -393,14 +393,15 @@ export const pgOrgRepo = {
       const rawPassword = input.password || `Suoxi@${crypto.randomInt(1000, 9999)}`;
       const passwordHash = await argon2.hash(rawPassword);
 
-      let employeeId = input.employeeId ? input.employeeId.trim().toUpperCase() : '';
+      const employeeId = input.employeeId ? input.employeeId.trim().toUpperCase() : '';
       if (!employeeId) {
-        const maxRes = await client.query<{ max_num: string | null }>(
-          "SELECT MAX(CAST(employee_id AS INTEGER))::text AS max_num FROM users WHERE employee_id ~ '^[0-9]+$'"
-        );
-        const countRes = await client.query<{ cnt: string }>('SELECT COUNT(*)::text AS cnt FROM users');
-        const nextNum = Math.max(Number(maxRes.rows[0]?.max_num || 0), Number(countRes.rows[0]?.cnt || 0)) + 1;
-        employeeId = String(nextNum).padStart(4, '0');
+        const err = new Error('Employee ID is required for staff registration') as Error & {
+          statusCode?: number;
+          code?: string;
+        };
+        err.statusCode = 400;
+        err.code = 'BAD_REQUEST';
+        throw err;
       }
 
       const dupEmp = await client.query('SELECT id FROM users WHERE UPPER(employee_id) = $1 LIMIT 1', [employeeId]);
@@ -458,7 +459,7 @@ export const pgOrgRepo = {
             : null,
           input.roomNumber || null,
           JSON.stringify(Array.isArray(input.certifications) ? input.certifications : []),
-          input.shift || 'morning',
+          input.shift || 'full_day',
           input.designation || null,
         ]
       );

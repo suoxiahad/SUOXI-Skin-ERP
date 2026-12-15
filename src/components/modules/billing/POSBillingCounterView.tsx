@@ -27,12 +27,26 @@ import {
   Users,
   Tag,
   RefreshCw,
+  BadgeCheck,
+  Wallet,
+  Banknote,
+  Lock,
+  AlertTriangle,
 } from 'lucide-react';
 import { useApp } from '../../../context/AppContext.tsx';
 import { api } from '../../../api/client.ts';
-import type { Patient, Invoice, PaymentMethod } from '../../../types/index.ts';
+import type {
+  Patient,
+  Invoice,
+  PaymentMethod,
+  StaffDiscountCategory,
+  StaffDiscountVerifyResult,
+  PatientAdvanceWalletSummary,
+  AdvanceWalletTransaction,
+  TreatmentPackage,
+} from '../../../types/index.ts';
 import type { CommissionRuleDto, ReferrerDto } from '@suoxi/shared-types';
-import { formatBDT } from '../../../utils/format.ts';
+import { formatBDT, formatDateDhaka } from '../../../utils/format.ts';
 import { A4InvoiceModal } from './A4InvoiceModal.tsx';
 import { canApproveUnlimitedDiscount } from '../../../utils/rbac.ts';
 
@@ -101,10 +115,12 @@ export const POSBillingCounterView: React.FC = () => {
   // Cart state
   const [cart, setCart] = useState<CartItem[]>([]);
   const [catalogTab, setCatalogTab] = useState<'procedures' | 'packages' | 'products'>('procedures');
-  const [discountAmount, setDiscountAmount] = useState<number>(0);
+  const [discountType, setDiscountType] = useState<'percentage' | 'amount'>('percentage');
+  const [discountValue, setDiscountValue] = useState<number>(0);
   const [vatPercent, setVatPercent] = useState<number>(0); // 0% standard for medical services
 
-  // Split payment state
+  // Split payment & Advance Wallet state
+  const [walletAmount, setWalletAmount] = useState<number>(0);
   const [cashAmount, setCashAmount] = useState<number>(0);
   const [cardAmount, setCardAmount] = useState<number>(0);
   const [cardRef, setCardRef] = useState<string>('');
@@ -112,6 +128,21 @@ export const POSBillingCounterView: React.FC = () => {
   const [bkashRef, setBkashRef] = useState<string>('');
   const [nagadAmount, setNagadAmount] = useState<number>(0);
   const [nagadRef, setNagadRef] = useState<string>('');
+
+  // Patient Advance Wallet & Session Plans
+  const [patientWallet, setPatientWallet] = useState<PatientAdvanceWalletSummary | null>(null);
+  const [patientPackages, setPatientPackages] = useState<TreatmentPackage[]>([]);
+  const [isLoadingWallet, setIsLoadingWallet] = useState(false);
+  const [createBundleSessions, setCreateBundleSessions] = useState(false);
+
+  // Collect Advance Deposit Modal
+  const [isDepositModalOpen, setIsDepositModalOpen] = useState(false);
+  const [depositAmount, setDepositAmount] = useState<string>('');
+  const [depositMethod, setDepositMethod] = useState<'cash' | 'card' | 'bkash' | 'nagad' | 'bank_transfer'>('cash');
+  const [depositRef, setDepositRef] = useState('');
+  const [depositNotes, setDepositNotes] = useState('');
+  const [isSubmittingDeposit, setIsSubmittingDeposit] = useState(false);
+  const [latestDepositReceipt, setLatestDepositReceipt] = useState<AdvanceWalletTransaction | null>(null);
 
   const [isProcessing, setIsProcessing] = useState(false);
   const [isPullingRx, setIsPullingRx] = useState(false);
@@ -125,6 +156,52 @@ export const POSBillingCounterView: React.FC = () => {
   const [isLoadingCatalog, setIsLoadingCatalog] = useState(true);
   const [catalogSearch, setCatalogSearch] = useState('');
   const [maxDiscountPct, setMaxDiscountPct] = useState<number>(5);
+  const [staffOwnMaxPct, setStaffOwnMaxPct] = useState<number>(25);
+  const [staffReferMaxPct, setStaffReferMaxPct] = useState<number>(10);
+  const [staffOwnMonthlyLimit, setStaffOwnMonthlyLimit] = useState<number>(2);
+  const [staffReferMonthlyLimit, setStaffReferMonthlyLimit] = useState<number>(5);
+
+  // Staff Discount (Own / Refer) + Employee ID Verification State
+  const [discountCategory, setDiscountCategory] = useState<StaffDiscountCategory>('general');
+  const [staffEmployeeIdInput, setStaffEmployeeIdInput] = useState('');
+  const [verifiedStaffInfo, setVerifiedStaffInfo] = useState<StaffDiscountVerifyResult | null>(null);
+  const [isVerifyingStaff, setIsVerifyingStaff] = useState(false);
+  const [staffVerifyError, setStaffVerifyError] = useState<string | null>(null);
+
+  // Manager OTP Clearance State (for discounts exceeding cashier threshold)
+  const [discountApprovers, setDiscountApprovers] = useState<
+    Array<{
+      id: string;
+      name: string;
+      role: string;
+      branchId: string;
+      branchName: string;
+      maskedPhone: string;
+      hasPhone: boolean;
+    }>
+  >([]);
+  const [isLoadingApprovers, setIsLoadingApprovers] = useState(false);
+  const [selectedApproverId, setSelectedApproverId] = useState('');
+  const [otpChallenge, setOtpChallenge] = useState<{
+    challengeId: string;
+    approverId: string;
+    approverName: string;
+    maskedPhone: string;
+    expiresInMinutes: number;
+    smsDispatched: boolean;
+    previewOtp?: string;
+  } | null>(null);
+  const [managerOtpCode, setManagerOtpCode] = useState('');
+  const [isRequestingOtp, setIsRequestingOtp] = useState(false);
+  const [isVerifyingOtp, setIsVerifyingOtp] = useState(false);
+  const [otpError, setOtpError] = useState<string | null>(null);
+  const [discountApproval, setDiscountApproval] = useState<{
+    approvalToken: string;
+    approverId: string;
+    approverName: string;
+    authorizedDiscountPercent: number;
+    authorizedDiscountBDT: number;
+  } | null>(null);
 
   const loadLiveCatalogs = async () => {
     setIsLoadingCatalog(true);
@@ -220,6 +297,36 @@ export const POSBillingCounterView: React.FC = () => {
     };
   }, []);
 
+  const loadPatientFinancials = async (patientId: string) => {
+    setIsLoadingWallet(true);
+    try {
+      const [walletRes, pkgList] = await Promise.all([
+        api.advanceWallet.getByPatient(patientId).catch(() => ({
+          patientId,
+          balanceBDT: 0,
+          totalDepositedBDT: 0,
+          totalDeductedBDT: 0,
+          transactions: [],
+        })),
+        api.packages.list(patientId).catch(() => [] as TreatmentPackage[]),
+      ]);
+      setPatientWallet(walletRes);
+      setPatientPackages(pkgList || []);
+    } finally {
+      setIsLoadingWallet(false);
+    }
+  };
+
+  useEffect(() => {
+    setWalletAmount(0);
+    if (!selectedPatient) {
+      setPatientWallet(null);
+      setPatientPackages([]);
+      return;
+    }
+    void loadPatientFinancials(selectedPatient.id);
+  }, [selectedPatient?.id]);
+
   // Fetch active referrers & live commission rules
   useEffect(() => {
     let isMounted = true;
@@ -233,8 +340,22 @@ export const POSBillingCounterView: React.FC = () => {
         if (!isMounted) return;
         setReferrers(refRes.data || []);
         setCommissionRules(rules || []);
-        if (policy && typeof policy.maxDiscountPercentWithoutApproval === 'number') {
-          setMaxDiscountPct(policy.maxDiscountPercentWithoutApproval);
+        if (policy) {
+          if (typeof policy.maxDiscountPercentWithoutApproval === 'number') {
+            setMaxDiscountPct(policy.maxDiscountPercentWithoutApproval);
+          }
+          if (typeof policy.staffOwnMaxDiscountPercent === 'number') {
+            setStaffOwnMaxPct(policy.staffOwnMaxDiscountPercent);
+          }
+          if (typeof policy.staffReferMaxDiscountPercent === 'number') {
+            setStaffReferMaxPct(policy.staffReferMaxDiscountPercent);
+          }
+          if (typeof policy.staffOwnMonthlyUsageLimit === 'number') {
+            setStaffOwnMonthlyLimit(policy.staffOwnMonthlyUsageLimit);
+          }
+          if (typeof policy.staffReferMonthlyUsageLimit === 'number') {
+            setStaffReferMonthlyLimit(policy.staffReferMonthlyUsageLimit);
+          }
         }
       })
       .finally(() => {
@@ -388,6 +509,34 @@ export const POSBillingCounterView: React.FC = () => {
     return cart.reduce((sum, item) => sum + item.price * item.quantity, 0);
   }, [cart]);
 
+  const discountAmount = useMemo(() => {
+    const cleanVal = Math.max(0, Number(discountValue) || 0);
+    if (subtotal <= 0 || cleanVal <= 0) return 0;
+    if (discountType === 'percentage') {
+      const clampedPct = Math.min(100, cleanVal);
+      return Number(((subtotal * clampedPct) / 100).toFixed(2));
+    }
+    return Number(Math.min(subtotal, cleanVal).toFixed(2));
+  }, [subtotal, discountType, discountValue]);
+
+  const handleDiscountTypeChange = (nextType: 'percentage' | 'amount') => {
+    if (nextType === discountType) return;
+    if (subtotal > 0 && discountValue > 0) {
+      if (nextType === 'amount') {
+        const computedAmt = Number(
+          Math.min(subtotal, (subtotal * Math.min(100, discountValue)) / 100).toFixed(2)
+        );
+        setDiscountValue(computedAmt);
+      } else {
+        const computedPct = Number(
+          Math.min(100, (Math.min(subtotal, discountValue) / subtotal) * 100).toFixed(2)
+        );
+        setDiscountValue(computedPct);
+      }
+    }
+    setDiscountType(nextType);
+  };
+
   const vatAmount = useMemo(() => {
     const afterDiscount = Math.max(0, subtotal - discountAmount);
     return (afterDiscount * vatPercent) / 100;
@@ -399,26 +548,262 @@ export const POSBillingCounterView: React.FC = () => {
 
   const discountPercent = useMemo(() => {
     if (subtotal <= 0 || discountAmount <= 0) return 0;
+    if (discountType === 'percentage') {
+      return Number(Math.min(100, Math.max(0, discountValue)).toFixed(2));
+    }
     return Number(((discountAmount / subtotal) * 100).toFixed(2));
-  }, [subtotal, discountAmount]);
+  }, [subtotal, discountAmount, discountType, discountValue]);
 
   const isDiscountApprover = useMemo(() => {
     return canApproveUnlimitedDiscount(currentUser);
   }, [currentUser]);
 
-  const exceedsDiscountLimit = !isDiscountApprover && discountPercent > maxDiscountPct;
+  const activeDiscountCapPct = useMemo(() => {
+    if (discountCategory === 'staff_own') {
+      return verifiedStaffInfo ? verifiedStaffInfo.maxAllowedPercent : staffOwnMaxPct;
+    }
+    if (discountCategory === 'staff_refer') {
+      return verifiedStaffInfo ? verifiedStaffInfo.maxAllowedPercent : staffReferMaxPct;
+    }
+    return maxDiscountPct;
+  }, [discountCategory, verifiedStaffInfo, staffOwnMaxPct, staffReferMaxPct, maxDiscountPct]);
 
-  const totalTendered = useMemo(() => {
-    return (Number(cashAmount) || 0) + (Number(cardAmount) || 0) + (Number(bkashAmount) || 0) + (Number(nagadAmount) || 0);
+  const activeMonthlyLimit = useMemo(() => {
+    if (discountCategory === 'staff_own') {
+      return verifiedStaffInfo ? verifiedStaffInfo.monthlyLimit : staffOwnMonthlyLimit;
+    }
+    if (discountCategory === 'staff_refer') {
+      return verifiedStaffInfo ? verifiedStaffInfo.monthlyLimit : staffReferMonthlyLimit;
+    }
+    return 0;
+  }, [discountCategory, verifiedStaffInfo, staffOwnMonthlyLimit, staffReferMonthlyLimit]);
+
+  const isStaffDiscountMode = discountCategory === 'staff_own' || discountCategory === 'staff_refer';
+  const missingStaffVerification = isStaffDiscountMode && !verifiedStaffInfo;
+  const staffMonthlyQuotaBlocked = Boolean(!isDiscountApprover && isStaffDiscountMode && verifiedStaffInfo?.monthlyLimitExceeded);
+
+  const exceedsDiscountLimit = !isDiscountApprover && subtotal > 0 && discountPercent > activeDiscountCapPct;
+  const requiresManagerClearance = exceedsDiscountLimit || staffMonthlyQuotaBlocked;
+
+  const hasValidOtpApproval = Boolean(
+    discountApproval &&
+      discountPercent <= discountApproval.authorizedDiscountPercent + 0.05 &&
+      discountAmount <= discountApproval.authorizedDiscountBDT + 1
+  );
+
+  const requiresDiscountOtp = requiresManagerClearance && !hasValidOtpApproval;
+
+  const handleVerifyStaffId = async (overrideCategory?: 'staff_own' | 'staff_refer') => {
+    const targetCategory =
+      overrideCategory || (discountCategory === 'staff_refer' ? 'staff_refer' : 'staff_own');
+    const cleanedId = staffEmployeeIdInput.trim().toUpperCase();
+    if (!cleanedId) {
+      setStaffVerifyError(isBn ? 'অনুগ্রহ করে Staff Employee ID লিখুন।' : 'Please enter a Staff Employee ID.');
+      return;
+    }
+    setStaffVerifyError(null);
+    setDiscountApproval(null);
+    setOtpChallenge(null);
+    setManagerOtpCode('');
+    setOtpError(null);
+    setIsVerifyingStaff(true);
+    try {
+      const result = await api.staffDirectory.verifyForDiscount(cleanedId, targetCategory);
+      setVerifiedStaffInfo(result);
+      setStaffEmployeeIdInput(result.employeeId);
+      addToast({
+        type: result.monthlyLimitExceeded ? 'warning' : 'success',
+        title: isBn ? 'Employee ID যাচাই সম্পন্ন' : 'Employee ID Verified',
+        description: result.monthlyLimitExceeded
+          ? `${result.fullName} (${result.employeeId}) verified — monthly limit reached (${result.usedThisMonth}/${result.monthlyLimit}); Manager OTP required.`
+          : `${result.fullName} (${result.employeeId}) verified. Max ${result.maxAllowedPercent}% allowed.`,
+      });
+    } catch (err: any) {
+      setVerifiedStaffInfo(null);
+      setStaffVerifyError(err?.message || 'Employee ID not found or inactive.');
+    } finally {
+      setIsVerifyingStaff(false);
+    }
+  };
+
+  const handleDiscountCategoryChange = (nextCategory: StaffDiscountCategory) => {
+    setDiscountCategory(nextCategory);
+    setStaffVerifyError(null);
+    setDiscountApproval(null);
+    setOtpChallenge(null);
+    setManagerOtpCode('');
+    setOtpError(null);
+    if (nextCategory === 'general') {
+      setVerifiedStaffInfo(null);
+      return;
+    }
+    if (staffEmployeeIdInput.trim() && verifiedStaffInfo) {
+      void handleVerifyStaffId(nextCategory);
+    } else {
+      setVerifiedStaffInfo(null);
+    }
+  };
+
+  // Load eligible Managers/Approvers when discount exceeds threshold or monthly quota is reached
+  useEffect(() => {
+    if (!requiresManagerClearance || discountApprovers.length > 0 || isLoadingApprovers) return;
+    let mounted = true;
+    setIsLoadingApprovers(true);
+    api.invoices
+      .listDiscountApprovers(activeBranchId || undefined)
+      .then((list) => {
+        if (!mounted) return;
+        setDiscountApprovers(list);
+        const preferred = list.find((a) => a.hasPhone) || list[0];
+        if (preferred && !selectedApproverId) {
+          setSelectedApproverId(preferred.id);
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (mounted) setIsLoadingApprovers(false);
+      });
+    return () => {
+      mounted = false;
+    };
+  }, [requiresManagerClearance, activeBranchId, discountApprovers.length, isLoadingApprovers, selectedApproverId]);
+
+  // Clear OTP state if discount/quota falls back within allowed cap or exceeds approved amount
+  useEffect(() => {
+    if (!requiresManagerClearance) {
+      if (otpChallenge) setOtpChallenge(null);
+      if (managerOtpCode) setManagerOtpCode('');
+      if (otpError) setOtpError(null);
+      if (discountApproval) setDiscountApproval(null);
+      return;
+    }
+    if (
+      discountApproval &&
+      (discountPercent > discountApproval.authorizedDiscountPercent + 0.05 ||
+        discountAmount > discountApproval.authorizedDiscountBDT + 1)
+    ) {
+      setDiscountApproval(null);
+      setOtpChallenge(null);
+      setManagerOtpCode('');
+    }
+  }, [requiresManagerClearance, discountPercent, discountAmount, discountApproval, otpChallenge, managerOtpCode, otpError]);
+
+  const handleRequestManagerOtp = async () => {
+    if (!selectedApproverId) {
+      setOtpError(isBn ? 'অনুগ্রহ করে একজন ম্যানেজার নির্বাচন করুন।' : 'Please select a Manager first.');
+      return;
+    }
+    setOtpError(null);
+    setIsRequestingOtp(true);
+    try {
+      const challenge = await api.invoices.requestDiscountOtp({
+        approverUserId: selectedApproverId,
+        discountPercent,
+        discountBDT: discountAmount,
+        patientName: selectedPatient?.name,
+      });
+      setOtpChallenge(challenge);
+      setManagerOtpCode('');
+      addToast({
+        type: 'info',
+        title: isBn ? 'ম্যানেজার OTP পাঠানো হয়েছে' : 'Manager OTP Sent',
+        description: challenge.smsDispatched
+          ? `6-digit approval OTP sent via SMS to ${challenge.approverName} (${challenge.maskedPhone}).`
+          : `6-digit approval OTP generated for ${challenge.approverName} (${challenge.maskedPhone}).`,
+      });
+    } catch (err: any) {
+      setOtpError(err?.message || 'Failed to send Manager OTP.');
+    } finally {
+      setIsRequestingOtp(false);
+    }
+  };
+
+  const handleVerifyManagerOtp = async () => {
+    if (!otpChallenge) return;
+    const cleaned = managerOtpCode.replace(/\D/g, '').slice(0, 6);
+    if (cleaned.length !== 6) {
+      setOtpError(isBn ? '৬ সংখ্যার সঠিক OTP দিন।' : 'Enter the 6-digit Manager OTP.');
+      return;
+    }
+    setOtpError(null);
+    setIsVerifyingOtp(true);
+    try {
+      const verified = await api.invoices.verifyDiscountOtp({
+        challengeId: otpChallenge.challengeId,
+        otpCode: cleaned,
+      });
+      setDiscountApproval({
+        approvalToken: verified.approvalToken,
+        approverId: verified.approverId,
+        approverName: verified.approverName,
+        authorizedDiscountPercent: verified.authorizedDiscountPercent,
+        authorizedDiscountBDT: verified.authorizedDiscountBDT,
+      });
+      setOtpChallenge(null);
+      setManagerOtpCode('');
+      addToast({
+        type: 'success',
+        title: isBn ? 'ডিসকাউন্ট অনুমোদিত হয়েছে' : 'Discount Approved via Manager OTP',
+        description: `${verified.approverName} approved up to ${verified.authorizedDiscountPercent}% (${formatBDT(
+          verified.authorizedDiscountBDT
+        )}).`,
+      });
+    } catch (err: any) {
+      setOtpError(err?.message || 'Invalid or expired Manager OTP.');
+    } finally {
+      setIsVerifyingOtp(false);
+    }
+  };
+
+  const hasPackageItems = useMemo(() => cart.some((c) => c.type === 'package'), [cart]);
+  const totalProcedureSessions = useMemo(
+    () => cart.filter((c) => c.type === 'procedure').reduce((sum, c) => sum + c.quantity, 0),
+    [cart]
+  );
+  const showBundleOption = totalProcedureSessions >= 2;
+
+  useEffect(() => {
+    if (!showBundleOption && createBundleSessions) {
+      setCreateBundleSessions(false);
+    }
+  }, [showBundleOption, createBundleSessions]);
+
+  const isBundleOrPackageOrder = hasPackageItems || (showBundleOption && createBundleSessions);
+  const enforceZeroDue = !isBundleOrPackageOrder;
+
+  const availableWalletBDT = Number(patientWallet?.balanceBDT || 0);
+  const appliedWalletBDT = useMemo(() => {
+    const requested = Math.max(0, Number(walletAmount) || 0);
+    return Number(Math.min(requested, availableWalletBDT, netPayable).toFixed(2));
+  }, [walletAmount, availableWalletBDT, netPayable]);
+
+  const nonWalletTendered = useMemo(() => {
+    return (
+      (Number(cashAmount) || 0) +
+      (Number(cardAmount) || 0) +
+      (Number(bkashAmount) || 0) +
+      (Number(nagadAmount) || 0)
+    );
   }, [cashAmount, cardAmount, bkashAmount, nagadAmount]);
 
+  const totalTendered = useMemo(() => {
+    return Number((appliedWalletBDT + nonWalletTendered).toFixed(2));
+  }, [appliedWalletBDT, nonWalletTendered]);
+
   const remainingDue = useMemo(() => {
-    return Math.max(0, netPayable - totalTendered);
+    return Math.max(0, Number((netPayable - totalTendered).toFixed(2)));
   }, [netPayable, totalTendered]);
 
   const changeDue = useMemo(() => {
-    return Math.max(0, totalTendered - netPayable);
+    return Math.max(0, Number((totalTendered - netPayable).toFixed(2)));
   }, [netPayable, totalTendered]);
+
+  const isDueBlocked = enforceZeroDue && subtotal > 0 && remainingDue > 0.01;
+
+  const activePatientPlans = useMemo(
+    () => patientPackages.filter((p) => p.status === 'active' && p.remainingSessions > 0),
+    [patientPackages]
+  );
 
   const estimatedCommission = useMemo(() => {
     if (!selectedReferrer || netPayable <= 0) return 0;
@@ -437,8 +822,18 @@ export const POSBillingCounterView: React.FC = () => {
     return Math.max(0, raw);
   }, [selectedReferrer, netPayable, commissionRules]);
 
+  const handleUseMaxWallet = () => {
+    const maxUse = Math.min(availableWalletBDT, netPayable);
+    setWalletAmount(Number(maxUse.toFixed(2)));
+    const remainingAfterWallet = Math.max(0, Number((netPayable - maxUse).toFixed(2)));
+    if (cashAmount > remainingAfterWallet) {
+      setCashAmount(remainingAfterWallet);
+    }
+  };
+
   // Quick fill payment (never invent fake Auth/TrxID strings)
   const handleQuickPayFull = (method: 'cash' | 'card' | 'bkash' | 'nagad') => {
+    setWalletAmount(0);
     setCashAmount(0);
     setCardAmount(0);
     setBkashAmount(0);
@@ -448,6 +843,49 @@ export const POSBillingCounterView: React.FC = () => {
     if (method === 'card') setCardAmount(netPayable);
     if (method === 'bkash') setBkashAmount(netPayable);
     if (method === 'nagad') setNagadAmount(netPayable);
+  };
+
+  const handleCollectAdvanceDeposit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedPatient) return;
+    const amt = Number(depositAmount);
+    if (!Number.isFinite(amt) || amt <= 0) {
+      addToast({
+        type: 'warning',
+        title: isBn ? 'সঠিক পরিমাণ লিখুন' : 'Invalid Advance Amount',
+        description: isBn ? 'অনুগ্রহ করে ০ টাকার বেশি পরিমাণ লিখুন।' : 'Advance deposit must be greater than ৳ 0.',
+      });
+      return;
+    }
+    setIsSubmittingDeposit(true);
+    try {
+      const res = await api.advanceWallet.deposit(selectedPatient.id, {
+        amountBDT: amt,
+        method: depositMethod,
+        branchId: activeBranchId || selectedPatient.branchId || undefined,
+        transactionRef: depositRef.trim() || undefined,
+        notes: depositNotes.trim() || undefined,
+      });
+      setPatientWallet(res.wallet);
+      setLatestDepositReceipt(res.transaction);
+      setIsDepositModalOpen(false);
+      setDepositAmount('');
+      setDepositRef('');
+      setDepositNotes('');
+      addToast({
+        type: 'success',
+        title: isBn ? 'অগ্রিম জমা সফল হয়েছে!' : 'Advance Deposit Collected!',
+        description: `${res.transaction.receiptNumber}: ${formatBDT(amt)} added. Available Advance: ${formatBDT(res.wallet.balanceBDT)}`,
+      });
+    } catch (err: any) {
+      addToast({
+        type: 'error',
+        title: 'Advance Deposit Failed',
+        description: err?.message || 'Could not collect advance deposit.',
+      });
+    } finally {
+      setIsSubmittingDeposit(false);
+    }
   };
 
   // Pull doctor's real prescribed cart from patient's latest prescription
@@ -562,11 +1000,34 @@ export const POSBillingCounterView: React.FC = () => {
       addToast({ type: 'warning', title: 'Empty Cart', description: 'Please add at least one procedure or product.' });
       return;
     }
-    if (exceedsDiscountLimit) {
+    if (missingStaffVerification) {
+      addToast({
+        type: 'warning',
+        title: isBn ? 'স্টাফ এমপ্লয়ি আইডি যাচাই করুন' : 'Verify Staff Employee ID',
+        description: isBn
+          ? 'Staff Own বা Refer ডিসকাউন্ট দিতে আগে Employee ID যাচাই করুন।'
+          : 'Please enter and verify the Staff Employee ID before completing checkout.',
+      });
+      return;
+    }
+    if (requiresDiscountOtp) {
       addToast({
         type: 'error',
-        title: isBn ? 'ডিসকাউন্ট অনুমোদন প্রয়োজন' : 'Discount Approval Required',
-        description: `Discount (${discountPercent.toFixed(1)}%) exceeds your ${maxDiscountPct}% self-approval limit. Ask an Admin Manager to approve.`,
+        title: isBn ? 'ম্যানেজার OTP অনুমোদন প্রয়োজন' : 'Manager OTP Clearance Required',
+        description: staffMonthlyQuotaBlocked
+          ? `Monthly staff discount quota reached (${verifiedStaffInfo?.usedThisMonth}/${verifiedStaffInfo?.monthlyLimit}). Verify Manager OTP before checkout.`
+          : `Discount (${discountPercent.toFixed(1)}%) exceeds ${activeDiscountCapPct}% limit. Verify Manager OTP before checkout.`,
+      });
+      return;
+    }
+
+    if (isDueBlocked) {
+      addToast({
+        type: 'warning',
+        title: isBn ? 'বাকি রেখে চিকিৎসা শুরু করা যাবে না' : 'Full Settlement Required (No-Due Rule)',
+        description: isBn
+          ? `আরো ${formatBDT(remainingDue)} Advance Wallet অথবা Cash/Card/bKash-এ পরিশোধ করুন।`
+          : `Remaining due of ${formatBDT(remainingDue)} must be paid via Advance Wallet or Cash/Card/MFS before starting treatment.`,
       });
       return;
     }
@@ -574,7 +1035,44 @@ export const POSBillingCounterView: React.FC = () => {
     try {
       setIsProcessing(true);
 
-      // 1. Create Invoice (includes itemType & inventoryItemId for atomic retail stock deduction)
+      // Build atomic initialPayments (Wallet applied first, then Cash / Card / bKash / Nagad capped at remaining balance)
+      const initialPayments: Array<{ amountBDT: number; method: PaymentMethod; transactionRef?: string }> = [];
+      let remainingToAllocate = Number(netPayable.toFixed(2));
+
+      if (appliedWalletBDT > 0 && remainingToAllocate > 0) {
+        const walletPortion = Number(Math.min(appliedWalletBDT, remainingToAllocate).toFixed(2));
+        if (walletPortion > 0) {
+          initialPayments.push({
+            amountBDT: walletPortion,
+            method: 'wallet',
+            transactionRef: 'ADVANCE-WALLET',
+          });
+          remainingToAllocate = Number((remainingToAllocate - walletPortion).toFixed(2));
+        }
+      }
+
+      const externalTenders: Array<{ amount: number; method: PaymentMethod; ref?: string }> = [
+        { amount: Number(cashAmount) || 0, method: 'cash', ref: 'CASH-COUNTER-POS' },
+        { amount: Number(cardAmount) || 0, method: 'card', ref: cardRef.trim() || undefined },
+        { amount: Number(bkashAmount) || 0, method: 'bkash', ref: bkashRef.trim() || undefined },
+        { amount: Number(nagadAmount) || 0, method: 'nagad', ref: nagadRef.trim() || undefined },
+      ];
+
+      for (const tender of externalTenders) {
+        if (tender.amount > 0 && remainingToAllocate > 0) {
+          const applied = Number(Math.min(tender.amount, remainingToAllocate).toFixed(2));
+          if (applied > 0) {
+            initialPayments.push({
+              amountBDT: applied,
+              method: tender.method,
+              transactionRef: tender.ref,
+            });
+            remainingToAllocate = Number((remainingToAllocate - applied).toFixed(2));
+          }
+        }
+      }
+
+      // 1. Atomic Invoice Creation + Advance Wallet Deduction + Payments + Bundle Session Wallets
       const invoicePayload = {
         patientId: selectedPatient.id,
         branchId: activeBranchId || selectedPatient.branchId || undefined,
@@ -582,53 +1080,23 @@ export const POSBillingCounterView: React.FC = () => {
           description: i.name,
           itemType: i.type,
           inventoryItemId: i.type === 'product' ? i.id : undefined,
+          totalSessions: i.totalSessions,
+          category: i.category,
           quantity: i.quantity,
           unitPriceBDT: i.price,
         })),
         discountBDT: discountAmount,
         vatPercent: vatPercent,
+        discountCategory,
+        staffEmployeeId: isStaffDiscountMode ? verifiedStaffInfo?.employeeId : undefined,
+        discountApprovalToken:
+          requiresManagerClearance && discountApproval ? discountApproval.approvalToken : undefined,
+        initialPayments,
+        enforceZeroDue,
+        createBundleSessions: isBundleOrPackageOrder,
       };
 
-      const newInv = await api.invoices.create(invoicePayload);
-
-      // 2. Record individual split payments if tendered
-      let updatedInv = newInv;
-
-      if (cashAmount > 0) {
-        const res = await api.invoices.recordPayment(newInv.id, {
-          amountBDT: Math.min(cashAmount, netPayable),
-          method: 'cash',
-          transactionRef: 'CASH-COUNTER-POS',
-        });
-        updatedInv = res.invoice;
-      }
-
-      if (cardAmount > 0) {
-        const res = await api.invoices.recordPayment(newInv.id, {
-          amountBDT: cardAmount,
-          method: 'card',
-          transactionRef: cardRef.trim() || undefined,
-        });
-        updatedInv = res.invoice;
-      }
-
-      if (bkashAmount > 0) {
-        const res = await api.invoices.recordPayment(newInv.id, {
-          amountBDT: bkashAmount,
-          method: 'bkash',
-          transactionRef: bkashRef.trim() || undefined,
-        });
-        updatedInv = res.invoice;
-      }
-
-      if (nagadAmount > 0) {
-        const res = await api.invoices.recordPayment(newInv.id, {
-          amountBDT: nagadAmount,
-          method: 'nagad',
-          transactionRef: nagadRef.trim() || undefined,
-        });
-        updatedInv = res.invoice;
-      }
+      const updatedInv = await api.invoices.create(invoicePayload);
 
       setCompletedInvoice(updatedInv);
       setReceiptModalType('thermal');
@@ -653,48 +1121,44 @@ export const POSBillingCounterView: React.FC = () => {
         }
       }
 
-      // Auto-register package balance if cart included packages
-      for (const item of cart) {
-        if (item.type === 'package') {
-          let totalSessions = item.totalSessions || 4;
-          if (!item.totalSessions) {
-            const match = item.name.match(/(\d+)\s*Session/i);
-            if (match) {
-              totalSessions = parseInt(match[1], 10);
-            }
-          }
-          try {
-            await api.packages.assignToPatient({
-              patientId: selectedPatient.id,
-              patientName: selectedPatient.name,
-              packageName: item.name,
-              serviceCategory: item.category || 'Packages',
-              totalSessions: totalSessions * item.quantity,
-              priceBDT: item.price * item.quantity,
-              invoiceId: newInv.id,
-            });
-          } catch (pkgErr) {
-            console.warn('Package auto-assignment note:', pkgErr);
-          }
-        }
-      }
-
-      // Reset cart and tender & refresh live stock counts
+      // Reset cart and tender & refresh live stock counts + patient wallet/sessions
       setCart([]);
       setSelectedReferrerId('');
+      setWalletAmount(0);
       setCashAmount(0);
       setCardAmount(0);
+      setCardRef('');
       setBkashAmount(0);
+      setBkashRef('');
       setNagadAmount(0);
-      setDiscountAmount(0);
+      setNagadRef('');
+      setCreateBundleSessions(false);
+      setDiscountValue(0);
+      setDiscountType('percentage');
+      setDiscountCategory('general');
+      setStaffEmployeeIdInput('');
+      setVerifiedStaffInfo(null);
+      setStaffVerifyError(null);
+      setDiscountApproval(null);
+      setOtpChallenge(null);
+      setManagerOtpCode('');
+      setOtpError(null);
       void loadLiveCatalogs();
+      void loadPatientFinancials(selectedPatient.id);
 
+      const bundleCount = updatedInv.bundlePackageIds?.length || 0;
       addToast({
         type: 'success',
         title: isBn ? 'বিলিং ও পেমেন্ট সম্পন্ন!' : 'Billing & Payment Completed!',
-        description: `Invoice #${updatedInv.invoiceNumber} recorded. Total Paid: ${formatBDT(updatedInv.paidAmountBDT)}`,
+        description:
+          bundleCount > 0
+            ? `Invoice #${updatedInv.invoiceNumber} saved. Paid: ${formatBDT(updatedInv.paidAmountBDT)}. Created ${bundleCount} Session Wallet(s).`
+            : `Invoice #${updatedInv.invoiceNumber} recorded. Total Paid: ${formatBDT(updatedInv.paidAmountBDT)}`,
       });
     } catch (err: any) {
+      if (err?.code === 'DISCOUNT_APPROVAL_REQUIRED') {
+        setDiscountApproval(null);
+      }
       addToast({
         type: 'error',
         title: 'Checkout Failed',
@@ -771,50 +1235,106 @@ export const POSBillingCounterView: React.FC = () => {
               )}
             </div>
 
-            {/* Selected Patient Card */}
+            {/* Selected Patient Card + Advance Wallet Strip */}
             {selectedPatient ? (
-              <div className="p-3.5 bg-emerald-50/70 rounded-xl border border-emerald-200 flex items-center justify-between gap-3 text-xs">
-                <div className="flex items-center gap-3">
-                  <div className="w-9 h-9 rounded-full bg-[#0DA54F] text-white flex items-center justify-center font-bold text-sm shrink-0 shadow-2xs">
-                    {selectedPatient.name.charAt(0).toUpperCase()}
-                  </div>
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <span className="font-bold text-slate-900 text-sm">{selectedPatient.name}</span>
-                      <span className="px-2 py-0.5 rounded-full bg-white text-emerald-800 font-mono text-[10px] font-bold border border-emerald-200">
-                        {selectedPatient.patientIdCode || selectedPatient.id}
-                      </span>
+              <div className="space-y-2.5">
+                <div className="p-3.5 bg-emerald-50/70 rounded-xl border border-emerald-200 flex items-center justify-between gap-3 text-xs">
+                  <div className="flex items-center gap-3">
+                    <div className="w-9 h-9 rounded-full bg-[#0DA54F] text-white flex items-center justify-center font-bold text-sm shrink-0 shadow-2xs">
+                      {selectedPatient.name.charAt(0).toUpperCase()}
                     </div>
-                    <div className="flex items-center gap-3 text-slate-600 text-xs mt-1">
-                      <span className="flex items-center gap-1 font-semibold text-slate-800">
-                        <Smartphone className="w-3.5 h-3.5 text-[#0DA54F]" />
-                        <span>{selectedPatient.phone}</span>
-                      </span>
-                      <span>•</span>
-                      <span className="capitalize">{selectedPatient.gender || 'Female'}</span>
-                      {selectedPatient.age && <span>• {selectedPatient.age} yrs</span>}
-                      <span>•</span>
-                      <span className="text-slate-500 text-[11px]">
-                        {branches.find((b) => b.id === (selectedPatient.branchId || activeBranchId))?.name ||
-                          currentUser?.branchName ||
-                          'Clinic Branch'}
-                      </span>
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <span className="font-bold text-slate-900 text-sm">{selectedPatient.name}</span>
+                        <span className="px-2 py-0.5 rounded-full bg-white text-emerald-800 font-mono text-[10px] font-bold border border-emerald-200">
+                          {selectedPatient.patientIdCode || selectedPatient.id}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-3 text-slate-600 text-xs mt-1">
+                        <span className="flex items-center gap-1 font-semibold text-slate-800">
+                          <Smartphone className="w-3.5 h-3.5 text-[#0DA54F]" />
+                          <span>{selectedPatient.phone}</span>
+                        </span>
+                        <span>•</span>
+                        <span className="capitalize">{selectedPatient.gender || 'Female'}</span>
+                        {selectedPatient.age && <span>• {selectedPatient.age} yrs</span>}
+                        <span>•</span>
+                        <span className="text-slate-500 text-[11px]">
+                          {branches.find((b) => b.id === (selectedPatient.branchId || activeBranchId))?.name ||
+                            currentUser?.branchName ||
+                            'Clinic Branch'}
+                        </span>
+                      </div>
                     </div>
                   </div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedPatient(null);
+                      setPatientSearch('');
+                    }}
+                    className="px-2.5 py-1.5 text-xs text-slate-500 hover:text-rose-600 bg-white hover:bg-rose-50 border border-slate-200 hover:border-rose-200 rounded-lg transition-colors cursor-pointer flex items-center gap-1 font-medium"
+                    title="Change patient"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    <span>{isBn ? 'পরিবর্তন' : 'Change'}</span>
+                  </button>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedPatient(null);
-                    setPatientSearch('');
-                  }}
-                  className="px-2.5 py-1.5 text-xs text-slate-500 hover:text-rose-600 bg-white hover:bg-rose-50 border border-slate-200 hover:border-rose-200 rounded-lg transition-colors cursor-pointer flex items-center gap-1 font-medium"
-                  title="Change patient"
-                >
-                  <X className="w-3.5 h-3.5" />
-                  <span>{isBn ? 'পরিবর্তন' : 'Change'}</span>
-                </button>
+                {/* Advance Wallet & Active Session Plans Bar */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div className="p-3 rounded-xl border border-slate-200 bg-slate-50/70 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider flex items-center gap-1">
+                        <Wallet className="w-3.5 h-3.5 text-[#0DA54F]" />
+                        <span>{isBn ? 'অ্যাডভান্স ওয়ালেট ব্যালেন্স' : 'Available Advance Wallet'}</span>
+                      </span>
+                      <p className="text-base font-black text-slate-900 font-mono tabular-nums mt-0.5">
+                        {isLoadingWallet ? '...' : formatBDT(availableWalletBDT)}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDepositAmount(remainingDue > 0 ? String(Math.ceil(remainingDue)) : '');
+                        setIsDepositModalOpen(true);
+                      }}
+                      className="px-2.5 py-1.5 rounded-lg bg-[#0DA54F] hover:bg-[#0b8841] text-white text-[11px] font-bold whitespace-nowrap shrink-0 cursor-pointer transition-colors flex items-center gap-1"
+                    >
+                      <Plus className="w-3 h-3" />
+                      <span>{isBn ? 'অ্যাডভান্স জমা' : 'Deposit Advance'}</span>
+                    </button>
+                  </div>
+
+                  <div className="p-3 rounded-xl border border-slate-200 bg-slate-50/70 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider flex items-center gap-1">
+                        <Layers className="w-3.5 h-3.5 text-slate-600" />
+                        <span>{isBn ? 'সক্রিয় সেশন প্ল্যান' : 'Active Session Plans'}</span>
+                      </span>
+                      <p className="text-xs font-semibold text-slate-800 mt-1 truncate">
+                        {activePatientPlans.length > 0
+                          ? `${activePatientPlans.length} Plan(s) · ${activePatientPlans.reduce(
+                              (s, p) => s + Math.max(0, (p.unlockedSessions || 0) - p.completedSessions),
+                              0
+                            )} Unlocked Session(s)`
+                          : isBn
+                          ? 'কোনো সক্রিয় সেশন প্ল্যান নেই'
+                          : 'No active session plans'}
+                      </p>
+                    </div>
+                    {activePatientPlans.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => navigate('/packages/sessions')}
+                        className="px-2.5 py-1.5 rounded-lg bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 text-[11px] font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        {isBn ? 'দেখুন' : 'View Plans'}
+                      </button>
+                    )}
+                  </div>
+                </div>
               </div>
             ) : (
               <div className="space-y-2">
@@ -1410,33 +1930,296 @@ export const POSBillingCounterView: React.FC = () => {
                 <span className="font-mono font-medium">{formatBDT(subtotal)}</span>
               </div>
 
-              {/* Discount Input */}
-              <div className="space-y-1">
-                <div className="flex items-center justify-between text-slate-600">
-                  <span className="flex items-center gap-1">
+              {/* Discount Category (General vs Staff Own vs Staff Refer) & Input */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2 text-slate-600">
+                  <span className="text-[11px] font-semibold text-slate-700 shrink-0">
+                    {isBn ? 'ডিসকাউন্ট ধরন:' : 'Discount Mode:'}
+                  </span>
+                  <select
+                    aria-label="Discount category"
+                    value={discountCategory}
+                    onChange={(e) => handleDiscountCategoryChange(e.target.value as StaffDiscountCategory)}
+                    className="px-2 py-1 rounded border border-slate-200 bg-white text-slate-700 text-[11px] font-semibold focus:outline-none focus:ring-1 focus:ring-[#0DA54F] cursor-pointer"
+                  >
+                    <option value="general">{isBn ? 'সাধারণ ডিসকাউন্ট' : 'General Discount'}</option>
+                    <option value="staff_own">{isBn ? 'স্টাফ ডিসকাউন্ট — Own' : 'Staff Discount — Own'}</option>
+                    <option value="staff_refer">{isBn ? 'স্টাফ ডিসকাউন্ট — Refer' : 'Staff Discount — Refer'}</option>
+                  </select>
+                </div>
+
+                {/* Employee ID Verification Panel when Staff Own or Staff Refer is selected */}
+                {isStaffDiscountMode && (
+                  <div className="p-2.5 rounded-xl border border-slate-200 bg-slate-50/90 space-y-2">
+                    <div className="flex items-center justify-between text-[10px] text-slate-500">
+                      <span className="font-bold text-slate-700 uppercase tracking-wider flex items-center gap-1">
+                        <BadgeCheck className="w-3.5 h-3.5 text-[#0DA54F]" />
+                        <span>
+                          {discountCategory === 'staff_own' ? 'Staff Own Verification' : 'Staff Refer Verification'}
+                        </span>
+                      </span>
+                      <span className="font-mono">
+                        Cap {activeDiscountCapPct}% · Quota {activeMonthlyLimit === 0 ? '∞' : `${activeMonthlyLimit}/mo`}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        value={staffEmployeeIdInput}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setStaffEmployeeIdInput(val);
+                          setStaffVerifyError(null);
+                          if (verifiedStaffInfo && val.trim().toUpperCase() !== verifiedStaffInfo.employeeId.toUpperCase()) {
+                            setVerifiedStaffInfo(null);
+                            setDiscountApproval(null);
+                          }
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            void handleVerifyStaffId();
+                          }
+                        }}
+                        placeholder={isBn ? 'Employee ID দিন (যেমন EMP-1001)' : 'Enter Staff Employee ID (e.g. EMP-1001)'}
+                        className="flex-1 px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg font-mono text-xs uppercase text-slate-900 focus:outline-none focus:ring-1 focus:ring-[#0DA54F]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => void handleVerifyStaffId()}
+                        disabled={isVerifyingStaff || !staffEmployeeIdInput.trim()}
+                        className="px-3 py-1.5 rounded-lg bg-[#0DA54F] hover:bg-[#0b8841] disabled:bg-slate-300 text-white text-[11px] font-bold whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        {isVerifyingStaff ? 'Checking...' : isBn ? 'যাচাই' : 'Verify ID'}
+                      </button>
+                    </div>
+
+                    {staffVerifyError && (
+                      <p className="text-[10px] font-semibold text-rose-700 flex items-center gap-1">
+                        <AlertCircle className="w-3 h-3 shrink-0" />
+                        <span>{staffVerifyError}</span>
+                      </p>
+                    )}
+
+                    {verifiedStaffInfo && (
+                      <div
+                        className={`px-2.5 py-1.5 rounded-lg border text-[11px] flex items-center justify-between gap-2 ${
+                          verifiedStaffInfo.monthlyLimitExceeded
+                            ? 'bg-amber-50 border-amber-200 text-amber-900'
+                            : 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <p className="font-bold truncate">
+                            {verifiedStaffInfo.fullName}{' '}
+                            <span className="font-mono text-[10px] font-semibold">({verifiedStaffInfo.employeeId})</span>
+                          </p>
+                          <p className="text-[10px] opacity-80 truncate">
+                            {verifiedStaffInfo.department || verifiedStaffInfo.designation || verifiedStaffInfo.branchName || 'Verified Staff'}
+                          </p>
+                        </div>
+                        <div className="text-right shrink-0 font-mono text-[10px]">
+                          <span className={verifiedStaffInfo.monthlyLimitExceeded ? 'font-bold text-rose-700' : 'font-bold text-emerald-800'}>
+                            {verifiedStaffInfo.monthlyLimit > 0
+                              ? `${verifiedStaffInfo.usedThisMonth}/${verifiedStaffInfo.monthlyLimit} used`
+                              : `${verifiedStaffInfo.usedThisMonth} used`}
+                          </span>
+                          <span className="block opacity-75">this month</span>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div className="flex items-center justify-between gap-2 text-slate-600">
+                  <span className="flex items-center gap-1 shrink-0">
                     <BadgePercent className="w-3.5 h-3.5 text-amber-600" />
-                    <span>Discount (৳):</span>
+                    <span>{isBn ? 'ডিসকাউন্ট:' : 'Discount:'}</span>
                     {!isDiscountApprover && (
-                      <span className="text-[10px] text-slate-400">(Max {maxDiscountPct}%)</span>
+                      <span className="text-[10px] text-slate-400">(Max {activeDiscountCapPct}%)</span>
                     )}
                   </span>
-                  <input
-                    type="number"
-                    min="0"
-                    value={discountAmount || ''}
-                    onChange={(e) => setDiscountAmount(Math.max(0, Number(e.target.value) || 0))}
-                    placeholder="0"
-                    className={`w-24 text-right px-2 py-0.5 rounded border font-mono text-xs focus:ring-1 ${
-                      exceedsDiscountLimit
-                        ? 'border-rose-400 bg-rose-50 text-rose-700 focus:ring-rose-500'
-                        : 'border-slate-200 focus:ring-[#0DA54F]'
-                    }`}
-                  />
+
+                  <div className="flex items-center gap-1.5">
+                    <select
+                      aria-label="Discount type"
+                      value={discountType}
+                      onChange={(e) => handleDiscountTypeChange(e.target.value as 'percentage' | 'amount')}
+                      className="px-2 py-1 rounded border border-slate-200 bg-white text-slate-700 text-[11px] font-semibold focus:outline-none focus:ring-1 focus:ring-[#0DA54F] cursor-pointer"
+                    >
+                      <option value="percentage">Percentage (%)</option>
+                      <option value="amount">Amount (৳)</option>
+                    </select>
+
+                    <div className="relative flex items-center">
+                      <input
+                        type="number"
+                        min="0"
+                        max={discountType === 'percentage' ? 100 : undefined}
+                        step="any"
+                        value={discountValue || ''}
+                        onChange={(e) => {
+                          const raw = Math.max(0, Number(e.target.value) || 0);
+                          setDiscountValue(discountType === 'percentage' ? Math.min(100, raw) : raw);
+                        }}
+                        placeholder="0"
+                        className={`w-20 text-right pl-2 pr-5 py-1 rounded border font-mono text-xs focus:outline-none focus:ring-1 ${
+                          exceedsDiscountLimit
+                            ? 'border-rose-400 bg-rose-50 text-rose-700 focus:ring-rose-500'
+                            : 'border-slate-200 focus:ring-[#0DA54F]'
+                        }`}
+                      />
+                      <span className="absolute right-1.5 text-[10px] font-bold text-slate-400 pointer-events-none">
+                        {discountType === 'percentage' ? '%' : '৳'}
+                      </span>
+                    </div>
+                  </div>
                 </div>
-                {exceedsDiscountLimit && (
-                  <p className="text-[10px] font-semibold text-rose-600 text-right">
-                    {discountPercent.toFixed(1)}% exceeds {maxDiscountPct}% self-approval limit — Manager approval required.
+
+                {discountAmount > 0 && subtotal > 0 && (
+                  <p className="text-[10px] text-slate-500 text-right font-mono">
+                    {discountType === 'percentage'
+                      ? `= -${formatBDT(discountAmount)} (${discountPercent}%)`
+                      : `= -${formatBDT(discountAmount)} (${discountPercent.toFixed(2)}%)`}
                   </p>
+                )}
+
+                {requiresManagerClearance && !hasValidOtpApproval && (
+                  <div className="mt-2 p-3 rounded-xl border border-amber-200 bg-amber-50/80 space-y-2.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-start gap-2">
+                        <ShieldCheck className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                        <div>
+                          <p className="text-[11px] font-bold text-slate-900">
+                            {isBn ? 'ম্যানেজার OTP অনুমোদন প্রয়োজন' : 'Manager OTP Clearance Required'}
+                          </p>
+                          <p className="text-[10px] text-amber-800">
+                            {exceedsDiscountLimit
+                              ? `${discountPercent.toFixed(1)}% ${
+                                  isBn ? `ডিসকাউন্ট আপনার ${activeDiscountCapPct}% সীমার বেশি।` : `exceeds ${activeDiscountCapPct}% limit.`
+                                }`
+                              : `Monthly ${discountCategory === 'staff_own' ? 'Staff Own' : 'Staff Refer'} quota (${verifiedStaffInfo?.usedThisMonth}/${verifiedStaffInfo?.monthlyLimit}) reached for ${verifiedStaffInfo?.employeeId}.`}
+                          </p>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      <select
+                        aria-label="Select Manager for OTP Approval"
+                        value={selectedApproverId}
+                        onChange={(e) => {
+                          setSelectedApproverId(e.target.value);
+                          setOtpError(null);
+                        }}
+                        disabled={isLoadingApprovers || isRequestingOtp}
+                        className="flex-1 min-w-0 px-2 py-1.5 text-[11px] font-medium text-slate-700 bg-white border border-amber-200 rounded-lg focus:outline-none focus:ring-1 focus:ring-amber-500"
+                      >
+                        {isLoadingApprovers ? (
+                          <option value="">Loading managers...</option>
+                        ) : discountApprovers.length === 0 ? (
+                          <option value="">No active managers found</option>
+                        ) : (
+                          discountApprovers.map((mgr) => (
+                            <option key={mgr.id} value={mgr.id}>
+                              {mgr.name} ({mgr.role.replace('_', ' ')}) · {mgr.maskedPhone}
+                            </option>
+                          ))
+                        )}
+                      </select>
+                      <button
+                        type="button"
+                        onClick={handleRequestManagerOtp}
+                        disabled={isRequestingOtp || !selectedApproverId}
+                        className="px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:bg-slate-300 text-white text-[11px] font-bold whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                      >
+                        {isRequestingOtp
+                          ? 'Sending...'
+                          : otpChallenge
+                          ? isBn
+                            ? 'পুনরায় OTP'
+                            : 'Resend OTP'
+                          : isBn
+                          ? 'OTP পাঠান'
+                          : 'Send OTP'}
+                      </button>
+                    </div>
+
+                    {otpChallenge && (
+                      <div className="space-y-2 pt-1.5 border-t border-amber-200/80">
+                        <div className="flex items-center justify-between text-[10px] text-slate-600">
+                          <span>
+                            Sent to <strong className="text-slate-800">{otpChallenge.approverName}</strong> ({otpChallenge.maskedPhone})
+                          </span>
+                          <span className="font-mono text-slate-500">Valid {otpChallenge.expiresInMinutes}m</span>
+                        </div>
+
+                        {otpChallenge.previewOtp && (
+                          <div className="flex items-center justify-between px-2 py-1 rounded bg-white border border-amber-200 text-[10px] text-slate-700">
+                            <span>SMS Gateway not active — Preview OTP:</span>
+                            <button
+                              type="button"
+                              onClick={() => setManagerOtpCode(otpChallenge.previewOtp || '')}
+                              className="font-mono font-bold text-amber-800 hover:underline cursor-pointer"
+                              title="Click to fill OTP"
+                            >
+                              {otpChallenge.previewOtp}
+                            </button>
+                          </div>
+                        )}
+
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            maxLength={6}
+                            value={managerOtpCode}
+                            onChange={(e) => {
+                              setManagerOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6));
+                              if (otpError) setOtpError(null);
+                            }}
+                            placeholder={isBn ? '৬ সংখ্যার OTP দিন' : 'Enter 6-digit OTP'}
+                            className="flex-1 px-2.5 py-1.5 bg-white border border-amber-300 rounded-lg font-mono text-xs tracking-widest text-slate-900 focus:outline-none focus:ring-1 focus:ring-[#0DA54F]"
+                          />
+                          <button
+                            type="button"
+                            onClick={handleVerifyManagerOtp}
+                            disabled={isVerifyingOtp || managerOtpCode.length !== 6}
+                            className="px-3 py-1.5 rounded-lg bg-[#0DA54F] hover:bg-[#0b8841] disabled:bg-slate-300 text-white text-[11px] font-bold whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                          >
+                            {isVerifyingOtp ? 'Verifying...' : isBn ? 'যাচাই করুন' : 'Verify OTP'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {otpError && (
+                      <p className="text-[10px] font-semibold text-rose-700 flex items-center gap-1">
+                        <AlertCircle className="w-3 h-3 shrink-0" />
+                        <span>{otpError}</span>
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                {requiresManagerClearance && hasValidOtpApproval && discountApproval && (
+                  <div className="mt-2 px-3 py-2 rounded-xl border border-emerald-200 bg-emerald-50 flex items-center justify-between gap-2 text-[11px]">
+                    <div className="flex items-center gap-1.5 text-emerald-800">
+                      <CheckCircle className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                      <span>
+                        OTP Approved by <strong>{discountApproval.approverName}</strong> (up to{' '}
+                        <span className="font-mono">{discountApproval.authorizedDiscountPercent}%</span>)
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setDiscountApproval(null)}
+                      className="text-[10px] font-semibold text-slate-500 hover:text-slate-800 cursor-pointer shrink-0"
+                    >
+                      Reset
+                    </button>
+                  </div>
                 )}
               </div>
 
@@ -1446,6 +2229,32 @@ export const POSBillingCounterView: React.FC = () => {
               </div>
             </div>
 
+            {/* Multi-Treatment Session Plan Option */}
+            {showBundleOption && (
+              <div className="p-3 rounded-xl border border-slate-200 bg-slate-50/80 space-y-1.5">
+                <label className="flex items-start gap-2.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={createBundleSessions}
+                    onChange={(e) => setCreateBundleSessions(e.target.checked)}
+                    className="mt-0.5 w-4 h-4 accent-[#0DA54F] rounded cursor-pointer"
+                  />
+                  <div className="text-xs leading-snug">
+                    <span className="font-bold text-slate-900 block">
+                      {isBn
+                        ? 'মাল্টি-ট্রিটমেন্ট সেশন প্ল্যান হিসেবে সংরক্ষণ করুন'
+                        : 'Save Treatments as Multi-Treatment Session Plan'}
+                    </span>
+                    <span className="text-[11px] text-slate-600">
+                      {isBn
+                        ? `মোট ${totalProcedureSessions}টি সেশনের জন্য আলাদা Session Wallet তৈরি হবে ও জমা করা Advance অনুযায়ী সেশন আনলক হবে।`
+                        : `Creates proportional Session Wallets for all ${totalProcedureSessions} treatment sessions; partial advance payment allowed.`}
+                    </span>
+                  </div>
+                </label>
+              </div>
+            )}
+
             {/* Split Tender Payment Form */}
             <div className="pt-2 border-t border-slate-200 space-y-2.5">
               <div className="flex items-center justify-between">
@@ -1454,18 +2263,21 @@ export const POSBillingCounterView: React.FC = () => {
                 </span>
                 <div className="flex items-center gap-1">
                   <button
+                    type="button"
                     onClick={() => handleQuickPayFull('cash')}
                     className="text-[10px] font-bold bg-slate-100 hover:bg-slate-200 text-slate-700 px-1.5 py-0.5 rounded cursor-pointer"
                   >
                     All Cash
                   </button>
                   <button
+                    type="button"
                     onClick={() => handleQuickPayFull('bkash')}
                     className="text-[10px] font-bold bg-rose-50 hover:bg-rose-100 text-rose-700 px-1.5 py-0.5 rounded cursor-pointer"
                   >
                     All bKash
                   </button>
                   <button
+                    type="button"
                     onClick={() => handleQuickPayFull('card')}
                     className="text-[10px] font-bold bg-blue-50 hover:bg-blue-100 text-blue-700 px-1.5 py-0.5 rounded cursor-pointer"
                   >
@@ -1474,29 +2286,69 @@ export const POSBillingCounterView: React.FC = () => {
                 </div>
               </div>
 
+              {/* Advance Wallet Input */}
+              {selectedPatient && (
+                <div className="p-2.5 rounded-lg border border-emerald-200 bg-emerald-50/50 space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="font-bold text-emerald-900 flex items-center gap-1">
+                      <Wallet className="w-3.5 h-3.5 text-[#0DA54F]" />
+                      <span>{isBn ? 'অ্যাডভান্স ওয়ালেট থেকে কাটুন:' : 'Advance Wallet:'}</span>
+                    </span>
+                    <span className="font-mono font-bold text-emerald-800 tabular-nums">
+                      Avail: {formatBDT(availableWalletBDT)}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="number"
+                      min="0"
+                      max={Math.min(availableWalletBDT, netPayable)}
+                      step="any"
+                      disabled={availableWalletBDT <= 0 || netPayable <= 0}
+                      value={walletAmount || ''}
+                      onChange={(e) => {
+                        const raw = Math.max(0, Number(e.target.value) || 0);
+                        setWalletAmount(Math.min(raw, availableWalletBDT, netPayable));
+                      }}
+                      placeholder={availableWalletBDT > 0 ? '৳ 0' : isBn ? 'ব্যালেন্স নেই' : 'No Advance Balance'}
+                      className="flex-1 px-2.5 py-1.5 bg-white border border-emerald-200 rounded-lg font-mono text-xs tabular-nums disabled:bg-slate-100 disabled:text-slate-400"
+                    />
+                    {availableWalletBDT > 0 && netPayable > 0 && (
+                      <button
+                        type="button"
+                        onClick={handleUseMaxWallet}
+                        className="px-2.5 py-1.5 rounded-lg bg-[#0DA54F] hover:bg-[#0b8841] text-white text-[11px] font-bold whitespace-nowrap cursor-pointer"
+                      >
+                        {isBn ? 'সর্বোচ্চ ব্যবহার' : 'Use Max'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
               {/* Cash Input */}
               <div className="flex items-center gap-2 text-xs">
-                <span className="w-16 font-medium text-slate-600">💵 Cash:</span>
+                <span className="w-16 font-medium text-slate-600">Cash:</span>
                 <input
                   type="number"
                   min="0"
                   value={cashAmount || ''}
                   onChange={(e) => setCashAmount(Number(e.target.value) || 0)}
                   placeholder="৳ 0"
-                  className="flex-1 px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg font-mono text-xs"
+                  className="flex-1 px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg font-mono text-xs tabular-nums"
                 />
               </div>
 
               {/* Card Input & Auth Code */}
               <div className="flex items-center gap-2 text-xs">
-                <span className="w-16 font-medium text-slate-600">💳 Card:</span>
+                <span className="w-16 font-medium text-slate-600">Card:</span>
                 <input
                   type="number"
                   min="0"
                   value={cardAmount || ''}
                   onChange={(e) => setCardAmount(Number(e.target.value) || 0)}
                   placeholder="৳ 0"
-                  className="flex-1 px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg font-mono text-xs"
+                  className="flex-1 px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg font-mono text-xs tabular-nums"
                 />
                 <input
                   type="text"
@@ -1509,14 +2361,14 @@ export const POSBillingCounterView: React.FC = () => {
 
               {/* bKash Input & TrxID */}
               <div className="flex items-center gap-2 text-xs">
-                <span className="w-16 font-medium text-rose-600 font-bold">📱 bKash:</span>
+                <span className="w-16 text-rose-600 font-bold">bKash:</span>
                 <input
                   type="number"
                   min="0"
                   value={bkashAmount || ''}
                   onChange={(e) => setBkashAmount(Number(e.target.value) || 0)}
                   placeholder="৳ 0"
-                  className="flex-1 px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg font-mono text-xs"
+                  className="flex-1 px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg font-mono text-xs tabular-nums"
                 />
                 <input
                   type="text"
@@ -1529,14 +2381,14 @@ export const POSBillingCounterView: React.FC = () => {
 
               {/* Nagad Input */}
               <div className="flex items-center gap-2 text-xs">
-                <span className="w-16 font-medium text-amber-600 font-bold">📱 Nagad:</span>
+                <span className="w-16 text-amber-600 font-bold">Nagad:</span>
                 <input
                   type="number"
                   min="0"
                   value={nagadAmount || ''}
                   onChange={(e) => setNagadAmount(Number(e.target.value) || 0)}
                   placeholder="৳ 0"
-                  className="flex-1 px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg font-mono text-xs"
+                  className="flex-1 px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg font-mono text-xs tabular-nums"
                 />
                 <input
                   type="text"
@@ -1549,31 +2401,81 @@ export const POSBillingCounterView: React.FC = () => {
 
               {/* Tender Balances */}
               <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 space-y-1 text-xs">
+                {appliedWalletBDT > 0 && (
+                  <div className="flex items-center justify-between text-emerald-700 font-medium">
+                    <span>Advance Wallet Deducted:</span>
+                    <span className="font-mono font-bold tabular-nums">{formatBDT(appliedWalletBDT)}</span>
+                  </div>
+                )}
                 <div className="flex items-center justify-between text-slate-600">
-                  <span>Total Tendered:</span>
-                  <span className="font-mono font-bold text-slate-800">{formatBDT(totalTendered)}</span>
+                  <span>Total Settled (Wallet + Cash/MFS):</span>
+                  <span className="font-mono font-bold text-slate-800 tabular-nums">{formatBDT(totalTendered)}</span>
                 </div>
                 {remainingDue > 0 && (
-                  <div className="flex items-center justify-between text-amber-700 font-semibold">
-                    <span>Remaining Due (Pay Later):</span>
-                    <span className="font-mono">{formatBDT(remainingDue)}</span>
+                  <div
+                    className={`flex items-center justify-between font-semibold ${
+                      isDueBlocked ? 'text-rose-700' : 'text-amber-700'
+                    }`}
+                  >
+                    <span>
+                      {isDueBlocked
+                        ? isBn
+                          ? 'বাকি (অনুমোদিত নয়):'
+                          : 'Remaining Shortfall (Required Now):'
+                        : isBn
+                        ? 'সেশন প্ল্যানে বকেয়া:'
+                        : 'Session Plan Due Balance:'}
+                    </span>
+                    <span className="font-mono tabular-nums">{formatBDT(remainingDue)}</span>
                   </div>
                 )}
                 {changeDue > 0 && (
                   <div className="flex items-center justify-between text-emerald-700 font-semibold">
                     <span>Cash Change to Return:</span>
-                    <span className="font-mono">{formatBDT(changeDue)}</span>
+                    <span className="font-mono tabular-nums">{formatBDT(changeDue)}</span>
                   </div>
                 )}
               </div>
+
+              {isDueBlocked && (
+                <div className="p-2.5 rounded-xl border border-rose-200 bg-rose-50 text-[11px] text-rose-900 flex items-start gap-2">
+                  <Lock className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <div>
+                    <p className="font-bold">
+                      {isBn
+                        ? 'বাকি (Due) রেখে চিকিৎসা শুরু করা যাবে না'
+                        : 'Strict No-Due Rule: Full Payment Required'}
+                    </p>
+                    <p className="text-rose-800 mt-0.5">
+                      {isBn
+                        ? `অনুগ্রহ করে অবশিষ্ট ${formatBDT(remainingDue)} Advance Wallet অথবা Cash/Card/bKash-এ পরিশোধ করুন${
+                            showBundleOption ? ' অথবা Multi-Treatment Session Plan চালু করুন' : ''
+                          }।`
+                        : `Collect the remaining ${formatBDT(remainingDue)} via Advance Wallet or Cash/Card/MFS${
+                            showBundleOption ? ', or enable Multi-Treatment Session Plan above' : ''
+                          } to proceed.`}
+                    </p>
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Complete Checkout Button */}
             <button
               onClick={handleCompleteCheckout}
-              disabled={isProcessing || cart.length === 0 || exceedsDiscountLimit}
+              disabled={
+                isProcessing ||
+                cart.length === 0 ||
+                requiresDiscountOtp ||
+                missingStaffVerification ||
+                isDueBlocked
+              }
               className={`w-full py-3 px-4 rounded-xl text-xs font-bold text-white flex items-center justify-center gap-2 transition-all shadow-sm ${
-                isProcessing || cart.length === 0 || exceedsDiscountLimit
+                isProcessing ||
+                cart.length === 0 ||
+                requiresDiscountOtp ||
+                missingStaffVerification ||
+                isDueBlocked
                   ? 'bg-slate-300 cursor-not-allowed'
                   : 'bg-[#0DA54F] hover:bg-[#0b8841] cursor-pointer'
               }`}
@@ -1582,6 +2484,18 @@ export const POSBillingCounterView: React.FC = () => {
               <span>
                 {isProcessing
                   ? 'Processing Payments...'
+                  : missingStaffVerification
+                  ? isBn
+                    ? 'স্টাফ Employee ID যাচাই করুন'
+                    : 'Verify Staff Employee ID to Continue'
+                  : requiresDiscountOtp
+                  ? isBn
+                    ? 'চেকআউট করতে ম্যানেজার OTP যাচাই করুন'
+                    : 'Verify Manager OTP to Checkout'
+                  : isDueBlocked
+                  ? isBn
+                    ? `সম্পূর্ণ ${formatBDT(remainingDue)} পরিশোধ করুন`
+                    : `Pay Remaining ${formatBDT(remainingDue)} to Start`
                   : isBn
                   ? 'বিল সম্পন্ন করুন ও রসিদ প্রিন্ট'
                   : 'Complete Checkout & Print Receipt'}
@@ -1590,6 +2504,218 @@ export const POSBillingCounterView: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {/* Collect Advance Deposit Modal */}
+      {isDepositModalOpen && selectedPatient && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40 backdrop-blur-xs">
+          <div className="w-full max-w-md bg-white rounded-2xl border border-slate-200 shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+            <div className="p-4 border-b border-slate-100 bg-slate-50 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Wallet className="w-4 h-4 text-[#0DA54F]" />
+                <h3 className="text-sm font-bold text-slate-900">
+                  {isBn ? 'অ্যাডভান্স ওয়ালেট জমা (Prepaid Advance)' : 'Collect Patient Advance Deposit'}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsDepositModalOpen(false)}
+                className="p-1 text-slate-400 hover:text-slate-700 rounded-lg cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleCollectAdvanceDeposit} className="p-5 space-y-4 text-xs">
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between">
+                <div>
+                  <p className="font-bold text-slate-900">{selectedPatient.name}</p>
+                  <p className="text-[11px] text-slate-500 font-mono">{selectedPatient.phone}</p>
+                </div>
+                <div className="text-right">
+                  <span className="text-[10px] text-slate-500 block">Current Balance</span>
+                  <span className="font-mono font-bold text-[#0DA54F] tabular-nums">
+                    {formatBDT(availableWalletBDT)}
+                  </span>
+                </div>
+              </div>
+
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">
+                  {isBn ? 'জমার পরিমাণ (৳ BDT) *' : 'Advance Deposit Amount (৳ BDT) *'}
+                </label>
+                <input
+                  type="number"
+                  min="1"
+                  step="any"
+                  required
+                  value={depositAmount}
+                  onChange={(e) => setDepositAmount(e.target.value)}
+                  placeholder="e.g. 10000"
+                  className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg font-mono text-sm font-bold text-slate-900 focus:outline-none focus:border-[#0DA54F]"
+                  autoFocus
+                />
+                <div className="flex items-center gap-1.5 mt-2 flex-wrap">
+                  {[2000, 5000, 10000, 20000].map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setDepositAmount(String(preset))}
+                      className="px-2 py-1 rounded-md border border-slate-200 bg-slate-50 hover:bg-emerald-50 hover:border-emerald-200 font-mono text-[11px] font-semibold text-slate-700 cursor-pointer"
+                    >
+                      ৳ {preset.toLocaleString('en-US')}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">
+                  {isBn ? 'পেমেন্ট মাধ্যম' : 'Collection Method'}
+                </label>
+                <select
+                  value={depositMethod}
+                  onChange={(e) => setDepositMethod(e.target.value as any)}
+                  className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg font-medium text-slate-800"
+                >
+                  <option value="cash">Cash (Counter Drawer)</option>
+                  <option value="bkash">bKash Merchant</option>
+                  <option value="nagad">Nagad</option>
+                  <option value="card">Card (POS Terminal)</option>
+                  <option value="bank_transfer">Bank Transfer (EFT)</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">
+                  {isBn ? 'ট্রানজেকশন রেফারেন্স (ঐচ্ছিক)' : 'Transaction Reference (Optional)'}
+                </label>
+                <input
+                  type="text"
+                  value={depositRef}
+                  onChange={(e) => setDepositRef(e.target.value)}
+                  placeholder="TrxID / POS Auth #"
+                  className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg font-mono text-slate-800"
+                />
+              </div>
+
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">
+                  {isBn ? 'নোট (ঐচ্ছিক)' : 'Notes (Optional)'}
+                </label>
+                <input
+                  type="text"
+                  value={depositNotes}
+                  onChange={(e) => setDepositNotes(e.target.value)}
+                  placeholder="e.g. Advance booking for multi-session skin treatment"
+                  className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-slate-800"
+                />
+              </div>
+
+              <div className="pt-2 border-t border-slate-100 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setIsDepositModalOpen(false)}
+                  className="px-3.5 py-2 rounded-lg border border-slate-200 text-slate-600 font-semibold hover:bg-slate-50 cursor-pointer"
+                >
+                  {isBn ? 'বাতিল' : 'Cancel'}
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSubmittingDeposit}
+                  className="px-4 py-2 rounded-lg bg-[#0DA54F] hover:bg-[#0b8841] disabled:bg-slate-300 text-white font-bold cursor-pointer"
+                >
+                  {isSubmittingDeposit ? 'Saving...' : isBn ? 'জমা করুন ও রসিদ দেখুন' : 'Collect Advance & Print Receipt'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Advance Deposit Receipt Modal */}
+      {latestDepositReceipt && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-xs">
+          <div className="w-full max-w-md bg-white rounded-2xl border border-slate-200 shadow-2xl overflow-hidden">
+            <div className="p-4 border-b border-slate-200 bg-slate-50 flex items-center justify-between no-print">
+              <span className="text-xs font-bold text-slate-800 uppercase tracking-wider">
+                Advance Wallet Receipt • {latestDepositReceipt.receiptNumber}
+              </span>
+              <button
+                type="button"
+                onClick={() => setLatestDepositReceipt(null)}
+                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-4 text-xs text-slate-800">
+              <div className="text-center border-b border-slate-200 pb-3">
+                <h3 className="text-base font-black text-slate-900">SUO XI Hospital (Skin Care)</h3>
+                <p className="text-[11px] text-slate-500 mt-0.5">Patient Prepaid Advance Deposit Receipt</p>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex justify-between">
+                  <span className="text-slate-500">Receipt No:</span>
+                  <span className="font-mono font-bold text-slate-900">{latestDepositReceipt.receiptNumber}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-500">Date:</span>
+                  <span className="font-mono">{formatDateDhaka(latestDepositReceipt.createdAt)}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-500">Patient:</span>
+                  <span className="font-bold text-slate-900">{latestDepositReceipt.patientName || selectedPatient?.name}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-500">Mobile:</span>
+                  <span className="font-mono">{latestDepositReceipt.patientPhone || selectedPatient?.phone}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-500">Method:</span>
+                  <span className="font-semibold uppercase">{latestDepositReceipt.method.replace('_', ' ')}</span>
+                </div>
+                {latestDepositReceipt.transactionRef && (
+                  <div className="flex justify-between">
+                    <span className="text-slate-500">Reference:</span>
+                    <span className="font-mono">{latestDepositReceipt.transactionRef}</span>
+                  </div>
+                )}
+              </div>
+
+              <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 space-y-1">
+                <div className="flex justify-between text-xs font-bold text-emerald-900">
+                  <span>Advance Deposited:</span>
+                  <span className="font-mono tabular-nums">{formatBDT(latestDepositReceipt.amountBDT)}</span>
+                </div>
+                <div className="flex justify-between text-sm font-black text-[#0DA54F] pt-1 border-t border-emerald-200/80">
+                  <span>Total Available Advance:</span>
+                  <span className="font-mono tabular-nums">{formatBDT(latestDepositReceipt.balanceAfterBDT)}</span>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2 no-print">
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  className="px-3.5 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-bold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>Print</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLatestDepositReceipt(null)}
+                  className="px-3.5 py-2 rounded-lg border border-slate-200 text-slate-700 font-semibold hover:bg-slate-50 cursor-pointer"
+                >
+                  Done
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Clinical A4 Invoice Modal */}
       {receiptModalType && completedInvoice && (

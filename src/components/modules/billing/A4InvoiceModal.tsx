@@ -107,18 +107,32 @@ export const A4InvoiceModal: React.FC<A4InvoiceModalProps> = ({ invoice, onClose
 
   // Derived payment method details
   const validPayments = (invoice.payments || []).filter((p) => p.status !== 'reversed');
-  const primaryPayment = validPayments.length > 0 ? validPayments[0] : null;
-  const paymentMethodName = primaryPayment
-    ? primaryPayment.method === 'bkash'
+  const formatMethodLabel = (m?: string) =>
+    m === 'bkash'
       ? 'bKash'
-      : primaryPayment.method === 'card'
+      : m === 'card'
       ? 'POS Card'
-      : primaryPayment.method === 'nagad'
+      : m === 'nagad'
       ? 'Nagad'
-      : primaryPayment.method === 'bank_transfer'
+      : m === 'bank_transfer'
       ? 'Bank Transfer'
-      : 'Cash Counter'
-    : invoice.bankName || invoice.paymentMethod || 'Unpaid / Pending';
+      : m === 'wallet'
+      ? 'Advance Wallet'
+      : 'Cash Counter';
+
+  const walletAppliedBDT =
+    invoice.walletUsedBDT ??
+    validPayments
+      .filter((p) => p.method === 'wallet')
+      .reduce((sum, p) => sum + Number(p.amountBDT || 0), 0);
+
+  const primaryPayment = validPayments.length > 0 ? validPayments[0] : null;
+  const paymentMethodName =
+    validPayments.length > 1
+      ? validPayments.map((p) => `${formatMethodLabel(p.method)} (${formatNumber(p.amountBDT)})`).join(' + ')
+      : primaryPayment
+      ? formatMethodLabel(primaryPayment.method)
+      : invoice.bankName || invoice.paymentMethod || 'Unpaid / Pending';
 
   const paymentAccountNumber =
     primaryPayment?.transactionRef ||
@@ -466,9 +480,23 @@ export const A4InvoiceModal: React.FC<A4InvoiceModalProps> = ({ invoice, onClose
               </div>
 
               <div className="flex items-center justify-between text-slate-700">
-                <span>Discount :</span>
+                <span>
+                  Discount
+                  {invoice.discountCategory === 'staff_own'
+                    ? ' (Staff Own)'
+                    : invoice.discountCategory === 'staff_refer'
+                    ? ' (Staff Refer)'
+                    : ''}{' '}
+                  :
+                </span>
                 <span className="font-medium text-slate-900">{formatDecimals(discount)}</span>
               </div>
+              {invoice.discountCategory && invoice.discountCategory !== 'general' && invoice.staffEmployeeId && (
+                <div className="text-[11px] text-slate-600 text-right font-mono">
+                  Staff ID: <span className="font-semibold text-slate-800">{invoice.staffEmployeeId}</span>
+                  {invoice.staffEmployeeName ? ` — ${invoice.staffEmployeeName}` : ''}
+                </div>
+              )}
 
               <div className="flex items-center justify-between text-slate-700">
                 <span>Net Payable :</span>
@@ -480,6 +508,13 @@ export const A4InvoiceModal: React.FC<A4InvoiceModalProps> = ({ invoice, onClose
                 <span>Total Payment:</span>
                 <span>{formatDecimals(totalPayment)}</span>
               </div>
+
+              {walletAppliedBDT > 0 && (
+                <div className="flex items-center justify-between text-xs font-semibold text-slate-700 pr-2">
+                  <span>From Advance Wallet:</span>
+                  <span>{formatDecimals(walletAppliedBDT)}</span>
+                </div>
+              )}
 
               {/* Due Row */}
               <div className="flex items-center justify-between text-sm sm:text-base font-black text-slate-900 pr-2">
@@ -513,10 +548,16 @@ export const A4InvoiceModal: React.FC<A4InvoiceModalProps> = ({ invoice, onClose
               </div>
 
               {/* Right: Prepared By */}
-              <div className="text-left sm:text-right text-xs sm:text-sm text-slate-800 z-10 sm:pb-1">
+              <div className="text-left sm:text-right text-xs sm:text-sm text-slate-800 z-10 sm:pb-1 space-y-0.5">
                 <p className="font-bold text-slate-900">
                   Prepared By: <span className="font-normal text-slate-800">{preparedBy}</span>
                 </p>
+                {invoice.discountAuthorizedBy && (
+                  <p className="text-[11px] font-semibold text-slate-700">
+                    Discount Authorized By:{' '}
+                    <span className="font-normal text-slate-800">{invoice.discountAuthorizedBy}</span>
+                  </p>
+                )}
               </div>
             </div>
 

@@ -46,6 +46,7 @@ import type {
   ClinicExpenseCategory,
   PaymentMethod,
   PurchaseOrder,
+  AdvanceWalletTransaction,
 } from '../../../types/index.ts';
 import type { CommissionPayoutDto } from '@suoxi/shared-types';
 import { formatBDT, formatDateDhaka, formatTime12h } from '../../../utils/format.ts';
@@ -197,6 +198,7 @@ export const ExecutiveDashboardView: React.FC = () => {
   const [inventoryItems, setInventoryItems] = useState<InventoryItem[]>([]);
   const [commissionPayouts, setCommissionPayouts] = useState<CommissionPayoutDto[]>([]);
   const [storeSummary, setStoreSummary] = useState<StoreLedgerSummary | null>(null);
+  const [advanceWalletTxns, setAdvanceWalletTxns] = useState<AdvanceWalletTransaction[]>([]);
 
   // Log Expense Modal State
   const [isExpenseModalOpen, setIsExpenseModalOpen] = useState(false);
@@ -243,6 +245,7 @@ export const ExecutiveDashboardView: React.FC = () => {
         invItemsList,
         payoutsList,
         storeLedgerRes,
+        advTxList,
       ] = await Promise.all([
         api.appointments.list().catch(() => [] as Appointment[]),
         api.patients.list().catch(() => [] as Patient[]),
@@ -259,6 +262,9 @@ export const ExecutiveDashboardView: React.FC = () => {
         api.inventory.list().catch(() => [] as InventoryItem[]),
         canViewPrivate ? api.commissions.listPayouts().catch(() => [] as CommissionPayoutDto[]) : Promise.resolve([] as CommissionPayoutDto[]),
         api.store.getLedger({ branchId: storeBranchParam }).catch(() => null),
+        canViewPrivate
+          ? api.advanceWallet.listTransactions({ branchId: storeBranchParam }).catch(() => [] as AdvanceWalletTransaction[])
+          : Promise.resolve([] as AdvanceWalletTransaction[]),
       ]);
 
       setAppointments(apts);
@@ -276,6 +282,7 @@ export const ExecutiveDashboardView: React.FC = () => {
       setInventoryItems(invItemsList);
       setCommissionPayouts(payoutsList);
       setStoreSummary(storeLedgerRes?.summary ?? null);
+      setAdvanceWalletTxns(advTxList);
     } catch (err) {
       console.error('Error loading dashboard data:', err);
     } finally {
@@ -561,6 +568,7 @@ export const ExecutiveDashboardView: React.FC = () => {
       bkash: { amount: 0, txCount: 0 },
       nagad: { amount: 0, txCount: 0 },
       bank_transfer: { amount: 0, txCount: 0 },
+      wallet: { amount: 0, txCount: 0 },
     };
 
     let grossCollected = 0;
@@ -576,7 +584,9 @@ export const ExecutiveDashboardView: React.FC = () => {
             const method: PaymentMethod = walletTotals[p.method] ? p.method : 'cash';
             walletTotals[method].amount += p.amountBDT || 0;
             walletTotals[method].txCount += 1;
-            grossCollected += p.amountBDT || 0;
+            if (method !== 'wallet') {
+              grossCollected += p.amountBDT || 0;
+            }
             matchedInvPaid += p.amountBDT || 0;
           }
         }
@@ -588,8 +598,25 @@ export const ExecutiveDashboardView: React.FC = () => {
         const method: PaymentMethod = walletTotals[fallbackMethod] ? fallbackMethod : 'cash';
         walletTotals[method].amount += inv.paidAmountBDT || 0;
         walletTotals[method].txCount += 1;
-        grossCollected += inv.paidAmountBDT || 0;
+        if (method !== 'wallet') {
+          grossCollected += inv.paidAmountBDT || 0;
+        }
         if (inv.patientId) payingPatientSet.add(inv.patientId);
+      }
+    }
+
+    // Include physical Advance Wallet deposits by deposit date (avoids double counting when redeemed via method='wallet')
+    for (const tx of advanceWalletTxns) {
+      if (!matchesBranch(tx.branchId, tx.patientId)) continue;
+      if (!matchesTimeRange(tx.createdAt, timeRange, todayStr)) continue;
+      if (tx.type === 'deposit' && tx.amountBDT > 0) {
+        const txMethod: PaymentMethod = tx.method && walletTotals[tx.method] && tx.method !== 'wallet'
+          ? tx.method
+          : 'cash';
+        walletTotals[txMethod].amount += tx.amountBDT;
+        walletTotals[txMethod].txCount += 1;
+        grossCollected += tx.amountBDT;
+        if (tx.patientId) payingPatientSet.add(tx.patientId);
       }
     }
 
@@ -677,7 +704,7 @@ export const ExecutiveDashboardView: React.FC = () => {
       walletTotals,
       topItems,
     };
-  }, [branchInvoices, periodInvoices, periodExpenses, refunds, commissionPayouts, purchaseOrders, periodDeductions, timeRange, todayStr]);
+  }, [branchInvoices, periodInvoices, periodExpenses, refunds, commissionPayouts, purchaseOrders, periodDeductions, advanceWalletTxns, matchesBranch, timeRange, todayStr]);
 
   const inventoryStoreMetrics = useMemo(() => {
     const activeInv = inventoryItems.filter(

@@ -18,6 +18,7 @@ import type {
   PackageDeduction,
   PaymentMethod,
   PaymentRecord,
+  StaffDiscountCategory,
   TreatmentPackage,
   User,
 } from '../../src/types/index.ts';
@@ -32,6 +33,13 @@ import {
   toIsoString,
   toNumber,
 } from './pgHelpers.ts';
+import { ensureStaffDirectorySchema } from '../services/staffDirectoryService.ts';
+import {
+  computeBundleSessionAllocations,
+  deductAdvanceWalletInTx,
+  ensureAdvanceWalletSchema,
+  reverseAdvanceWalletForInvoiceInTx,
+} from '../services/advanceWalletService.ts';
 import { upsertAutoFollowupTaskPg } from './pgCallCenterReferralsRepo.ts';
 
 function mapMasterPackageRow(row: Record<string, unknown>): MasterPackage {
@@ -120,6 +128,20 @@ function mapInvoiceRow(row: Record<string, unknown>, payments: PaymentRecord[] =
     paymentMethod: row.payment_method ? String(row.payment_method) : undefined,
     bankName: row.bank_name ? String(row.bank_name) : undefined,
     accountNumber: row.account_number ? String(row.account_number) : undefined,
+    discountCategory:
+      row.discount_category === 'staff_own' || row.discount_category === 'staff_refer'
+        ? (row.discount_category as StaffDiscountCategory)
+        : 'general',
+    staffEmployeeId: row.staff_employee_id ? String(row.staff_employee_id) : undefined,
+    staffEmployeeName: row.staff_employee_name ? String(row.staff_employee_name) : undefined,
+    staffDepartment: row.staff_department ? String(row.staff_department) : undefined,
+    discountAuthorizedBy: row.discount_authorized_by ? String(row.discount_authorized_by) : undefined,
+    walletUsedBDT: Number(
+      payments
+        .filter((p) => p.status === 'valid' && p.method === 'wallet')
+        .reduce((s, p) => s + Number(p.amountBDT || 0), 0)
+        .toFixed(2)
+    ),
   };
 }
 
@@ -155,7 +177,21 @@ async function enrichPackageWithDerivedFinancials(
 ): Promise<TreatmentPackage> {
   let derivedPaid = 0;
   if (pkg.invoiceId) {
-    derivedPaid = await getValidPaidForInvoice(pkg.invoiceId, client);
+    const invoicePaid = await getValidPaidForInvoice(pkg.invoiceId, client);
+    const sibSql = `
+      SELECT id, price_bdt FROM treatment_packages
+      WHERE invoice_id = $1 AND status <> 'cancelled' AND status <> 'expired'
+    `;
+    const sibRes = client ? await client.query(sibSql, [pkg.invoiceId]) : await pgQuery(sibSql, [pkg.invoiceId]);
+    if (sibRes.rows.length > 1) {
+      const siblingSum = sibRes.rows.reduce((s, r) => s + Math.max(0, toNumber(r.price_bdt, 0)), 0);
+      derivedPaid =
+        siblingSum > 0
+          ? Math.min(pkg.priceBDT, Number(((invoicePaid * pkg.priceBDT) / siblingSum).toFixed(2)))
+          : invoicePaid;
+    } else {
+      derivedPaid = invoicePaid;
+    }
   } else {
     derivedPaid = pkg.paidAmountBDT || 0;
   }
@@ -316,8 +352,29 @@ export const pgBillingPackageRepo = {
       }
     }
 
+    const siblingSumByInvoice = new Map<string, number>();
+    const siblingCountByInvoice = new Map<string, number>();
+    for (const pkg of rawList) {
+      if (pkg.invoiceId && pkg.status !== 'expired') {
+        siblingSumByInvoice.set(
+          pkg.invoiceId,
+          (siblingSumByInvoice.get(pkg.invoiceId) || 0) + Math.max(0, pkg.priceBDT)
+        );
+        siblingCountByInvoice.set(pkg.invoiceId, (siblingCountByInvoice.get(pkg.invoiceId) || 0) + 1);
+      }
+    }
+
     return rawList.map((pkg) => {
-      const paid = pkg.invoiceId ? paidByInvoice.get(pkg.invoiceId) ?? 0 : pkg.paidAmountBDT ?? 0;
+      let paid = pkg.paidAmountBDT ?? 0;
+      if (pkg.invoiceId) {
+        const invoicePaid = paidByInvoice.get(pkg.invoiceId) ?? 0;
+        const sibCount = siblingCountByInvoice.get(pkg.invoiceId) || 1;
+        const sibSum = siblingSumByInvoice.get(pkg.invoiceId) || 0;
+        paid =
+          sibCount > 1 && sibSum > 0
+            ? Math.min(pkg.priceBDT, Number(((invoicePaid * pkg.priceBDT) / sibSum).toFixed(2)))
+            : invoicePaid;
+      }
       return applyPackageFinancials(pkg, paid);
     });
   },
@@ -580,6 +637,19 @@ export const pgBillingPackageRepo = {
         throw err;
       }
 
+      if (input.method === 'wallet') {
+        await deductAdvanceWalletInTx(client, {
+          patientId: rawPkg.patientId,
+          branchId: String(invRow.branch_id || actor.branchId),
+          branchName: String(invRow.branch_name || ''),
+          amountBDT: input.amountBDT,
+          invoiceId,
+          invoiceNumber: String(invRow.invoice_number),
+          notes: `Package Installment (${rawPkg.packageName})`,
+          actorName: actor.name,
+        });
+      }
+
       const payId = `pay-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
       const payRes = await client.query(
         `
@@ -615,21 +685,29 @@ export const pgBillingPackageRepo = {
         [invoiceId, newPaidAmount, newDueAmount, invStatus]
       );
 
-      await client.query(
-        `
-        UPDATE treatment_packages
-        SET paid_amount_bdt = $2, due_amount_bdt = $3, updated_at = NOW()
-        WHERE id = $1
-        `,
-        [packageId, newPaidAmount, Math.max(0, rawPkg.priceBDT - newPaidAmount)]
+      const sibRes = await client.query(
+        `SELECT * FROM treatment_packages WHERE invoice_id = $1 AND status <> 'cancelled' AND status <> 'expired'`,
+        [invoiceId]
       );
+      const sibSum = sibRes.rows.reduce((s, r) => s + Math.max(0, toNumber(r.price_bdt, 0)), 0);
+      for (const sRow of sibRes.rows) {
+        const sPrice = toNumber(sRow.price_bdt, 0);
+        const sPaid =
+          sibRes.rows.length > 1 && sibSum > 0
+            ? Math.min(sPrice, Number(((newPaidAmount * sPrice) / sibSum).toFixed(2)))
+            : newPaidAmount;
+        await client.query(
+          `UPDATE treatment_packages SET paid_amount_bdt = $2, due_amount_bdt = $3, updated_at = NOW() WHERE id = $1`,
+          [sRow.id, sPaid, Math.max(0, sPrice - sPaid)]
+        );
+      }
 
       const allPays = await client.query(
         'SELECT * FROM payment_records WHERE invoice_id = $1 ORDER BY paid_at ASC',
         [invoiceId]
       );
       const invoice = mapInvoiceRow(updatedInvRes.rows[0], allPays.rows.map(mapPaymentRow));
-      const updatedPkg = applyPackageFinancials(rawPkg, newPaidAmount);
+      const updatedPkg = await enrichPackageWithDerivedFinancials(rawPkg, client);
 
       await client.query(
         `
@@ -840,6 +918,7 @@ export const pgBillingPackageRepo = {
   // Invoices & Derived Payment Receipts (ACID)
   // ---------------------------------------------------------------------------
   async listInvoices(filters: { patientId?: string; status?: string }): Promise<Invoice[]> {
+    await ensureStaffDirectorySchema();
     const conditions: string[] = [];
     const params: unknown[] = [];
     if (filters.patientId) {
@@ -882,13 +961,28 @@ export const pgBillingPackageRepo = {
         discountBDT?: number;
         itemType?: 'procedure' | 'package' | 'product';
         inventoryItemId?: string;
+        totalSessions?: number;
+        category?: string;
       }>;
       discountBDT?: number;
       vatPercent?: number;
+      discountCategory?: StaffDiscountCategory;
+      staffEmployeeId?: string;
+      staffEmployeeName?: string;
+      staffDepartment?: string;
+      discountAuthorizedBy?: string;
+      initialPayments?: Array<{
+        amountBDT: number;
+        method: PaymentMethod;
+        transactionRef?: string;
+      }>;
+      enforceZeroDue?: boolean;
+      createBundleSessions?: boolean;
     },
     actor: User,
     ipAddress: string
   ): Promise<Invoice> {
+    await Promise.all([ensureStaffDirectorySchema(), ensureAdvanceWalletSchema()]);
     return withPgTransaction(async (client) => {
       const ptRes = await client.query('SELECT * FROM patients WHERE id = $1', [data.patientId]);
       if (ptRes.rows.length === 0) {
@@ -928,19 +1022,28 @@ export const pgBillingPackageRepo = {
       const id = `inv-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
       const invoiceNumber = generateCode('INV');
 
+      const discountCategory: StaffDiscountCategory =
+        data.discountCategory === 'staff_own' || data.discountCategory === 'staff_refer'
+          ? data.discountCategory
+          : 'general';
+
       const res = await client.query(
         `
         INSERT INTO invoices (
           id, invoice_number, patient_id, patient_name, patient_phone, patient_age,
           patient_gender, patient_code, branch_id, branch_name, items,
           subtotal_bdt, vat_percent, vat_amount_bdt, discount_bdt, total_amount_bdt,
-          paid_amount_bdt, due_amount_bdt, status, created_by, created_at, updated_at
+          paid_amount_bdt, due_amount_bdt, status, created_by,
+          discount_category, staff_employee_id, staff_employee_name, staff_department, discount_authorized_by,
+          created_at, updated_at
         )
         VALUES (
           $1, $2, $3, $4, $5, $6,
           $7, $8, $9, $10, $11::jsonb,
           $12, $13, $14, $15, $16,
-          0, $16, 'unpaid', $17, NOW(), NOW()
+          0, $16, 'unpaid', $17,
+          $18, $19, $20, $21, $22,
+          NOW(), NOW()
         )
         RETURNING *
         `,
@@ -962,6 +1065,11 @@ export const pgBillingPackageRepo = {
           discountBDT,
           totalAmount,
           actor.name,
+          discountCategory,
+          data.staffEmployeeId || null,
+          data.staffEmployeeName || null,
+          data.staffDepartment || null,
+          data.discountAuthorizedBy || null,
         ]
       );
 
@@ -1112,13 +1220,168 @@ export const pgBillingPackageRepo = {
         }
       }
 
-      const invoice = mapInvoiceRow(res.rows[0], []);
+      // Process initial atomic payments (including Advance Wallet deductions) & Strict No-Due Enforcement
+      const initialPaysInput = Array.isArray(data.initialPayments)
+        ? data.initialPayments.filter((p) => Number(p.amountBDT || 0) > 0)
+        : [];
+      const totalInitialPlanned = initialPaysInput.reduce((s, p) => s + Number(p.amountBDT || 0), 0);
+
+      if (data.enforceZeroDue && totalInitialPlanned + 0.01 < totalAmount) {
+        const dueGap = Math.max(0, Number((totalAmount - totalInitialPlanned).toFixed(2)));
+        const err = new Error(
+          `Due রেখে ট্রিটমেন্ট বিল অনুমোদিত নয়। সম্পূর্ণ বিল পরিশোধের জন্য আরও ৳ ${dueGap.toLocaleString()} পেমেন্ট অথবা Advance Wallet ব্যালেন্স প্রয়োজন।`
+        ) as Error & { statusCode?: number; code?: string };
+        err.statusCode = 422;
+        err.code = 'DUE_NOT_ALLOWED_FOR_TREATMENT';
+        throw err;
+      }
+
+      const recordedPays: PaymentRecord[] = [];
+      let remainingDueForInitial = totalAmount;
+      for (const initPay of initialPaysInput) {
+        if (remainingDueForInitial <= 0.01) break;
+        const payAmt = Number(Math.min(Number(initPay.amountBDT || 0), remainingDueForInitial).toFixed(2));
+        if (payAmt <= 0) continue;
+
+        if (initPay.method === 'wallet') {
+          await deductAdvanceWalletInTx(client, {
+            patientId: pt.id,
+            branchId: branch.id,
+            branchName: branch.name,
+            amountBDT: payAmt,
+            invoiceId: id,
+            invoiceNumber,
+            notes: `Applied from Advance Wallet toward ${invoiceNumber}`,
+            actorName: actor.name,
+          });
+        }
+
+        const payId = `pay-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+        const payRes = await client.query(
+          `
+          INSERT INTO payment_records (
+            id, invoice_id, receipt_number, amount_bdt, method, transaction_ref, paid_at, received_by, status
+          )
+          VALUES ($1, $2, $3, $4, $5, $6, NOW(), $7, 'valid')
+          RETURNING *
+          `,
+          [
+            payId,
+            id,
+            generateCode(initPay.method === 'wallet' ? 'WLT' : 'RCP'),
+            payAmt,
+            initPay.method,
+            initPay.transactionRef ||
+              (initPay.method === 'wallet'
+                ? `ADV-WALLET-${invoiceNumber}`
+                : `${initPay.method.toUpperCase()}-${crypto.randomInt(1000, 9999)}`),
+            actor.name,
+          ]
+        );
+        const mappedPay = mapPaymentRow(payRes.rows[0]);
+        recordedPays.push(mappedPay);
+        remainingDueForInitial = Math.max(0, Number((remainingDueForInitial - payAmt).toFixed(2)));
+
+        await client.query(
+          `INSERT INTO payment_allocations (id, payment_id, invoice_id, allocated_amount_bdt) VALUES ($1, $2, $3, $4)`,
+          [`pal-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`, payId, id, payAmt]
+        );
+      }
+
+      const paidAmount = recordedPays.reduce((s, p) => s + p.amountBDT, 0);
+      const dueAmount = Math.max(0, Number((totalAmount - paidAmount).toFixed(2)));
+      const invStatus: Invoice['status'] =
+        dueAmount <= 0.01 && (totalAmount === 0 || paidAmount > 0)
+          ? 'paid'
+          : paidAmount > 0
+          ? 'partially_paid'
+          : 'unpaid';
+
+      let invRowToMap = res.rows[0];
+      if (recordedPays.length > 0 || totalAmount === 0) {
+        const lastMethod = recordedPays[recordedPays.length - 1]?.method || null;
+        const updInv = await client.query(
+          `
+          UPDATE invoices
+          SET paid_amount_bdt = $2, due_amount_bdt = $3, status = $4, payment_method = $5, updated_at = NOW()
+          WHERE id = $1
+          RETURNING *
+          `,
+          [id, paidAmount, dueAmount, invStatus, lastMethod]
+        );
+        invRowToMap = updInv.rows[0];
+      }
+
+      // Auto-create Session Wallets for Master Packages & Multi-Treatment Bundle Procedures
+      const bundleSpecs = computeBundleSessionAllocations(
+        data.items.map((rawIt, idx) => ({
+          ...computedItems[idx],
+          totalSessions: rawIt.totalSessions,
+          category: rawIt.category,
+        })),
+        discountBDT,
+        Boolean(data.createBundleSessions)
+      );
+
+      const bundlePackageIds: string[] = [];
+      if (bundleSpecs.length > 0) {
+        const bundleTotalPrice = bundleSpecs.reduce((s, b) => s + b.priceBDT, 0);
+        const expiry = new Date();
+        expiry.setMonth(expiry.getMonth() + 12);
+        const expiryStr = expiry.toISOString().slice(0, 10);
+
+        for (const spec of bundleSpecs) {
+          const pkgId = `pkg-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+          const allocPaid =
+            bundleTotalPrice > 0
+              ? Math.min(spec.priceBDT, Number(((paidAmount * spec.priceBDT) / bundleTotalPrice).toFixed(2)))
+              : 0;
+          await client.query(
+            `
+            INSERT INTO treatment_packages (
+              id, patient_id, patient_name, package_name, service_category,
+              total_sessions, completed_sessions, remaining_sessions, price_bdt,
+              paid_amount_bdt, due_amount_bdt, purchase_date, expiry_date, invoice_id,
+              status, created_at, updated_at
+            )
+            VALUES (
+              $1, $2, $3, $4, $5,
+              $6, 0, $6, $7,
+              $8, $9, CURRENT_DATE, $10::date, $11,
+              'active', NOW(), NOW()
+            )
+            `,
+            [
+              pkgId,
+              pt.id,
+              pt.name,
+              spec.packageName,
+              spec.serviceCategory,
+              spec.totalSessions,
+              spec.priceBDT,
+              allocPaid,
+              Math.max(0, Number((spec.priceBDT - allocPaid).toFixed(2))),
+              expiryStr,
+              id,
+            ]
+          );
+          bundlePackageIds.push(pkgId);
+        }
+      }
+
+      const invoice = mapInvoiceRow(invRowToMap, recordedPays);
+      if (bundlePackageIds.length > 0) {
+        invoice.bundlePackageIds = bundlePackageIds;
+      }
+
       await pgLogAuditEvent(
         actor,
         'INVOICE_CREATED',
         'invoice',
         invoice.id,
-        `Generated invoice ${invoice.invoiceNumber} for ${pt.name} totaling ৳ ${totalAmount.toLocaleString('en-US', { minimumFractionDigits: 2 })}`,
+        `Generated invoice ${invoice.invoiceNumber} for ${pt.name} totaling ৳ ${totalAmount.toLocaleString('en-US', { minimumFractionDigits: 2 })}${
+          bundlePackageIds.length > 0 ? ` (${bundlePackageIds.length} session wallet(s) created)` : ''
+        }`,
         ipAddress,
         client
       );
@@ -1164,6 +1427,19 @@ export const pgBillingPackageRepo = {
         throw err;
       }
 
+      if (input.method === 'wallet') {
+        await deductAdvanceWalletInTx(client, {
+          patientId: String(invRow.patient_id),
+          branchId: String(invRow.branch_id || actor.branchId),
+          branchName: String(invRow.branch_name || ''),
+          amountBDT: input.amountBDT,
+          invoiceId,
+          invoiceNumber: String(invRow.invoice_number),
+          notes: `Applied from Advance Wallet toward Invoice ${String(invRow.invoice_number)}`,
+          actorName: actor.name,
+        });
+      }
+
       const payId = `pay-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
       const payRes = await client.query(
         `
@@ -1176,7 +1452,7 @@ export const pgBillingPackageRepo = {
         [
           payId,
           invoiceId,
-          generateCode('RCP'),
+          generateCode(input.method === 'wallet' ? 'WLT' : 'RCP'),
           input.amountBDT,
           input.method,
           input.transactionRef || `${input.method.toUpperCase()}-${crypto.randomInt(1000, 9999)}`,
@@ -1199,15 +1475,23 @@ export const pgBillingPackageRepo = {
         [invoiceId, newPaidAmount, newDueAmount, nextStatus, input.method]
       );
 
-      // Sync linked treatment package financials if any
-      await client.query(
-        `
-        UPDATE treatment_packages
-        SET paid_amount_bdt = $2, due_amount_bdt = GREATEST(0, price_bdt - $2), updated_at = NOW()
-        WHERE invoice_id = $1
-        `,
-        [invoiceId, newPaidAmount]
+      // Sync linked treatment package financials proportionally across sibling bundle packages
+      const sibRes = await client.query(
+        `SELECT * FROM treatment_packages WHERE invoice_id = $1 AND status <> 'cancelled' AND status <> 'expired'`,
+        [invoiceId]
       );
+      const sibSum = sibRes.rows.reduce((s, r) => s + Math.max(0, toNumber(r.price_bdt, 0)), 0);
+      for (const sRow of sibRes.rows) {
+        const sPrice = toNumber(sRow.price_bdt, 0);
+        const sPaid =
+          sibRes.rows.length > 1 && sibSum > 0
+            ? Math.min(sPrice, Number(((newPaidAmount * sPrice) / sibSum).toFixed(2)))
+            : newPaidAmount;
+        await client.query(
+          `UPDATE treatment_packages SET paid_amount_bdt = $2, due_amount_bdt = $3, updated_at = NOW() WHERE id = $1`,
+          [sRow.id, sPaid, Math.max(0, sPrice - sPaid)]
+        );
+      }
 
       const allPays = await client.query(
         'SELECT * FROM payment_records WHERE invoice_id = $1 ORDER BY paid_at ASC',
@@ -1291,6 +1575,16 @@ export const pgBillingPackageRepo = {
         `,
         [invoiceId, `Invoice ${invoiceNumber} voided: ${reason}`]
       );
+
+      await reverseAdvanceWalletForInvoiceInTx(client, {
+        patientId: String(invRes.rows[0].patient_id),
+        branchId: String(invRes.rows[0].branch_id || actor.branchId),
+        branchName: String(invRes.rows[0].branch_name || ''),
+        invoiceId,
+        invoiceNumber,
+        reason,
+        actorName: actor.name,
+      });
 
       // Restore retail stock for any inventory products sold on this invoice
       for (const line of rawItems) {

@@ -1366,6 +1366,10 @@ export function createPgOpsRouter(deps: PgOpsRouterDeps): express.Router {
       return sendPgSuccess(res, {
         allowDataExport: Boolean(sec.allowDataExport),
         maxDiscountPercentWithoutApproval: Number(sec.maxDiscountPercentWithoutApproval ?? 5),
+        staffOwnMaxDiscountPercent: Number(sec.staffOwnMaxDiscountPercent ?? 25),
+        staffReferMaxDiscountPercent: Number(sec.staffReferMaxDiscountPercent ?? 10),
+        staffOwnMonthlyUsageLimit: Number(sec.staffOwnMonthlyUsageLimit ?? 2),
+        staffReferMonthlyUsageLimit: Number(sec.staffReferMonthlyUsageLimit ?? 5),
         maskPatientMobileInCallCenter: Boolean(sec.maskPatientMobileInCallCenter),
         sessionTimeoutMinutes: Number(sec.sessionTimeoutMinutes ?? 60),
       });

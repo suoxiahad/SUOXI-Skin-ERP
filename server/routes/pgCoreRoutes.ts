@@ -30,12 +30,32 @@ import { isPostgresConfigured } from '../db/pgPool.ts';
 import { pgBillingPackageRepo } from '../repositories/pgBillingPackageRepo.ts';
 import {
   extractClientIp,
+  pgLogAuditEvent,
   sendPgError,
   sendPgSuccess,
 } from '../repositories/pgHelpers.ts';
 import { pgOrgRepo } from '../repositories/pgOrgRepo.ts';
 import { pgOpsSettingsRepo } from '../repositories/pgOpsSettingsRepo.ts';
 import { validateDiscountPolicy } from '../utils/policyHelpers.ts';
+import {
+  consumeDiscountApprovalToken,
+  listPgDiscountApprovers,
+  requestDiscountOtpChallenge,
+  verifyDiscountOtpChallenge,
+} from '../services/discountOtpService.ts';
+import {
+  depositAdvanceWalletPg,
+  getPatientAdvanceWalletPg,
+  listAdvanceTransactionsPg,
+} from '../services/advanceWalletService.ts';
+import {
+  bulkImportStaffDirectory,
+  deleteStaffDirectoryEmployee,
+  listStaffDirectory,
+  toggleStaffDirectoryStatus,
+  upsertStaffDirectoryEmployee,
+  verifyStaffEmployeeForDiscount,
+} from '../services/staffDirectoryService.ts';
 import { pgPatientClinicalRepo } from '../repositories/pgPatientClinicalRepo.ts';
 import { pgCallCenterReferralsRepo } from '../repositories/pgCallCenterReferralsRepo.ts';
 
@@ -468,10 +488,11 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
   router.post('/api/v1/users', usersCreateGuard, async (req, res) => {
     try {
       const body = req.body || {};
-      if (!body.name || !body.email || !body.role || !body.phone) {
-        return sendPgError(res, 400, 'BAD_REQUEST', 'Name, email, role, and phone are required');
+      const employeeId = typeof body.employeeId === 'string' ? body.employeeId.trim().toUpperCase() : '';
+      if (!employeeId || !body.name || !body.email || !body.role || !body.phone) {
+        return sendPgError(res, 400, 'BAD_REQUEST', 'Employee ID, name, email, role, and phone are required');
       }
-      const created = await pgOrgRepo.createUser(body, deps.getCurrentUser(), extractClientIp(req.headers));
+      const created = await pgOrgRepo.createUser({ ...body, employeeId }, deps.getCurrentUser(), extractClientIp(req.headers));
       return sendPgSuccess(res, created, {}, 201);
     } catch (err) {
       return handlePgRouteError(res, err, 'Failed to create user');
@@ -1420,7 +1441,7 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
     try {
       const schema = z.object({
         amountBDT: z.number().positive('Payment amount must be greater than zero'),
-        method: z.enum(['cash', 'card', 'bkash', 'nagad', 'bank_transfer']),
+        method: z.enum(['cash', 'card', 'bkash', 'nagad', 'bank_transfer', 'wallet']),
         transactionRef: z.string().optional(),
       });
       const parsed = schema.safeParse(req.body);
@@ -1490,6 +1511,263 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
     }
   });
 
+  // ---------------------------------------------------------------------------
+  // 300+ Staff Employee Directory & Staff Discount Verification
+  // ---------------------------------------------------------------------------
+  router.get('/api/v1/staff-directory', rolesReadGuard, async (req, res) => {
+    try {
+      const list = await listStaffDirectory({
+        search: typeof req.query.search === 'string' ? req.query.search : undefined,
+        status: typeof req.query.status === 'string' ? req.query.status : undefined,
+      });
+      return sendPgSuccess(res, list, { total: list.length });
+    } catch (err) {
+      return handlePgRouteError(res, err, 'Failed to load staff employee directory');
+    }
+  });
+
+  router.post('/api/v1/staff-directory', usersUpdateGuard, async (req, res) => {
+    try {
+      const schema = z.object({
+        id: z.string().optional(),
+        employeeId: z.string().trim().min(1, 'Employee ID is required').max(64),
+        fullName: z.string().trim().min(2, 'Full name is required').max(255),
+        department: z.string().max(160).optional(),
+        designation: z.string().max(160).optional(),
+        phone: z.string().max(40).optional(),
+        branchName: z.string().max(120).optional(),
+        status: z.enum(['active', 'inactive']).default('active'),
+        notes: z.string().max(500).optional(),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        return sendPgError(res, 400, 'VALIDATION_ERROR', 'Invalid employee entry', parsed.error.format());
+      }
+      const saved = await upsertStaffDirectoryEmployee(
+        parsed.data,
+        deps.getCurrentUser(),
+        extractClientIp(req.headers, req.ip)
+      );
+      return sendPgSuccess(res, saved, {}, 201);
+    } catch (err) {
+      return handlePgRouteError(res, err, 'Failed to save staff employee');
+    }
+  });
+
+  router.post('/api/v1/staff-directory/bulk-import', usersUpdateGuard, async (req, res) => {
+    try {
+      const schema = z.object({
+        rows: z
+          .array(
+            z.object({
+              employeeId: z.string().trim().min(1).max(64),
+              fullName: z.string().trim().min(1).max(255),
+              department: z.string().max(160).optional(),
+              designation: z.string().max(160).optional(),
+              phone: z.string().max(40).optional(),
+              branchName: z.string().max(120).optional(),
+              status: z.enum(['active', 'inactive']).optional(),
+            })
+          )
+          .min(1, 'Provide at least one employee row')
+          .max(2000, 'Maximum 2,000 employees can be imported per batch'),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        return sendPgError(res, 400, 'VALIDATION_ERROR', 'Invalid bulk employee payload', parsed.error.format());
+      }
+      const summary = await bulkImportStaffDirectory(
+        parsed.data.rows,
+        deps.getCurrentUser(),
+        extractClientIp(req.headers, req.ip)
+      );
+      return sendPgSuccess(res, summary, {}, 201);
+    } catch (err) {
+      return handlePgRouteError(res, err, 'Failed to bulk import employee IDs');
+    }
+  });
+
+  router.patch('/api/v1/staff-directory/:id/status', usersUpdateGuard, async (req, res) => {
+    try {
+      const schema = z.object({
+        status: z.enum(['active', 'inactive']),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        return sendPgError(res, 400, 'VALIDATION_ERROR', 'Status must be active or inactive');
+      }
+      const updated = await toggleStaffDirectoryStatus(
+        String(req.params.id),
+        parsed.data.status,
+        deps.getCurrentUser(),
+        extractClientIp(req.headers, req.ip)
+      );
+      if (!updated) return sendPgError(res, 404, 'NOT_FOUND', 'Employee directory record not found');
+      return sendPgSuccess(res, updated);
+    } catch (err) {
+      return handlePgRouteError(res, err, 'Failed to update employee status');
+    }
+  });
+
+  router.delete('/api/v1/staff-directory/:id', usersUpdateGuard, async (req, res) => {
+    try {
+      const deleted = await deleteStaffDirectoryEmployee(
+        String(req.params.id),
+        deps.getCurrentUser(),
+        extractClientIp(req.headers, req.ip)
+      );
+      if (!deleted) return sendPgError(res, 404, 'NOT_FOUND', 'Employee directory record not found');
+      return sendPgSuccess(res, deleted);
+    } catch (err) {
+      return handlePgRouteError(res, err, 'Failed to delete employee record');
+    }
+  });
+
+  router.get('/api/v1/staff-directory/verify', billingWriteGuard, async (req, res) => {
+    try {
+      const employeeId = typeof req.query.employeeId === 'string' ? req.query.employeeId : '';
+      const rawType = typeof req.query.discountType === 'string' ? req.query.discountType : 'staff_own';
+      const discountCategory = rawType === 'staff_refer' ? 'staff_refer' : 'staff_own';
+      const verification = await verifyStaffEmployeeForDiscount({ employeeId, discountCategory });
+      return sendPgSuccess(res, verification);
+    } catch (err) {
+      return handlePgRouteError(res, err, 'Failed to verify Staff Employee ID');
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Manager Discount OTP Clearance (POS Threshold Override)
+  // ---------------------------------------------------------------------------
+  router.get('/api/v1/billing/discount-approvers', billingWriteGuard, async (req, res) => {
+    try {
+      const actor = deps.getCurrentUser();
+      const preferredBranchId =
+        typeof req.query.branchId === 'string' && req.query.branchId.trim()
+          ? req.query.branchId.trim()
+          : actor.branchId;
+      const list = await listPgDiscountApprovers(preferredBranchId);
+      return sendPgSuccess(res, list);
+    } catch (err) {
+      return handlePgRouteError(res, err, 'Failed to load discount approvers');
+    }
+  });
+
+  router.post('/api/v1/billing/discount-otp/request', billingWriteGuard, async (req, res) => {
+    try {
+      const actor = deps.getCurrentUser();
+      const schema = z.object({
+        approverUserId: z.string().min(1, 'Select a Manager / Approver'),
+        discountPercent: z.number().min(0).max(100),
+        discountBDT: z.number().min(0),
+        patientName: z.string().max(120).optional(),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        return sendPgError(res, 400, 'VALIDATION_ERROR', 'Invalid discount OTP request', parsed.error.format());
+      }
+      const result = await requestDiscountOtpChallenge({
+        actor,
+        approverUserId: parsed.data.approverUserId,
+        discountPercent: parsed.data.discountPercent,
+        discountBDT: parsed.data.discountBDT,
+        patientName: parsed.data.patientName,
+        ipAddress: extractClientIp(req.headers, req.ip),
+      });
+      return sendPgSuccess(res, result, {}, 201);
+    } catch (err) {
+      return handlePgRouteError(res, err, 'Failed to send Manager Discount OTP');
+    }
+  });
+
+  router.post('/api/v1/billing/discount-otp/verify', billingWriteGuard, async (req, res) => {
+    try {
+      const actor = deps.getCurrentUser();
+      const schema = z.object({
+        challengeId: z.string().min(1, 'Missing OTP challenge ID'),
+        otpCode: z.string().trim().regex(/^\d{6}$/, 'Enter the 6-digit Manager OTP'),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        return sendPgError(res, 400, 'VALIDATION_ERROR', 'Valid 6-digit Manager OTP is required', parsed.error.format());
+      }
+      const result = await verifyDiscountOtpChallenge({
+        actor,
+        challengeId: parsed.data.challengeId,
+        otpCode: parsed.data.otpCode,
+        ipAddress: extractClientIp(req.headers, req.ip),
+      });
+      return sendPgSuccess(res, result);
+    } catch (err) {
+      return handlePgRouteError(res, err, 'Failed to verify Manager Discount OTP');
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Patient Prepaid Advance Wallet
+  // ---------------------------------------------------------------------------
+  router.get('/api/v1/patients/:id/advance-wallet', invoicesReadGuard, async (req, res) => {
+    try {
+      const wallet = await getPatientAdvanceWalletPg(String(req.params.id));
+      return sendPgSuccess(res, wallet);
+    } catch (err) {
+      return handlePgRouteError(res, err, 'Failed to load patient advance wallet');
+    }
+  });
+
+  router.post('/api/v1/patients/:id/advance-wallet/deposit', billingWriteGuard, deps.checkIdempotency, async (req, res) => {
+    try {
+      const actor = deps.getCurrentUser();
+      const schema = z.object({
+        amountBDT: z.number().positive('Advance deposit amount must be greater than zero'),
+        method: z.enum(['cash', 'card', 'bkash', 'nagad', 'bank_transfer']),
+        branchId: z.string().optional(),
+        transactionRef: z.string().optional(),
+        notes: z.string().max(400).optional(),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        return sendPgError(res, 400, 'VALIDATION_ERROR', 'Invalid advance deposit payload', parsed.error.format());
+      }
+      const targetBranchId = parsed.data.branchId || actor.branchId;
+      if (targetBranchId && !(await canUserAccessBranch(actor, targetBranchId))) {
+        return sendPgError(res, 403, 'FORBIDDEN', 'Cannot collect advance deposit in unauthorized branch');
+      }
+      const result = await depositAdvanceWalletPg(
+        {
+          patientId: String(req.params.id),
+          branchId: targetBranchId,
+          amountBDT: parsed.data.amountBDT,
+          method: parsed.data.method,
+          transactionRef: parsed.data.transactionRef,
+          notes: parsed.data.notes,
+        },
+        actor,
+        extractClientIp(req.headers, req.ip)
+      );
+      deps.saveIdempotency(req.headers['idempotency-key'] as string, 201, { data: result });
+      return sendPgSuccess(res, result, {}, 201);
+    } catch (err) {
+      return handlePgRouteError(res, err, 'Failed to collect patient advance deposit');
+    }
+  });
+
+  router.get('/api/v1/advance-wallet/transactions', invoicesReadGuard, async (req, res) => {
+    try {
+      const actor = deps.getCurrentUser();
+      const scope = await resolveAuthorizedBranchScope(actor, req.query.branchId as string);
+      if (!scope.allowed) {
+        return sendPgError(res, 403, 'FORBIDDEN', 'Branch access denied');
+      }
+      const list = await listAdvanceTransactionsPg({
+        branchId: scope.branchId || undefined,
+        patientId: typeof req.query.patientId === 'string' ? req.query.patientId : undefined,
+      });
+      return sendPgSuccess(res, list);
+    } catch (err) {
+      return handlePgRouteError(res, err, 'Failed to load advance wallet transactions');
+    }
+  });
+
   router.post('/api/v1/invoices', billingWriteGuard, deps.checkIdempotency, async (req, res) => {
     try {
       const actor = deps.getCurrentUser();
@@ -1505,11 +1783,27 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
               discountBDT: z.number().min(0).default(0),
               itemType: z.enum(['procedure', 'package', 'product']).optional(),
               inventoryItemId: z.string().optional(),
+              totalSessions: z.number().int().min(1).optional(),
+              category: z.string().max(120).optional(),
             })
           )
           .min(1, 'Invoice must contain at least one item'),
         discountBDT: z.number().min(0).default(0),
         vatPercent: z.number().min(0).max(100).default(0),
+        discountCategory: z.enum(['general', 'staff_own', 'staff_refer']).default('general'),
+        staffEmployeeId: z.string().trim().max(64).optional(),
+        discountApprovalToken: z.string().max(120).optional(),
+        initialPayments: z
+          .array(
+            z.object({
+              amountBDT: z.number().positive(),
+              method: z.enum(['cash', 'card', 'bkash', 'nagad', 'bank_transfer', 'wallet']),
+              transactionRef: z.string().optional(),
+            })
+          )
+          .optional(),
+        enforceZeroDue: z.boolean().optional(),
+        createBundleSessions: z.boolean().optional(),
       });
       const parsed = schema.safeParse(req.body);
       if (!parsed.success) {
@@ -1534,27 +1828,136 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
           ),
         0
       );
+      const totalDiscountBDT = totalLineDiscount + Math.max(0, Number(parsed.data.discountBDT || 0));
+      const discountCategory = parsed.data.discountCategory || 'general';
+
+      let verifiedStaff: {
+        employeeId: string;
+        fullName: string;
+        department: string;
+        designation: string;
+        maxAllowedPercent: number;
+        monthlyLimit: number;
+        usedThisMonth: number;
+        monthlyLimitExceeded: boolean;
+      } | null = null;
+
+      if (discountCategory === 'staff_own' || discountCategory === 'staff_refer') {
+        if (!parsed.data.staffEmployeeId) {
+          return sendPgError(
+            res,
+            400,
+            'VALIDATION_ERROR',
+            'Staff Employee ID is required when applying a Staff Own or Staff Refer discount.'
+          );
+        }
+        const v = await verifyStaffEmployeeForDiscount({
+          employeeId: parsed.data.staffEmployeeId,
+          discountCategory,
+        });
+        verifiedStaff = {
+          employeeId: v.employeeId,
+          fullName: v.fullName,
+          department: v.department || v.designation || '',
+          designation: v.designation || '',
+          maxAllowedPercent: v.maxAllowedPercent,
+          monthlyLimit: v.monthlyLimit,
+          usedThisMonth: v.usedThisMonth,
+          monthlyLimitExceeded: v.monthlyLimitExceeded,
+        };
+      }
+
       const granted = Array.from(await resolveEffectivePermissions(actor));
       const canApproveUnlimitedDiscount =
-        hasPermissionCode(granted, 'billing:discount_unlimited') ||
-        hasPermissionCode(granted, 'billing:*');
+        granted.includes('*') ||
+        granted.includes('billing:discount_unlimited') ||
+        hasPermissionCode(granted, 'refunds:approve') ||
+        hasPermissionCode(granted, 'settings:update');
+
+      const applicableMaxPct = verifiedStaff
+        ? verifiedStaff.maxAllowedPercent
+        : Number(secSettings.maxDiscountPercentWithoutApproval ?? 5);
+
       const discountCheck = validateDiscountPolicy({
         grossSubtotal,
         totalLineDiscount,
         invoiceDiscount: parsed.data.discountBDT,
-        maxDiscountPercentWithoutApproval: secSettings.maxDiscountPercentWithoutApproval,
+        maxDiscountPercentWithoutApproval: applicableMaxPct,
         actorRole: actor.role,
         canApproveUnlimitedDiscount,
       });
-      if (!discountCheck.allowed) {
-        return sendPgError(res, 403, discountCheck.code, discountCheck.message);
+
+      const needsMonthlyLimitOverride = Boolean(
+        verifiedStaff && verifiedStaff.monthlyLimitExceeded && !canApproveUnlimitedDiscount
+      );
+
+      let otpApprover: { approverId: string; approverName: string; approverRole: string } | null = null;
+      if (!discountCheck.allowed || needsMonthlyLimitOverride) {
+        const tokenRes = await consumeDiscountApprovalToken({
+          approvalToken: parsed.data.discountApprovalToken,
+          actor,
+          requestedDiscountPercent: discountCheck.discountPercent,
+          requestedDiscountBDT: totalDiscountBDT,
+        });
+        if (!tokenRes.valid) {
+          const defaultMsg = needsMonthlyLimitOverride
+            ? `Monthly ${discountCategory === 'staff_own' ? 'Staff Own' : 'Staff Refer'} discount limit (${verifiedStaff?.usedThisMonth}/${verifiedStaff?.monthlyLimit}) reached for ${verifiedStaff?.employeeId}. Manager OTP clearance is required.`
+            : discountCheck.allowed
+            ? 'Manager OTP clearance is required.'
+            : discountCheck.message;
+          return sendPgError(
+            res,
+            403,
+            'DISCOUNT_APPROVAL_REQUIRED',
+            parsed.data.discountApprovalToken ? tokenRes.reason : defaultMsg
+          );
+        }
+        otpApprover = {
+          approverId: tokenRes.approverId,
+          approverName: tokenRes.approverName,
+          approverRole: tokenRes.approverRole,
+        };
       }
 
+      const discountAuthorizedBy = otpApprover
+        ? otpApprover.approverName
+        : (!discountCheck.allowed || verifiedStaff?.monthlyLimitExceeded) && canApproveUnlimitedDiscount
+        ? actor.name
+        : undefined;
+
       const created = await pgBillingPackageRepo.createInvoice(
-        { ...parsed.data, branchId: targetBranchId },
+        {
+          ...parsed.data,
+          branchId: targetBranchId,
+          discountCategory,
+          staffEmployeeId: verifiedStaff?.employeeId,
+          staffEmployeeName: verifiedStaff?.fullName,
+          staffDepartment: verifiedStaff?.department,
+          discountAuthorizedBy,
+        },
         actor,
         extractClientIp(req.headers)
       );
+
+      if (verifiedStaff) {
+        await pgLogAuditEvent(
+          actor,
+          'INVOICE_STAFF_DISCOUNT_APPLIED',
+          'invoice',
+          created.id,
+          `Applied ${discountCategory === 'staff_own' ? 'Staff Own' : 'Staff Refer'} discount (${discountCheck.discountPercent}% / BDT ${totalDiscountBDT}) on ${created.invoiceNumber} for Employee ID ${verifiedStaff.employeeId} (${verifiedStaff.fullName})${discountAuthorizedBy ? ` [Authorized by ${discountAuthorizedBy}]` : ''}`,
+          extractClientIp(req.headers, req.ip)
+        ).catch(() => undefined);
+      } else if (otpApprover) {
+        await pgLogAuditEvent(
+          actor,
+          'DISCOUNT_OTP_APPROVED_INVOICE',
+          'invoice',
+          created.id,
+          `Invoice ${created.invoiceNumber} (${discountCheck.discountPercent}% discount) authorized via Manager OTP by ${otpApprover.approverName}`,
+          extractClientIp(req.headers, req.ip)
+        ).catch(() => undefined);
+      }
       deps.saveIdempotency(req.headers['idempotency-key'] as string, 201, { data: created });
       return sendPgSuccess(res, created, {}, 201);
     } catch (err) {
@@ -1566,7 +1969,7 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
     try {
       const schema = z.object({
         amountBDT: z.number().positive('Payment amount must be greater than zero'),
-        method: z.enum(['cash', 'card', 'bkash', 'nagad', 'bank_transfer']),
+        method: z.enum(['cash', 'card', 'bkash', 'nagad', 'bank_transfer', 'wallet']),
         transactionRef: z.string().optional(),
       });
       const parsed = schema.safeParse(req.body);

@@ -29,6 +29,7 @@ import {
   Edit2,
   Trash2,
   Power,
+  Wallet,
 } from 'lucide-react';
 import { useApp } from '../../../context/AppContext.tsx';
 import { api } from '../../../api/client.ts';
@@ -89,8 +90,9 @@ export const PackageManagement: React.FC = () => {
 
   // Quick Installment / Advance Payment Modal (Zero-Due Protection)
   const [paymentPackage, setPaymentPackage] = useState<TreatmentPackage | null>(null);
+  const [paymentWalletBalance, setPaymentWalletBalance] = useState<number>(0);
   const [paymentAmount, setPaymentAmount] = useState<number>(0);
-  const [paymentMethod, setPaymentMethod] = useState<'cash' | 'bkash' | 'card' | 'nagad'>('cash');
+  const [paymentMethod, setPaymentMethod] = useState<'cash' | 'bkash' | 'card' | 'nagad' | 'wallet'>('cash');
   const [paymentTrxRef, setPaymentTrxRef] = useState<string>('');
   const [isRecordingPayment, setIsRecordingPayment] = useState(false);
   const [pendingDeductAfterPayment, setPendingDeductAfterPayment] = useState<TreatmentPackage | null>(null);
@@ -191,13 +193,29 @@ export const PackageManagement: React.FC = () => {
     }
     setPaymentMethod('cash');
     setPaymentTrxRef('');
+    setPaymentWalletBalance(0);
     setPendingDeductAfterPayment(autoDeductAfter ? pkg : null);
+    if (pkg.patientId) {
+      api.advanceWallet
+        .getByPatient(pkg.patientId)
+        .then((w) => setPaymentWalletBalance(Number(w?.balanceBDT || 0)))
+        .catch(() => setPaymentWalletBalance(0));
+    }
   };
 
   // Handle Record Package Payment (Installment/Advance)
   const handleRecordPackagePayment = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!paymentPackage || paymentAmount <= 0) return;
+
+    if (paymentMethod === 'wallet' && Number(paymentAmount) > paymentWalletBalance + 0.01) {
+      addToast({
+        type: 'error',
+        title: 'Insufficient Advance Wallet Balance',
+        description: `Available Advance Wallet balance is ${formatBDT(paymentWalletBalance)}.`,
+      });
+      return;
+    }
 
     setIsRecordingPayment(true);
     try {
@@ -2022,29 +2040,39 @@ export const PackageManagement: React.FC = () => {
 
               {/* Payment Method Selector */}
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                  {isBn ? 'পেমেন্ট মাধ্যম' : 'Payment Method'}{' '}
-                  <span className="text-rose-500">*</span>
-                </label>
-                <div className="grid grid-cols-4 gap-2">
-                  {(['cash', 'bkash', 'card', 'nagad'] as const).map((method) => {
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="block text-xs font-semibold text-slate-700">
+                    {isBn ? 'পেমেন্ট মাধ্যম' : 'Payment Method'}{' '}
+                    <span className="text-rose-500">*</span>
+                  </label>
+                  <span className="text-[11px] font-mono font-semibold text-emerald-700">
+                    Wallet Avail: {formatBDT(paymentWalletBalance)}
+                  </span>
+                </div>
+                <div className="grid grid-cols-5 gap-2">
+                  {(['cash', 'bkash', 'card', 'nagad', 'wallet'] as const).map((method) => {
                     const isSelected = paymentMethod === method;
+                    const isWalletDisabled = method === 'wallet' && paymentWalletBalance <= 0;
                     return (
                       <button
                         key={method}
                         type="button"
+                        disabled={isWalletDisabled}
                         onClick={() => setPaymentMethod(method)}
-                        className={`py-2 px-2.5 rounded-xl text-xs font-bold capitalize transition-all border cursor-pointer flex flex-col items-center gap-1 ${
-                          isSelected
-                            ? 'bg-[#0DA54F] text-white border-[#0DA54F] shadow-2xs'
-                            : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                        className={`py-2 px-2 rounded-xl text-[11px] font-bold capitalize transition-all border flex flex-col items-center gap-1 ${
+                          isWalletDisabled
+                            ? 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed opacity-60'
+                            : isSelected
+                            ? 'bg-[#0DA54F] text-white border-[#0DA54F] shadow-2xs cursor-pointer'
+                            : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100 cursor-pointer'
                         }`}
                       >
                         {method === 'cash' && <Banknote className="w-4 h-4" />}
                         {method === 'bkash' && <Sparkles className="w-4 h-4" />}
                         {method === 'card' && <CreditCard className="w-4 h-4" />}
                         {method === 'nagad' && <DollarSign className="w-4 h-4" />}
-                        <span>{method}</span>
+                        {method === 'wallet' && <Wallet className="w-4 h-4" />}
+                        <span>{method === 'wallet' ? 'Wallet' : method}</span>
                       </button>
                     );
                   })}

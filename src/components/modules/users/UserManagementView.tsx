@@ -32,6 +32,10 @@ import {
   SlidersHorizontal,
   Trash2,
   LayoutGrid,
+  Upload,
+  Download,
+  BadgeCheck,
+  FileSpreadsheet,
 } from 'lucide-react';
 import { useApp } from '../../../context/AppContext.tsx';
 import { api } from '../../../api/client.ts';
@@ -68,7 +72,13 @@ import type {
   StaffDutyRoster,
   UserSecurityLog,
   UserPermissionOverrides,
+  StaffDirectoryEmployee,
 } from '../../../types/index.ts';
+
+function formatShiftLabel(shift?: string): string {
+  if (shift === 'off') return 'Off Duty';
+  return 'Full Day (8:00 AM - 8:00 PM)';
+}
 
 export const UserManagementView: React.FC = () => {
   const { currentView, currentUser, refreshCurrentUser, navigate, language, addToast, branches, activeBranchId } = useApp();
@@ -88,16 +98,28 @@ export const UserManagementView: React.FC = () => {
   ]);
   const allowReadRosters = canAccessView(currentUser, 'users-roster');
 
-  // Active Sub-tab derived from currentView
-  const requestedTab = useMemo<'staff' | 'roles' | 'doctors' | 'roster' | 'security'>(() => {
+  // Active Sub-tab derived from currentView (plus local Employee ID Directory tab)
+  const [isDirectoryTabActive, setIsDirectoryTabActive] = useState(false);
+
+  useEffect(() => {
+    setIsDirectoryTabActive(false);
+  }, [currentView]);
+
+  const requestedTab = useMemo<'staff' | 'directory' | 'roles' | 'doctors' | 'roster' | 'security'>(() => {
+    if (isDirectoryTabActive) return 'directory';
     if (currentView === 'users-roles') return 'roles';
     if (currentView === 'users-doctors') return 'doctors';
     if (currentView === 'users-roster') return 'roster';
     if (currentView === 'users-security') return 'security';
     return 'staff';
-  }, [currentView]);
+  }, [currentView, isDirectoryTabActive]);
 
-  const handleTabChange = (tab: 'staff' | 'roles' | 'doctors' | 'roster' | 'security') => {
+  const handleTabChange = (tab: 'staff' | 'directory' | 'roles' | 'doctors' | 'roster' | 'security') => {
+    if (tab === 'directory') {
+      setIsDirectoryTabActive(true);
+      return;
+    }
+    setIsDirectoryTabActive(false);
     switch (tab) {
       case 'staff':
         navigate('/users/staff');
@@ -171,6 +193,41 @@ export const UserManagementView: React.FC = () => {
   const [rosterDate, setRosterDate] = useState('2026-11-03');
   const [rosterBranch, setRosterBranch] = useState('all');
 
+  // 300+ Employee Directory for Staff Own / Refer Discount Verification
+  const [staffDirectory, setStaffDirectory] = useState<StaffDirectoryEmployee[]>([]);
+  const [isLoadingDirectory, setIsLoadingDirectory] = useState(false);
+  const [directorySearch, setDirectorySearch] = useState('');
+  const [directoryStatusFilter, setDirectoryStatusFilter] = useState<'all' | 'active' | 'inactive'>('all');
+  const [isBulkImportOpen, setIsBulkImportOpen] = useState(false);
+  const [bulkCsvText, setBulkCsvText] = useState('');
+  const [isImportingBulk, setIsImportingBulk] = useState(false);
+  const [isDirectoryModalOpen, setIsDirectoryModalOpen] = useState(false);
+  const [editingDirectoryEmp, setEditingDirectoryEmp] = useState<StaffDirectoryEmployee | null>(null);
+  const [directoryForm, setDirectoryForm] = useState({
+    employeeId: '',
+    fullName: '',
+    department: '',
+    designation: '',
+    phone: '',
+    branchName: '',
+    status: 'active' as 'active' | 'inactive',
+    notes: '',
+  });
+  const [isSavingDirectoryEmp, setIsSavingDirectoryEmp] = useState(false);
+
+  const fetchStaffDirectory = async () => {
+    if (!allowReadUsers) return;
+    setIsLoadingDirectory(true);
+    try {
+      const list = await api.staffDirectory.list();
+      setStaffDirectory(list);
+    } catch (err: any) {
+      console.error('Failed to load staff directory:', err);
+    } finally {
+      setIsLoadingDirectory(false);
+    }
+  };
+
   // Load all permitted data
   const fetchData = async () => {
     setIsLoading(true);
@@ -212,6 +269,286 @@ export const UserManagementView: React.FC = () => {
   useEffect(() => {
     fetchData();
   }, [branchFilter, roleFilter, statusFilter, searchQuery, allowReadUsers, allowReadRosters, allowViewSecurityLogs]);
+
+  useEffect(() => {
+    fetchStaffDirectory();
+  }, [allowReadUsers]);
+
+  const filteredDirectory = useMemo(() => {
+    const q = directorySearch.trim().toLowerCase();
+    return staffDirectory.filter((emp) => {
+      if (directoryStatusFilter !== 'all' && emp.status !== directoryStatusFilter) return false;
+      if (!q) return true;
+      return (
+        emp.employeeId.toLowerCase().includes(q) ||
+        emp.fullName.toLowerCase().includes(q) ||
+        (emp.department && emp.department.toLowerCase().includes(q)) ||
+        (emp.designation && emp.designation.toLowerCase().includes(q)) ||
+        (emp.phone && emp.phone.toLowerCase().includes(q)) ||
+        (emp.branchName && emp.branchName.toLowerCase().includes(q))
+      );
+    });
+  }, [staffDirectory, directorySearch, directoryStatusFilter]);
+
+  const parseBulkEmployees = (raw: string) => {
+    const lines = raw
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length === 0) return [];
+
+    const splitLine = (line: string): string[] => {
+      if (line.includes('\t')) {
+        return line.split('\t').map((c) => c.trim().replace(/^"|"$/g, ''));
+      }
+      const cols: string[] = [];
+      let cur = '';
+      let inQuotes = false;
+      for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        if (ch === '"') {
+          if (inQuotes && line[i + 1] === '"') {
+            cur += '"';
+            i++;
+          } else {
+            inQuotes = !inQuotes;
+          }
+        } else if (ch === ',' && !inQuotes) {
+          cols.push(cur.trim());
+          cur = '';
+        } else {
+          cur += ch;
+        }
+      }
+      cols.push(cur.trim());
+      return cols;
+    };
+
+    const firstCols = splitLine(lines[0]).map((c) => c.toLowerCase().replace(/[^a-z0-9]/g, ''));
+    const hasHeader =
+      firstCols.some((c) => ['employeeid', 'empid', 'staffid', 'id'].includes(c)) &&
+      firstCols.some((c) => ['fullname', 'name', 'staffname', 'employeename'].includes(c));
+
+    let idIdx = 0;
+    let nameIdx = 1;
+    let deptIdx = 2;
+    let desigIdx = 3;
+    let phoneIdx = 4;
+    let branchIdx = 5;
+    let statusIdx = 6;
+    let startRow = 0;
+
+    if (hasHeader) {
+      startRow = 1;
+      idIdx = firstCols.findIndex((c) => ['employeeid', 'empid', 'staffid', 'id'].includes(c));
+      nameIdx = firstCols.findIndex((c) => ['fullname', 'name', 'staffname', 'employeename'].includes(c));
+      deptIdx = firstCols.findIndex((c) => ['department', 'dept'].includes(c));
+      desigIdx = firstCols.findIndex((c) => ['designation', 'title', 'position', 'role'].includes(c));
+      phoneIdx = firstCols.findIndex((c) => ['phone', 'mobile', 'contact', 'phonenumber'].includes(c));
+      branchIdx = firstCols.findIndex((c) => ['branch', 'branchname', 'location', 'center'].includes(c));
+      statusIdx = firstCols.findIndex((c) => ['status', 'active'].includes(c));
+    }
+
+    const rows: Array<{
+      employeeId: string;
+      fullName: string;
+      department?: string;
+      designation?: string;
+      phone?: string;
+      branchName?: string;
+      status?: 'active' | 'inactive';
+    }> = [];
+
+    for (let i = startRow; i < lines.length; i++) {
+      const cols = splitLine(lines[i]);
+      const employeeId = (idIdx >= 0 ? cols[idIdx] : cols[0] || '').trim();
+      const fullName = (nameIdx >= 0 ? cols[nameIdx] : cols[1] || '').trim();
+      if (!employeeId || !fullName) continue;
+      const rawStatus = (statusIdx >= 0 ? cols[statusIdx] : '').trim().toLowerCase();
+      const status: 'active' | 'inactive' =
+        rawStatus === 'inactive' || rawStatus === '0' || rawStatus === 'false' || rawStatus === 'disabled'
+          ? 'inactive'
+          : 'active';
+      rows.push({
+        employeeId,
+        fullName,
+        department: deptIdx >= 0 && cols[deptIdx] ? cols[deptIdx] : undefined,
+        designation: desigIdx >= 0 && cols[desigIdx] ? cols[desigIdx] : undefined,
+        phone: phoneIdx >= 0 && cols[phoneIdx] ? cols[phoneIdx] : undefined,
+        branchName: branchIdx >= 0 && cols[branchIdx] ? cols[branchIdx] : undefined,
+        status,
+      });
+    }
+    return rows;
+  };
+
+  const parsedBulkRows = useMemo(() => parseBulkEmployees(bulkCsvText), [bulkCsvText]);
+
+  const handleBulkCsvFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      setBulkCsvText(String(reader.result || ''));
+    };
+    reader.readAsText(file);
+  };
+
+  const handleDownloadSampleCsv = () => {
+    const sample = [
+      'employee_id,full_name,department,designation,phone,branch_name,status',
+      'EMP-1001,Nusrat Jahan,Dermatology,Consultant,+8801711000101,Shantinagar,active',
+      'EMP-1002,Sadia Rahman,Front Desk,Billing Executive,+8801711000102,Gulshan,active',
+      'EMP-1003,Tanvir Hasan,Operations,Branch Coordinator,+8801711000103,Uttara,active',
+    ].join('\n');
+    const blob = new Blob([sample], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'suoxi_staff_employee_ids_template.csv';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
+
+  const handleSubmitBulkImport = async () => {
+    if (parsedBulkRows.length === 0) {
+      addToast({
+        type: 'warning',
+        title: 'No Valid Rows Found',
+        description: 'Include at least Employee ID and Full Name columns.',
+      });
+      return;
+    }
+    setIsImportingBulk(true);
+    try {
+      const res = await api.staffDirectory.bulkImport(parsedBulkRows.slice(0, 2000));
+      addToast({
+        type: 'success',
+        title: isBn ? 'এমপ্লয়ি আইডি ইম্পোর্ট সম্পন্ন' : 'Employee IDs Imported',
+        description: `Imported ${res.inserted} new, updated ${res.updated}, skipped ${res.skipped}.`,
+      });
+      setIsBulkImportOpen(false);
+      setBulkCsvText('');
+      await fetchStaffDirectory();
+    } catch (err: any) {
+      addToast({
+        type: 'error',
+        title: 'Bulk Import Failed',
+        description: err?.message || 'Unable to import employee list.',
+      });
+    } finally {
+      setIsImportingBulk(false);
+    }
+  };
+
+  const openAddDirectoryModal = () => {
+    setEditingDirectoryEmp(null);
+    setDirectoryForm({
+      employeeId: '',
+      fullName: '',
+      department: '',
+      designation: '',
+      phone: '',
+      branchName: '',
+      status: 'active',
+      notes: '',
+    });
+    setIsDirectoryModalOpen(true);
+  };
+
+  const openEditDirectoryModal = (emp: StaffDirectoryEmployee) => {
+    setEditingDirectoryEmp(emp);
+    setDirectoryForm({
+      employeeId: emp.employeeId,
+      fullName: emp.fullName,
+      department: emp.department || '',
+      designation: emp.designation || '',
+      phone: emp.phone || '',
+      branchName: emp.branchName || '',
+      status: emp.status,
+      notes: emp.notes || '',
+    });
+    setIsDirectoryModalOpen(true);
+  };
+
+  const handleSaveDirectoryEmployee = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!directoryForm.employeeId.trim() || !directoryForm.fullName.trim()) {
+      addToast({
+        type: 'warning',
+        title: 'Required Fields',
+        description: 'Employee ID and Full Name are required.',
+      });
+      return;
+    }
+    setIsSavingDirectoryEmp(true);
+    try {
+      await api.staffDirectory.upsert({
+        employeeId: directoryForm.employeeId.trim(),
+        fullName: directoryForm.fullName.trim(),
+        department: directoryForm.department.trim() || undefined,
+        designation: directoryForm.designation.trim() || undefined,
+        phone: directoryForm.phone.trim() || undefined,
+        branchName: directoryForm.branchName.trim() || undefined,
+        status: directoryForm.status,
+        notes: directoryForm.notes.trim() || undefined,
+      });
+      addToast({
+        type: 'success',
+        title: editingDirectoryEmp ? 'Employee Updated' : 'Employee Added',
+        description: `${directoryForm.employeeId.trim().toUpperCase()} saved to verification directory.`,
+      });
+      setIsDirectoryModalOpen(false);
+      await fetchStaffDirectory();
+    } catch (err: any) {
+      addToast({
+        type: 'error',
+        title: 'Save Failed',
+        description: err?.message || 'Could not save employee record.',
+      });
+    } finally {
+      setIsSavingDirectoryEmp(false);
+    }
+  };
+
+  const handleToggleDirectoryStatus = async (emp: StaffDirectoryEmployee) => {
+    const nextStatus = emp.status === 'active' ? 'inactive' : 'active';
+    try {
+      const updated = await api.staffDirectory.toggleStatus(emp.id, nextStatus);
+      setStaffDirectory((prev) => prev.map((row) => (row.id === emp.id ? { ...row, status: updated.status } : row)));
+      addToast({
+        type: 'success',
+        title: 'Employee Status Updated',
+        description: `${emp.employeeId} is now ${nextStatus.toUpperCase()}.`,
+      });
+    } catch (err: any) {
+      addToast({
+        type: 'error',
+        title: 'Status Update Failed',
+        description: err?.message || 'Could not update status.',
+      });
+    }
+  };
+
+  const handleDeleteDirectoryEmployee = async (emp: StaffDirectoryEmployee) => {
+    try {
+      await api.staffDirectory.remove(emp.id);
+      setStaffDirectory((prev) => prev.filter((row) => row.id !== emp.id));
+      addToast({
+        type: 'success',
+        title: 'Employee Removed',
+        description: `${emp.employeeId} removed from discount directory.`,
+      });
+    } catch (err: any) {
+      addToast({
+        type: 'error',
+        title: 'Delete Failed',
+        description: err?.message || 'Could not remove employee.',
+      });
+    }
+  };
 
   // Sync permissions when selected role changes (materialize menu:* keys so menus can be toggled individually)
   useEffect(() => {
@@ -573,10 +910,10 @@ export const UserManagementView: React.FC = () => {
     designation: '',
     specialization: '',
     bmdcRegNo: '',
-    consultationFeeBDT: 2000,
-    followUpFeeBDT: 1000,
+    consultationFeeBDT: 0,
+    followUpFeeBDT: 0,
     roomNumber: '',
-    shift: 'morning' as 'morning' | 'evening' | 'full_day',
+    shift: 'full_day' as 'morning' | 'evening' | 'full_day',
     certifications: [] as string[],
   });
 
@@ -592,10 +929,10 @@ export const UserManagementView: React.FC = () => {
       designation: '',
       specialization: '',
       bmdcRegNo: '',
-      consultationFeeBDT: 2000,
-      followUpFeeBDT: 1000,
+      consultationFeeBDT: 0,
+      followUpFeeBDT: 0,
       roomNumber: '',
-      shift: 'morning',
+      shift: 'full_day',
       certifications: [],
     });
     setEditingUser(null);
@@ -615,10 +952,10 @@ export const UserManagementView: React.FC = () => {
       designation: u.designation || '',
       specialization: u.specialization || '',
       bmdcRegNo: u.bmdcRegNo || '',
-      consultationFeeBDT: u.consultationFeeBDT ?? 2000,
-      followUpFeeBDT: u.followUpFeeBDT ?? 1000,
+      consultationFeeBDT: u.consultationFeeBDT ?? 0,
+      followUpFeeBDT: u.followUpFeeBDT ?? 0,
       roomNumber: u.roomNumber || '',
-      shift: u.shift || 'morning',
+      shift: 'full_day',
       certifications: u.certifications || [],
     });
     setIsAddStaffOpen(true);
@@ -626,17 +963,22 @@ export const UserManagementView: React.FC = () => {
 
   const handleSaveStaff = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!formData.name || !formData.email || !formData.phone) {
+    const trimmedEmployeeId = formData.employeeId.trim().toUpperCase();
+    if (!formData.name || !trimmedEmployeeId || !formData.email || !formData.phone) {
       addToast({
         type: 'warning',
         title: isBn ? 'তথ্য অসম্পূর্ণ' : 'Incomplete Form',
-        description: 'Please fill name, email and phone',
+        description: isBn
+          ? 'অনুগ্রহ করে নাম, Employee ID, ইমেইল এবং ফোন নম্বর পূরণ করুন'
+          : 'Please fill name, Employee ID, email and phone',
       });
       return;
     }
 
     const payload = {
       ...formData,
+      employeeId: trimmedEmployeeId,
+      shift: 'full_day' as const,
       branchId: formData.branchId || activeBranchId || branches[0]?.id || '',
       consultationFeeBDT:
         formData.role === 'doctor'
@@ -688,7 +1030,7 @@ export const UserManagementView: React.FC = () => {
     staffId: '',
     branchId: activeBranchId || branches[0]?.id || '',
     date: new Date().toISOString().substring(0, 10),
-    shift: 'morning' as 'morning' | 'evening' | 'full_day' | 'off',
+    shift: 'full_day' as 'morning' | 'evening' | 'full_day' | 'off',
     roomNumber: 'Treatment Suite 1',
     assignedDoctorName: 'Dr. Nusrat Jahan',
     notes: '',
@@ -963,6 +1305,7 @@ export const UserManagementView: React.FC = () => {
       {(() => {
         const allTabs = [
           { id: 'staff' as const, viewId: 'users-staff', label: isBn ? 'স্টাফ ডিরেক্টরি' : 'Staff Directory', icon: Users, count: users.length },
+          { id: 'directory' as const, viewId: 'users-staff', label: isBn ? 'এমপ্লয়ি আইডি (৩০০+)' : 'Employee Directory (300+)', icon: BadgeCheck, count: staffDirectory.length },
           { id: 'roles' as const, viewId: 'users-roles', label: isBn ? 'রোলস ও পারমিশন' : 'Roles & Permissions', icon: ShieldCheck, count: roles.length },
           { id: 'doctors' as const, viewId: 'users-doctors', label: isBn ? 'ডাক্তার ও বিশেষজ্ঞ' : 'Doctors & Specialists', icon: Stethoscope, count: doctorList.length },
           { id: 'roster' as const, viewId: 'users-roster', label: isBn ? 'থেরাপিস্ট ও ডিউটি রোস্টার' : 'Therapists & Duty Roster', icon: Sparkles, count: rosters.length },
@@ -1163,9 +1506,9 @@ export const UserManagementView: React.FC = () => {
 
                           {/* Shift & Room */}
                           <td className="py-3 px-4">
-                            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-700 capitalize">
+                            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-700">
                               <Clock className="w-3 h-3 text-slate-400" />
-                              {u.shift || 'morning'} shift
+                              {formatShiftLabel(u.shift)}
                             </span>
                             {u.roomNumber && (
                               <p className="text-[10px] text-slate-500 truncate max-w-[140px] mt-0.5">
@@ -1748,11 +2091,11 @@ export const UserManagementView: React.FC = () => {
                   </p>
                   <p className="flex items-center justify-between">
                     <span className="text-slate-400">New Consultation:</span>
-                    <span className="font-mono font-bold text-slate-900">৳ {doc.consultationFeeBDT ?? 2000}</span>
+                    <span className="font-mono font-bold text-slate-900">৳ {doc.consultationFeeBDT ?? 0}</span>
                   </p>
                   <p className="flex items-center justify-between">
                     <span className="text-slate-400">Follow-up Fee:</span>
-                    <span className="font-mono font-bold text-slate-900">৳ {doc.followUpFeeBDT ?? 1000}</span>
+                    <span className="font-mono font-bold text-slate-900">৳ {doc.followUpFeeBDT ?? 0}</span>
                   </p>
                 </div>
 
@@ -1763,7 +2106,7 @@ export const UserManagementView: React.FC = () => {
                     <span className="text-[11px] font-medium">Digital Signature Active</span>
                   </span>
                   <span className="px-2 py-0.5 rounded-md text-[10px] font-bold uppercase bg-slate-100 text-slate-700">
-                    {doc.shift || 'morning'}
+                    {formatShiftLabel(doc.shift)}
                   </span>
                 </div>
               </div>
@@ -1801,7 +2144,7 @@ export const UserManagementView: React.FC = () => {
                       </div>
                     </div>
                     <span className="text-[10px] px-2 py-0.5 rounded-full font-bold bg-purple-100 text-purple-700 uppercase">
-                      {th.shift || 'morning'}
+                      {formatShiftLabel(th.shift)}
                     </span>
                   </div>
 
@@ -1911,22 +2254,12 @@ export const UserManagementView: React.FC = () => {
                         <td className="py-3 px-3">
                           <span
                             className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider ${
-                              rst.shift === 'morning'
-                                ? 'bg-amber-50 text-amber-700 border border-amber-200'
-                                : rst.shift === 'evening'
-                                ? 'bg-indigo-50 text-indigo-700 border border-indigo-200'
-                                : rst.shift === 'full_day'
-                                ? 'bg-blue-50 text-blue-700 border border-blue-200'
-                                : 'bg-slate-100 text-slate-500'
+                              rst.shift === 'off'
+                                ? 'bg-slate-100 text-slate-500'
+                                : 'bg-blue-50 text-blue-700 border border-blue-200'
                             }`}
                           >
-                            {rst.shift === 'morning'
-                              ? 'Morning (9AM-3PM)'
-                              : rst.shift === 'evening'
-                              ? 'Evening (3PM-9PM)'
-                              : rst.shift === 'full_day'
-                              ? 'Full Day'
-                              : 'Off Duty'}
+                            {formatShiftLabel(rst.shift)}
                           </span>
                         </td>
                         <td className="py-3 px-3 font-medium text-slate-800">{rst.roomNumber || 'General Suite'}</td>
@@ -2104,6 +2437,431 @@ export const UserManagementView: React.FC = () => {
       )}
 
       {/* ========================================================================= */}
+      {/* TAB 6: 300+ EMPLOYEE ID VERIFICATION DIRECTORY (STAFF OWN / REFER)        */}
+      {/* ========================================================================= */}
+      {requestedTab === 'directory' && canAccessView(currentUser, 'users-staff') && (
+        <div className="space-y-4">
+          {/* Summary Strip */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-2xs">
+              <p className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Total Listed IDs</p>
+              <p className="text-2xl font-bold text-slate-900 mt-1 tabular-nums">{staffDirectory.length}</p>
+            </div>
+            <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-2xs">
+              <p className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Active Eligible</p>
+              <p className="text-2xl font-bold text-emerald-700 mt-1 tabular-nums">
+                {staffDirectory.filter((e) => e.status === 'active').length}
+              </p>
+            </div>
+            <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-2xs">
+              <p className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Inactive / Blocked</p>
+              <p className="text-2xl font-bold text-rose-700 mt-1 tabular-nums">
+                {staffDirectory.filter((e) => e.status !== 'active').length}
+              </p>
+            </div>
+            <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-2xs">
+              <p className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Discounts Used This Month</p>
+              <p className="text-2xl font-bold text-blue-700 mt-1 tabular-nums">
+                {staffDirectory.reduce((s, e) => s + (e.ownUsedThisMonth || 0) + (e.referUsedThisMonth || 0), 0)}
+              </p>
+            </div>
+          </div>
+
+          {/* Search & Actions Bar */}
+          <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-2xs flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="flex flex-1 flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+              <div className="relative flex-1">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={directorySearch}
+                  onChange={(e) => setDirectorySearch(e.target.value)}
+                  placeholder={isBn ? 'Employee ID, নাম, বিভাগ বা ব্রাঞ্চ খুঁজুন...' : 'Search Employee ID, name, department, phone, or branch...'}
+                  className="w-full pl-9 pr-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-1 focus:ring-blue-500 focus:bg-white"
+                />
+              </div>
+              <select
+                value={directoryStatusFilter}
+                onChange={(e) => setDirectoryStatusFilter(e.target.value as 'all' | 'active' | 'inactive')}
+                className="px-3 py-2 text-xs font-semibold bg-white border border-slate-200 rounded-lg text-slate-700 cursor-pointer"
+              >
+                <option value="all">All Status</option>
+                <option value="active">Active Only</option>
+                <option value="inactive">Inactive Only</option>
+              </select>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleDownloadSampleCsv}
+                className="px-3 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl flex items-center gap-1.5 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Sample CSV</span>
+              </button>
+              <button
+                type="button"
+                onClick={fetchStaffDirectory}
+                disabled={isLoadingDirectory}
+                className="px-3 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isLoadingDirectory ? 'animate-spin' : ''}`} />
+                <span>Refresh</span>
+              </button>
+              {allowUpdateStaff && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBulkCsvText('');
+                      setIsBulkImportOpen(true);
+                    }}
+                    className="px-3.5 py-2 text-xs font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-xl flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>Bulk Import (300+ CSV)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={openAddDirectoryModal}
+                    className="px-3.5 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-xl flex items-center gap-1.5 cursor-pointer shadow-xs"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Add Employee ID</span>
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+
+          {/* Employee Directory Table */}
+          <div className="bg-white rounded-xl border border-slate-200 shadow-2xs overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold uppercase tracking-wider text-[11px]">
+                  <tr>
+                    <th className="py-3 px-4">Employee ID</th>
+                    <th className="py-3 px-4">Full Name</th>
+                    <th className="py-3 px-4">Department & Role</th>
+                    <th className="py-3 px-4">Branch & Phone</th>
+                    <th className="py-3 px-4 text-center">Monthly Usage (Own / Refer)</th>
+                    <th className="py-3 px-4">Status</th>
+                    {allowUpdateStaff && <th className="py-3 px-4 text-right">Actions</th>}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 text-slate-700">
+                  {filteredDirectory.length === 0 ? (
+                    <tr>
+                      <td colSpan={allowUpdateStaff ? 7 : 6} className="py-10 text-center text-slate-500">
+                        {staffDirectory.length === 0
+                          ? 'No employee IDs uploaded yet. Use "Bulk Import (300+ CSV)" or "Add Employee ID" to load staff verification records.'
+                          : 'No employee records match your current search or filter.'}
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredDirectory.map((emp) => (
+                      <tr key={emp.id} className="hover:bg-slate-50/80 transition-colors">
+                        <td className="py-2.5 px-4 font-mono font-bold text-slate-900 whitespace-nowrap">
+                          {emp.employeeId}
+                        </td>
+                        <td className="py-2.5 px-4 font-semibold text-slate-900">
+                          {emp.fullName}
+                        </td>
+                        <td className="py-2.5 px-4 text-slate-600">
+                          <span className="font-medium text-slate-800">{emp.department || '—'}</span>
+                          {emp.designation && (
+                            <span className="block text-[11px] text-slate-500">{emp.designation}</span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-4 text-slate-600">
+                          <span>{emp.branchName || 'All Branches'}</span>
+                          {emp.phone && (
+                            <span className="block text-[11px] font-mono text-slate-500">{emp.phone}</span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-4 text-center font-mono tabular-nums">
+                          <span className="text-emerald-700 font-semibold">Own: {emp.ownUsedThisMonth ?? 0}</span>
+                          <span className="text-slate-300 mx-1.5">|</span>
+                          <span className="text-blue-700 font-semibold">Refer: {emp.referUsedThisMonth ?? 0}</span>
+                        </td>
+                        <td className="py-2.5 px-4">
+                          <span
+                            className={`inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-bold uppercase ${
+                              emp.status === 'active'
+                                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                : 'bg-rose-50 text-rose-700 border border-rose-200'
+                            }`}
+                          >
+                            {emp.status}
+                          </span>
+                        </td>
+                        {allowUpdateStaff && (
+                          <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => openEditDirectoryModal(emp)}
+                                className="p-1.5 text-slate-500 hover:text-blue-600 hover:bg-blue-50 rounded-md cursor-pointer"
+                                title="Edit Employee"
+                              >
+                                <Edit2 className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleToggleDirectoryStatus(emp)}
+                                className={`p-1.5 rounded-md cursor-pointer ${
+                                  emp.status === 'active'
+                                    ? 'text-slate-500 hover:text-amber-600 hover:bg-amber-50'
+                                    : 'text-slate-500 hover:text-emerald-600 hover:bg-emerald-50'
+                                }`}
+                                title={emp.status === 'active' ? 'Deactivate ID' : 'Activate ID'}
+                              >
+                                {emp.status === 'active' ? <UserX className="w-3.5 h-3.5" /> : <UserCheck className="w-3.5 h-3.5" />}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteDirectoryEmployee(emp)}
+                                className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-md cursor-pointer"
+                                title="Delete Employee ID"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </td>
+                        )}
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* MODAL: BULK IMPORT 300+ EMPLOYEE IDs (CSV / EXCEL PASTE)                  */}
+      {/* ========================================================================= */}
+      {isBulkImportOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl max-w-2xl w-full shadow-2xl border border-slate-200 overflow-hidden my-8">
+            <div className="flex items-center justify-between p-5 border-b border-slate-100 bg-slate-50">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-lg bg-emerald-600 text-white flex items-center justify-center">
+                  <FileSpreadsheet className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-base text-slate-900">Bulk Import Employee IDs (300+)</h3>
+                  <p className="text-[11px] text-slate-500">
+                    Upload a CSV file or paste rows directly from Excel / Google Sheets
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsBulkImportOpen(false)}
+                className="text-slate-400 hover:text-slate-600 p-1 cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="p-6 space-y-4 max-h-[80vh] overflow-y-auto text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-slate-50 border border-slate-200">
+                <label className="inline-flex items-center gap-2 px-3 py-1.5 bg-white border border-slate-300 rounded-lg font-semibold text-slate-700 hover:bg-slate-100 cursor-pointer">
+                  <Upload className="w-3.5 h-3.5 text-emerald-600" />
+                  <span>Choose CSV / TSV File</span>
+                  <input
+                    type="file"
+                    accept=".csv,.tsv,.txt"
+                    onChange={handleBulkCsvFile}
+                    className="hidden"
+                  />
+                </label>
+                <button
+                  type="button"
+                  onClick={handleDownloadSampleCsv}
+                  className="text-blue-600 hover:underline font-semibold cursor-pointer"
+                >
+                  Download Sample CSV Template
+                </button>
+              </div>
+
+              <div>
+                <label className="block font-bold text-slate-700 mb-1.5">
+                  Paste CSV or Excel Rows (Columns: employee_id, full_name, department, designation, phone, branch_name, status)
+                </label>
+                <textarea
+                  rows={8}
+                  value={bulkCsvText}
+                  onChange={(e) => setBulkCsvText(e.target.value)}
+                  placeholder={'employee_id,full_name,department,designation,phone,branch_name,status\nEMP-1001,Nusrat Jahan,Dermatology,Consultant,+8801711000101,Shantinagar,active'}
+                  className="w-full p-3 rounded-xl border border-slate-200 font-mono text-[11px] bg-slate-50 focus:bg-white focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                />
+              </div>
+
+              {parsedBulkRows.length > 0 && (
+                <div className="p-3 rounded-xl bg-emerald-50/70 border border-emerald-200 space-y-2">
+                  <p className="font-bold text-emerald-900">
+                    Ready to import {parsedBulkRows.length} employee record{parsedBulkRows.length === 1 ? '' : 's'}
+                    {parsedBulkRows.length > 2000 ? ' (first 2,000 will be processed per batch)' : ''}
+                  </p>
+                  <div className="max-h-32 overflow-y-auto bg-white rounded-lg border border-emerald-100 divide-y divide-slate-100">
+                    {parsedBulkRows.slice(0, 6).map((r, idx) => (
+                      <div key={idx} className="px-2.5 py-1.5 flex items-center justify-between text-[11px]">
+                        <span className="font-mono font-bold text-slate-800">{r.employeeId}</span>
+                        <span className="font-medium text-slate-700">{r.fullName}</span>
+                        <span className="text-slate-500">{r.department || r.branchName || r.status}</span>
+                      </div>
+                    ))}
+                    {parsedBulkRows.length > 6 && (
+                      <div className="px-2.5 py-1 text-[10px] text-slate-400 text-center">
+                        + {parsedBulkRows.length - 6} more rows
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setIsBulkImportOpen(false)}
+                  className="px-4 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-xl cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={isImportingBulk || parsedBulkRows.length === 0}
+                  onClick={handleSubmitBulkImport}
+                  className="px-5 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 rounded-xl shadow-xs cursor-pointer"
+                >
+                  {isImportingBulk ? 'Importing...' : `Import ${parsedBulkRows.length} Employee IDs`}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* MODAL: ADD / EDIT SINGLE EMPLOYEE DIRECTORY ENTRY                         */}
+      {/* ========================================================================= */}
+      {isDirectoryModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl max-w-lg w-full shadow-2xl border border-slate-200 overflow-hidden my-8">
+            <div className="flex items-center justify-between p-5 border-b border-slate-100 bg-slate-50">
+              <h3 className="font-bold text-base text-slate-900">
+                {editingDirectoryEmp ? 'Edit Employee ID Record' : 'Add Employee ID to Directory'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setIsDirectoryModalOpen(false)}
+                className="text-slate-400 hover:text-slate-600 p-1 cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+            <form onSubmit={handleSaveDirectoryEmployee} className="p-6 space-y-3.5 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">Employee ID *</label>
+                  <input
+                    type="text"
+                    required
+                    value={directoryForm.employeeId}
+                    onChange={(e) => setDirectoryForm({ ...directoryForm, employeeId: e.target.value })}
+                    placeholder="e.g. EMP-1001"
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono uppercase"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">Full Name *</label>
+                  <input
+                    type="text"
+                    required
+                    value={directoryForm.fullName}
+                    onChange={(e) => setDirectoryForm({ ...directoryForm, fullName: e.target.value })}
+                    placeholder="Staff full name"
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">Department</label>
+                  <input
+                    type="text"
+                    value={directoryForm.department}
+                    onChange={(e) => setDirectoryForm({ ...directoryForm, department: e.target.value })}
+                    placeholder="e.g. Clinical / Front Desk"
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">Designation</label>
+                  <input
+                    type="text"
+                    value={directoryForm.designation}
+                    onChange={(e) => setDirectoryForm({ ...directoryForm, designation: e.target.value })}
+                    placeholder="e.g. Laser Therapist"
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">Phone</label>
+                  <input
+                    type="text"
+                    value={directoryForm.phone}
+                    onChange={(e) => setDirectoryForm({ ...directoryForm, phone: e.target.value })}
+                    placeholder="+8801..."
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">Branch</label>
+                  <input
+                    type="text"
+                    value={directoryForm.branchName}
+                    onChange={(e) => setDirectoryForm({ ...directoryForm, branchName: e.target.value })}
+                    placeholder="e.g. Shantinagar"
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">Status</label>
+                <select
+                  value={directoryForm.status}
+                  onChange={(e) => setDirectoryForm({ ...directoryForm, status: e.target.value as 'active' | 'inactive' })}
+                  className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
+                >
+                  <option value="active">Active (Eligible for Staff Discount)</option>
+                  <option value="inactive">Inactive (Blocked)</option>
+                </select>
+              </div>
+              <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setIsDirectoryModalOpen(false)}
+                  className="px-4 py-2 font-semibold text-slate-600 hover:bg-slate-100 rounded-xl cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSavingDirectoryEmp}
+                  className="px-5 py-2 font-bold text-white bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 rounded-xl cursor-pointer"
+                >
+                  {isSavingDirectoryEmp ? 'Saving...' : 'Save Employee ID'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
       {/* MODAL 1: ADD / EDIT STAFF MEMBER                                          */}
       {/* ========================================================================= */}
       {isAddStaffOpen && (
@@ -2161,13 +2919,14 @@ export const UserManagementView: React.FC = () => {
                 {/* Employee ID */}
                 <div className="sm:col-span-2">
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    {isBn ? 'এমপ্লয়ি আইডি (Employee ID)' : 'Employee ID (Used for Staff Login)'}
+                    {isBn ? 'এমপ্লয়ি আইডি (Employee ID) *' : 'Employee ID (Used for Staff Login) *'}
                   </label>
                   <input
                     type="text"
+                    required
                     value={formData.employeeId}
                     onChange={(e) => setFormData({ ...formData, employeeId: e.target.value.toUpperCase() })}
-                    placeholder={isBn ? 'খালি রাখলে অটো তৈরি হবে (যেমন: 0015)' : 'Leave blank to auto-assign (e.g. 0015)'}
+                    placeholder={isBn ? 'এমপ্লয়ি আইডি লিখুন (যেমন: 2404)' : 'Enter existing Employee ID (e.g. 2404)'}
                     className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2 focus:ring-2 focus:ring-blue-500 font-mono uppercase tracking-wider"
                   />
                 </div>
@@ -2376,9 +3135,7 @@ export const UserManagementView: React.FC = () => {
                     onChange={(e) => setFormData({ ...formData, shift: e.target.value as any })}
                     className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2 bg-white"
                   >
-                    <option value="morning">Morning Shift (9:00 AM - 3:00 PM)</option>
-                    <option value="evening">Evening Shift (3:00 PM - 9:00 PM)</option>
-                    <option value="full_day">Full Day Coverage</option>
+                    <option value="full_day">Full Day (8:00 AM - 8:00 PM)</option>
                   </select>
                 </div>
 
@@ -2531,9 +3288,7 @@ export const UserManagementView: React.FC = () => {
                     onChange={(e) => setRosterForm({ ...rosterForm, shift: e.target.value as any })}
                     className="w-full border border-slate-200 rounded-lg px-3 py-2 bg-white"
                   >
-                    <option value="morning">Morning (9am - 3pm)</option>
-                    <option value="evening">Evening (3pm - 9pm)</option>
-                    <option value="full_day">Full Day Coverage</option>
+                    <option value="full_day">Full Day (8:00 AM - 8:00 PM)</option>
                     <option value="off">Off Duty / Leave</option>
                   </select>
                 </div>
