@@ -121,10 +121,11 @@ export const AssistantEvaluationDrawer: React.FC<AssistantEvaluationDrawerProps>
     const loadAssistants = async () => {
       setIsLoadingAssistants(true);
       try {
-        const users = await api.users.list({ status: 'active' });
+        const users = await api.users.list({ status: 'active', evaluationAssistant: true });
         if (!active) return;
-        const therapistUsers = users.filter((u) => u.role === 'therapist');
-        const list = therapistUsers.length > 0 ? therapistUsers : users.filter((u) => u.role !== 'patient' && u.id !== currentUser?.id);
+        const list = users.filter(
+          (u) => Boolean(u.isEvaluationAssistant) && u.role !== 'patient'
+        );
         setAssistants(list);
 
         if (preselectedAssistantId && list.some((u) => u.id === preselectedAssistantId)) {
@@ -448,8 +449,11 @@ export const AssistantEvaluationDrawer: React.FC<AssistantEvaluationDrawerProps>
                   <div className="h-14 rounded-lg bg-slate-100 animate-pulse" />
                 </div>
               ) : sortedAssistants.length === 0 ? (
-                <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg p-3">
-                  কোনো সক্রিয় অ্যাসিস্ট্যান্ট/থেরাপিস্ট পাওয়া যায়নি। User Management থেকে স্টাফ যোগ করুন।
+                <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-3 leading-relaxed">
+                  মূল্যায়নের জন্য কোনো অ্যাসিস্ট্যান্ট সিলেক্ট করা নেই। অনুগ্রহ করে{' '}
+                  <span className="font-semibold">User Management → Staff Directory</span> থেকে
+                  কাঙ্ক্ষিত স্টাফদের <span className="font-semibold">মূল্যায়ন তালিকা / Eval Assistant</span>{' '}
+                  সুইচ চালু করুন।
                 </p>
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -485,8 +489,8 @@ export const AssistantEvaluationDrawer: React.FC<AssistantEvaluationDrawerProps>
                           <div className="text-xs font-bold text-slate-900 truncate">
                             {asst.nameBn ? `${asst.nameBn} (${asst.name})` : asst.name}
                           </div>
-                          <div className="text-[11px] text-slate-500 truncate">
-                            {asst.designation || 'Therapist / Assistant'} · {asst.branchName}
+                          <div className="text-[11px] text-slate-500 truncate capitalize">
+                            {asst.designation || asst.role.replace(/_/g, ' ')} · {asst.branchName}
                           </div>
                         </div>
                         {isSelected && <UserCheck className="w-4 h-4 text-[#0DA54F] shrink-0" />}

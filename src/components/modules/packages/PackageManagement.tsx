@@ -160,7 +160,11 @@ export const PackageManagement: React.FC = () => {
         }))
       );
       setStaffClinicians(
-        usersRes.filter((u) => ['doctor', 'therapist', 'super_admin', 'admin_manager'].includes(u.role))
+        usersRes.filter(
+          (u) =>
+            ['doctor', 'therapist', 'super_admin', 'admin_manager'].includes(u.role) ||
+            Boolean(u.isEvaluationAssistant)
+        )
       );
       if (!formCategory && catsRes.length > 0) {
         setFormCategory(catsRes[0].name);

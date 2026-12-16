@@ -352,6 +352,32 @@ export const pgBillingPackageRepo = {
       }
     }
 
+    const pkgIds = rawList.map((p) => p.id).filter(Boolean);
+    const nextSessionByPkg = new Map<string, { date: string; notes?: string }>();
+    if (pkgIds.length > 0) {
+      const nextRes = await pgQuery(
+        `
+        SELECT DISTINCT ON (package_id)
+          package_id,
+          next_session_date,
+          next_session_notes
+        FROM package_deductions
+        WHERE package_id = ANY($1::text[])
+          AND next_session_date IS NOT NULL
+        ORDER BY package_id, session_number DESC, deducted_at DESC
+        `,
+        [pkgIds]
+      );
+      for (const r of nextRes.rows) {
+        if (r.next_session_date) {
+          nextSessionByPkg.set(String(r.package_id), {
+            date: toDateOnly(r.next_session_date),
+            notes: r.next_session_notes ? String(r.next_session_notes) : undefined,
+          });
+        }
+      }
+    }
+
     const siblingSumByInvoice = new Map<string, number>();
     const siblingCountByInvoice = new Map<string, number>();
     for (const pkg of rawList) {
@@ -375,7 +401,13 @@ export const pgBillingPackageRepo = {
             ? Math.min(pkg.priceBDT, Number(((invoicePaid * pkg.priceBDT) / sibSum).toFixed(2)))
             : invoicePaid;
       }
-      return applyPackageFinancials(pkg, paid);
+      const enriched = applyPackageFinancials(pkg, paid);
+      const nextInfo = nextSessionByPkg.get(pkg.id);
+      if (nextInfo && enriched.remainingSessions > 0) {
+        enriched.nextSessionDate = nextInfo.date;
+        enriched.nextSessionNotes = nextInfo.notes;
+      }
+      return enriched;
     });
   },
 

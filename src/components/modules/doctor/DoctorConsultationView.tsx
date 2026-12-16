@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Stethoscope,
   Search,
@@ -15,9 +15,12 @@ import {
   History,
   Camera,
   Plus,
+  Minus,
   Trash2,
   ChevronDown,
   ChevronUp,
+  ChevronLeft,
+  ChevronRight,
   Bookmark,
   ShieldCheck,
   AlertTriangle,
@@ -51,6 +54,7 @@ import type {
   InventoryItem,
   ReceptionQueueItem,
   ClinicalDeskPresets,
+  RecommendedProcedureItem,
 } from '../../../types/index.ts';
 import { formatBDT, formatDateDhaka } from '../../../utils/format.ts';
 import {
@@ -94,6 +98,60 @@ interface VisibleSectionsState {
   lifestylePage: boolean;
 }
 
+interface LiveProcedureOption {
+  id: string;
+  code: string;
+  name: string;
+  priceBDT: number;
+  categoryId: string;
+  category: string;
+}
+
+interface SelectedProcedureDraft {
+  key: string;
+  treatmentId?: string;
+  name: string;
+  category?: string;
+  priceBDT: number;
+  sessions: number;
+}
+
+function parseProcedureDraftFromLabel(
+  raw: string,
+  catalog: LiveProcedureOption[]
+): SelectedProcedureDraft | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let cleanName = trimmed;
+  let sessions = 1;
+  const countParen = trimmed.match(/^(.*?)\s*\((\d+)\s*Sessions?\)\s*$/i);
+  const sessionNumParen = trimmed.match(/^(.*?)\s*\(Session\s*(\d+)\)\s*$/i);
+  if (countParen) {
+    cleanName = countParen[1].trim();
+    sessions = Math.max(1, Math.min(99, Number(countParen[2]) || 1));
+  } else if (sessionNumParen) {
+    cleanName = sessionNumParen[1].trim();
+    sessions = Math.max(1, Math.min(99, Number(sessionNumParen[2]) || 1));
+  }
+  const matched = catalog.find((p) => p.name.toLowerCase() === cleanName.toLowerCase());
+  if (matched) {
+    return {
+      key: matched.id,
+      treatmentId: matched.id,
+      name: matched.name,
+      category: matched.category,
+      priceBDT: matched.priceBDT,
+      sessions,
+    };
+  }
+  return {
+    key: `custom:${cleanName.toLowerCase()}`,
+    name: cleanName,
+    priceBDT: 0,
+    sessions,
+  };
+}
+
 function addDaysToDhakaDate(days: number): string {
   const d = new Date();
   d.setDate(d.getDate() + days);
@@ -126,7 +184,7 @@ export const DoctorConsultationView: React.FC = () => {
   const [patients, setPatients] = useState<Patient[]>([]);
   const [appointments, setAppointments] = useState<Appointment[]>([]);
   const [receptionQueue, setReceptionQueue] = useState<ReceptionQueueItem[]>([]);
-  const [liveProcedures, setLiveProcedures] = useState<Array<{ name: string; priceBDT: number; category: string }>>([]);
+  const [liveProcedures, setLiveProcedures] = useState<LiveProcedureOption[]>([]);
   const [retailProducts, setRetailProducts] = useState<InventoryItem[]>([]);
   const [productSearch, setProductSearch] = useState('');
   const [clinicalPresets, setClinicalPresets] = useState<ClinicalDeskPresets>(DEFAULT_CLINICAL_PRESETS);
@@ -212,9 +270,124 @@ export const DoctorConsultationView: React.FC = () => {
   const [planNotes, setPlanNotes] = useState('');
 
   // Prescription & Procedures Column State (Center)
-  const [recommendedProcedures, setRecommendedProcedures] = useState<string[]>([]);
+  const [selectedProcedureDrafts, setSelectedProcedureDrafts] = useState<SelectedProcedureDraft[]>([]);
+  const [selectedProcedureCategory, setSelectedProcedureCategory] = useState<string>('all');
   const [customProcedureInput, setCustomProcedureInput] = useState('');
   const [isPushingCashier, setIsPushingCashier] = useState(false);
+  const categoryStripRef = useRef<HTMLDivElement | null>(null);
+  const categoryDragRef = useRef({
+    isDown: false,
+    startX: 0,
+    scrollLeft: 0,
+    dragged: false,
+  });
+
+  const recommendedProcedures = useMemo(
+    () =>
+      selectedProcedureDrafts.map((d) =>
+        d.sessions > 1 ? `${d.name} (${d.sessions} Sessions)` : d.name
+      ),
+    [selectedProcedureDrafts]
+  );
+
+  const recommendedProcedureItems = useMemo<RecommendedProcedureItem[]>(
+    () =>
+      selectedProcedureDrafts.map((d) => ({
+        treatmentId: d.treatmentId,
+        name: d.name,
+        category: d.category,
+        unitPriceBDT: d.priceBDT,
+        sessions: d.sessions,
+      })),
+    [selectedProcedureDrafts]
+  );
+
+  const procedureCategories = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const proc of liveProcedures) {
+      const cat = proc.category || 'Clinical Procedure';
+      counts.set(cat, (counts.get(cat) || 0) + 1);
+    }
+    return Array.from(counts.entries()).map(([name, count]) => ({ name, count }));
+  }, [liveProcedures]);
+
+  const duplicateProcedureNames = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const proc of liveProcedures) {
+      const key = proc.name.trim().toLowerCase();
+      counts.set(key, (counts.get(key) || 0) + 1);
+    }
+    return counts;
+  }, [liveProcedures]);
+
+  const filteredLiveProcedures = useMemo(() => {
+    if (selectedProcedureCategory === 'all') return liveProcedures;
+    return liveProcedures.filter((p) => (p.category || 'Clinical Procedure') === selectedProcedureCategory);
+  }, [liveProcedures, selectedProcedureCategory]);
+
+  useEffect(() => {
+    const el = categoryStripRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (el.scrollWidth <= el.clientWidth) return;
+      if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+        e.preventDefault();
+        el.scrollLeft += e.deltaY;
+      }
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [procedureCategories.length, visibleSections.procedures]);
+
+  const toggleLiveProcedure = (proc: LiveProcedureOption) => {
+    setSelectedProcedureDrafts((prev) => {
+      const exists = prev.some((d) => d.key === proc.id);
+      if (exists) {
+        return prev.filter((d) => d.key !== proc.id);
+      }
+      return [
+        ...prev,
+        {
+          key: proc.id,
+          treatmentId: proc.id,
+          name: proc.name,
+          category: proc.category,
+          priceBDT: proc.priceBDT,
+          sessions: 1,
+        },
+      ];
+    });
+  };
+
+  const addCustomProcedure = (rawName: string) => {
+    const clean = rawName.trim();
+    if (!clean) return;
+    const key = `custom:${clean.toLowerCase()}`;
+    setSelectedProcedureDrafts((prev) => {
+      if (prev.some((d) => d.key === key)) return prev;
+      return [
+        ...prev,
+        {
+          key,
+          name: clean,
+          priceBDT: 0,
+          sessions: 1,
+        },
+      ];
+    });
+  };
+
+  const updateProcedureSessions = (key: string, nextSessions: number) => {
+    const clamped = Math.max(1, Math.min(99, Math.round(nextSessions) || 1));
+    setSelectedProcedureDrafts((prev) =>
+      prev.map((d) => (d.key === key ? { ...d, sessions: clamped } : d))
+    );
+  };
+
+  const removeProcedureDraft = (key: string) => {
+    setSelectedProcedureDrafts((prev) => prev.filter((d) => d.key !== key));
+  };
+
   const [medicines, setMedicines] = useState<RxMedicineDraft[]>([]);
   const [expandedMedIndices, setExpandedMedIndices] = useState<Record<number, boolean>>({ 0: true });
   const [adviceList, setAdviceList] = useState<string[]>([]);
@@ -258,8 +431,11 @@ export const DoctorConsultationView: React.FC = () => {
         setAppointments(apts);
         setLiveProcedures(
           (treatments || []).map((t) => ({
+            id: t.id,
+            code: t.code,
             name: t.name,
             priceBDT: Number(t.basePriceBDT || 0),
+            categoryId: t.categoryId || 'general',
             category: t.categoryName || 'Clinical Procedure',
           }))
         );
@@ -289,8 +465,11 @@ export const DoctorConsultationView: React.FC = () => {
         .then((treatments) => {
           setLiveProcedures(
             (treatments || []).map((t) => ({
+              id: t.id,
+              code: t.code,
               name: t.name,
               priceBDT: Number(t.basePriceBDT || 0),
+              categoryId: t.categoryId || 'general',
               category: t.categoryName || 'Clinical Procedure',
             }))
           );
@@ -351,7 +530,11 @@ export const DoctorConsultationView: React.FC = () => {
               setExaminationNotes(matched.examinationNotes);
               setSkinType(matched.skinType);
               setTargetZones(matched.targetZones);
-              setRecommendedProcedures(matched.procedures);
+              setSelectedProcedureDrafts(
+                (matched.procedures || [])
+                  .map((p) => parseProcedureDraftFromLabel(p, liveProcedures))
+                  .filter((d): d is SelectedProcedureDraft => Boolean(d))
+              );
               setMedicines(matched.medicines.map((m) => ({ ...m })));
               setAdviceList(matched.adviceList);
               setSunInstructions(matched.sunInstructions);
@@ -452,7 +635,15 @@ export const DoctorConsultationView: React.FC = () => {
         if (parsed.sebum !== undefined) setSebum(parsed.sebum);
         if (Array.isArray(parsed.medicines)) setMedicines(parsed.medicines);
         if (Array.isArray(parsed.adviceList)) setAdviceList(parsed.adviceList);
-        if (Array.isArray(parsed.recommendedProcedures)) setRecommendedProcedures(parsed.recommendedProcedures);
+        if (Array.isArray(parsed.recommendedProcedureDrafts)) {
+          setSelectedProcedureDrafts(parsed.recommendedProcedureDrafts);
+        } else if (Array.isArray(parsed.recommendedProcedures)) {
+          setSelectedProcedureDrafts(
+            parsed.recommendedProcedures
+              .map((p: string) => parseProcedureDraftFromLabel(p, liveProcedures))
+              .filter((d: SelectedProcedureDraft | null): d is SelectedProcedureDraft => Boolean(d))
+          );
+        }
         if (parsed.nextSessionDate !== undefined) setNextSessionDate(parsed.nextSessionDate);
         if (parsed.planNotes !== undefined) setPlanNotes(parsed.planNotes);
         if (parsed.previousPrescriptionId !== undefined) setPreviousPrescriptionId(parsed.previousPrescriptionId);
@@ -483,6 +674,7 @@ export const DoctorConsultationView: React.FC = () => {
             medicines,
             adviceList,
             recommendedProcedures,
+            recommendedProcedureDrafts: selectedProcedureDrafts,
             nextSessionDate,
             planNotes,
           })
@@ -829,7 +1021,11 @@ export const DoctorConsultationView: React.FC = () => {
     setExaminationNotes(proto.examinationNotes);
     setSkinType(proto.skinType);
     setTargetZones(proto.targetZones);
-    setRecommendedProcedures(proto.procedures);
+    setSelectedProcedureDrafts(
+      (proto.procedures || [])
+        .map((p) => parseProcedureDraftFromLabel(p, liveProcedures))
+        .filter((d): d is SelectedProcedureDraft => Boolean(d))
+    );
     setMedicines(proto.medicines.map((m) => ({ ...m })));
     setAdviceList(proto.adviceList);
     setSunInstructions(proto.sunInstructions);
@@ -858,8 +1054,28 @@ export const DoctorConsultationView: React.FC = () => {
     if (rx.pastHistory) setPastHistoryNotes(rx.pastHistory);
     if (rx.operationHistory) setOperationHistoryNotes(rx.operationHistory);
     if (rx.investigations) setInvestigations(rx.investigations);
-    if (rx.recommendedProcedures && rx.recommendedProcedures.length > 0) {
-      setRecommendedProcedures(rx.recommendedProcedures);
+    if (rx.recommendedProcedureItems && rx.recommendedProcedureItems.length > 0) {
+      setSelectedProcedureDrafts(
+        rx.recommendedProcedureItems.map((item) => {
+          const matched = item.treatmentId
+            ? liveProcedures.find((p) => p.id === item.treatmentId)
+            : liveProcedures.find((p) => p.name.toLowerCase() === item.name.toLowerCase());
+          return {
+            key: matched?.id || item.treatmentId || `custom:${item.name.toLowerCase()}`,
+            treatmentId: matched?.id || item.treatmentId,
+            name: matched?.name || item.name,
+            category: matched?.category || item.category,
+            priceBDT: matched ? matched.priceBDT : Number(item.unitPriceBDT || 0),
+            sessions: Math.max(1, Number(item.sessions || 1)),
+          };
+        })
+      );
+    } else if (rx.recommendedProcedures && rx.recommendedProcedures.length > 0) {
+      setSelectedProcedureDrafts(
+        rx.recommendedProcedures
+          .map((p) => parseProcedureDraftFromLabel(p, liveProcedures))
+          .filter((d): d is SelectedProcedureDraft => Boolean(d))
+      );
     }
     if (rx.adviceList && rx.adviceList.length > 0) {
       setAdviceList(rx.adviceList);
@@ -1001,7 +1217,7 @@ export const DoctorConsultationView: React.FC = () => {
       addToast({ type: 'warning', title: 'Select a patient first' });
       return;
     }
-    if (recommendedProcedures.length === 0) {
+    if (selectedProcedureDrafts.length === 0) {
       addToast({
         type: 'warning',
         title: 'No Procedures Selected',
@@ -1012,17 +1228,17 @@ export const DoctorConsultationView: React.FC = () => {
 
     setIsPushingCashier(true);
     try {
-      const items = recommendedProcedures.map((procName) => {
-        const matched = liveProcedures.find((p) => p.name === procName);
-        return {
-          description: procName,
-          itemType: 'procedure' as const,
-          quantity: 1,
-          unitPriceBDT: matched ? matched.priceBDT : 0,
-          discountBDT: 0,
-        };
-      });
+      const items = selectedProcedureDrafts.map((draft) => ({
+        description: draft.name,
+        itemType: 'procedure' as const,
+        category: draft.category,
+        totalSessions: draft.sessions,
+        quantity: draft.sessions,
+        unitPriceBDT: draft.priceBDT,
+        discountBDT: 0,
+      }));
 
+      const totalSessions = selectedProcedureDrafts.reduce((sum, d) => sum + d.sessions, 0);
       const inv = await api.invoices.create({
         patientId: activePatient.id,
         branchId: activeBranchId,
@@ -1033,7 +1249,7 @@ export const DoctorConsultationView: React.FC = () => {
       addToast({
         type: 'success',
         title: `Dispatched to Cashier (${inv.invoiceNumber})`,
-        description: `${recommendedProcedures.length} procedure(s) queued at ${activeBranch?.name || 'clinic'} billing counter.`,
+        description: `${selectedProcedureDrafts.length} procedure(s) · ${totalSessions} session(s) queued at ${activeBranch?.name || 'clinic'} billing counter.`,
       });
     } catch (err: unknown) {
       addToast({
@@ -1092,6 +1308,8 @@ export const DoctorConsultationView: React.FC = () => {
           recommendedProcedures.length > 0
             ? recommendedProcedures
             : ['General Aesthetic Consultation'],
+        recommendedProcedureItems:
+          recommendedProcedureItems.length > 0 ? recommendedProcedureItems : undefined,
         nextSessionDate: nextSessionDate || undefined,
         nextSessionNotes: nextSessionNotes || planNotes || undefined,
       });
@@ -1111,6 +1329,8 @@ export const DoctorConsultationView: React.FC = () => {
         operationHistory: operationHistoryNotes.trim() || undefined,
         investigations: investigations.trim() || undefined,
         recommendedProcedures: recommendedProcedures,
+        recommendedProcedureItems:
+          recommendedProcedureItems.length > 0 ? recommendedProcedureItems : undefined,
         adviceList: adviceList,
         planNotes: planNotes.trim() || undefined,
         skinAnalysis: isSkinAnalysisDone
@@ -2418,7 +2638,7 @@ export const DoctorConsultationView: React.FC = () => {
                 <button
                   type="button"
                   onClick={handlePushToCashier}
-                  disabled={isPushingCashier || recommendedProcedures.length === 0}
+                  disabled={isPushingCashier || selectedProcedureDrafts.length === 0}
                   className="px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 text-[#0DA54F] border border-emerald-200 text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap shrink-0"
                 >
                   <Send className="w-3 h-3" />
@@ -2440,28 +2660,226 @@ export const DoctorConsultationView: React.FC = () => {
                   </button>
                 </div>
               ) : (
-                <div className="flex flex-wrap gap-1.5">
-                  {liveProcedures.map((proc) => {
-                    const selected = recommendedProcedures.includes(proc.name);
-                    return (
+                <>
+                  {/* Horizontal Draggable Category Filter Bar */}
+                  <div className="relative flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        categoryStripRef.current?.scrollBy({ left: -180, behavior: 'smooth' })
+                      }
+                      aria-label="Scroll categories left"
+                      className="w-7 h-7 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-500 flex items-center justify-center shrink-0 cursor-pointer transition-colors"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                    </button>
+
+                    <div
+                      ref={categoryStripRef}
+                      onMouseDown={(e) => {
+                        const el = categoryStripRef.current;
+                        if (!el) return;
+                        categoryDragRef.current = {
+                          isDown: true,
+                          startX: e.clientX,
+                          scrollLeft: el.scrollLeft,
+                          dragged: false,
+                        };
+                      }}
+                      onMouseMove={(e) => {
+                        const el = categoryStripRef.current;
+                        const st = categoryDragRef.current;
+                        if (!el || !st.isDown) return;
+                        const dx = e.clientX - st.startX;
+                        if (Math.abs(dx) > 4) {
+                          st.dragged = true;
+                          el.scrollLeft = st.scrollLeft - dx;
+                        }
+                      }}
+                      onMouseUp={() => {
+                        categoryDragRef.current.isDown = false;
+                        requestAnimationFrame(() => {
+                          categoryDragRef.current.dragged = false;
+                        });
+                      }}
+                      onMouseLeave={() => {
+                        categoryDragRef.current.isDown = false;
+                        categoryDragRef.current.dragged = false;
+                      }}
+                      className="flex-1 flex items-center gap-1.5 overflow-x-auto select-none cursor-grab active:cursor-grabbing py-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                    >
                       <button
-                        key={proc.name}
                         type="button"
-                        onClick={() => toggleArrayItem(setRecommendedProcedures, proc.name)}
-                        className={`px-2.5 py-1.5 rounded-lg text-[11px] font-medium border transition-all active:scale-[0.98] cursor-pointer flex items-center gap-1.5 ${
-                          selected
-                            ? 'bg-[#0DA54F] text-white border-[#0DA54F] font-semibold'
-                            : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                        onClick={() => {
+                          if (categoryDragRef.current.dragged) return;
+                          setSelectedProcedureCategory('all');
+                        }}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                          selectedProcedureCategory === 'all'
+                            ? 'bg-slate-900 text-white border-slate-900'
+                            : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
                         }`}
                       >
-                        {selected && <Check className="w-3 h-3" />}
-                        <span>{proc.name}</span>
-                        <span className={`text-[10px] font-mono tabular-nums ${selected ? 'text-emerald-100' : 'text-slate-400'}`}>
-                          {formatBDT(proc.priceBDT)}
-                        </span>
+                        All <span className="opacity-75 tabular-nums ml-0.5">({liveProcedures.length})</span>
                       </button>
-                    );
-                  })}
+
+                      {procedureCategories.map((cat) => {
+                        const isActiveCat = selectedProcedureCategory === cat.name;
+                        return (
+                          <button
+                            key={cat.name}
+                            type="button"
+                            onClick={() => {
+                              if (categoryDragRef.current.dragged) return;
+                              setSelectedProcedureCategory(cat.name);
+                            }}
+                            className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                              isActiveCat
+                                ? 'bg-[#0DA54F] text-white border-[#0DA54F]'
+                                : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                            }`}
+                          >
+                            {cat.name}{' '}
+                            <span className="opacity-75 tabular-nums ml-0.5">({cat.count})</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        categoryStripRef.current?.scrollBy({ left: 180, behavior: 'smooth' })
+                      }
+                      aria-label="Scroll categories right"
+                      className="w-7 h-7 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-500 flex items-center justify-center shrink-0 cursor-pointer transition-colors"
+                    >
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+
+                  {/* Filtered Treatment Buttons (keyed & matched strictly by unique proc.id) */}
+                  <div className="flex flex-wrap gap-1.5">
+                    {filteredLiveProcedures.map((proc) => {
+                      const selected = selectedProcedureDrafts.some((d) => d.key === proc.id);
+                      const hasDuplicateName =
+                        (duplicateProcedureNames.get(proc.name.trim().toLowerCase()) || 0) > 1;
+                      return (
+                        <button
+                          key={proc.id}
+                          type="button"
+                          onClick={() => toggleLiveProcedure(proc)}
+                          title={`${proc.name} · ${proc.category} (${formatBDT(proc.priceBDT)})`}
+                          className={`px-2.5 py-1.5 rounded-lg text-[11px] font-medium border transition-all active:scale-[0.98] cursor-pointer flex items-center gap-1.5 ${
+                            selected
+                              ? 'bg-[#0DA54F] text-white border-[#0DA54F] font-semibold'
+                              : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                          }`}
+                        >
+                          {selected && <Check className="w-3 h-3 shrink-0" />}
+                          <span>{proc.name}</span>
+                          {hasDuplicateName && selectedProcedureCategory === 'all' && (
+                            <span
+                              className={`text-[10px] ${
+                                selected ? 'text-emerald-100' : 'text-slate-500'
+                              }`}
+                            >
+                              · {proc.category}
+                            </span>
+                          )}
+                          <span
+                            className={`text-[10px] font-mono tabular-nums ${
+                              selected ? 'text-emerald-100' : 'text-slate-400'
+                            }`}
+                          >
+                            {formatBDT(proc.priceBDT)}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
+
+              {/* Selected Procedures & Doctor Multi-Session Control */}
+              {selectedProcedureDrafts.length > 0 && (
+                <div className="pt-2 border-t border-slate-100 space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px] font-semibold text-slate-600">
+                    <span>Selected Procedures &amp; Sessions</span>
+                    <span className="tabular-nums text-slate-500">
+                      {selectedProcedureDrafts.reduce((s, d) => s + d.sessions, 0)} total session(s)
+                    </span>
+                  </div>
+                  <div className="space-y-1.5">
+                    {selectedProcedureDrafts.map((draft, idx) => (
+                      <div
+                        key={draft.key}
+                        className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-emerald-50/50 border border-emerald-200/80 text-xs"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="font-semibold text-slate-900 truncate">
+                            <span className="text-[#0DA54F] tabular-nums mr-1">{idx + 1}.</span>
+                            {draft.name}
+                          </div>
+                          <div className="text-[10px] text-slate-500 flex items-center gap-1.5">
+                            {draft.category && <span>{draft.category}</span>}
+                            {draft.priceBDT > 0 && (
+                              <span className="font-mono tabular-nums">
+                                {draft.category ? '· ' : ''}
+                                {formatBDT(draft.priceBDT)} × {draft.sessions} ={' '}
+                                <span className="font-semibold text-slate-700">
+                                  {formatBDT(draft.priceBDT * draft.sessions)}
+                                </span>
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <span className="text-[10px] font-semibold text-slate-500 mr-0.5">
+                            Sessions:
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => updateProcedureSessions(draft.key, draft.sessions - 1)}
+                            disabled={draft.sessions <= 1}
+                            aria-label="Decrease sessions"
+                            className="w-6 h-6 rounded-md bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-40 flex items-center justify-center text-slate-700 cursor-pointer"
+                          >
+                            <Minus className="w-3 h-3" />
+                          </button>
+                          <input
+                            type="number"
+                            min={1}
+                            max={99}
+                            value={draft.sessions}
+                            onChange={(e) =>
+                              updateProcedureSessions(draft.key, Number(e.target.value))
+                            }
+                            aria-label="Session count"
+                            className="w-11 h-6 text-center text-xs font-bold font-mono tabular-nums bg-white border border-slate-200 rounded-md focus:border-[#0DA54F] outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => updateProcedureSessions(draft.key, draft.sessions + 1)}
+                            disabled={draft.sessions >= 99}
+                            aria-label="Increase sessions"
+                            className="w-6 h-6 rounded-md bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-40 flex items-center justify-center text-slate-700 cursor-pointer"
+                          >
+                            <Plus className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => removeProcedureDraft(draft.key)}
+                            aria-label="Remove procedure"
+                            className="p-1 text-slate-400 hover:text-rose-600 cursor-pointer ml-0.5"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
 
@@ -2473,7 +2891,7 @@ export const DoctorConsultationView: React.FC = () => {
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' && customProcedureInput.trim()) {
                       e.preventDefault();
-                      toggleArrayItem(setRecommendedProcedures, customProcedureInput.trim());
+                      addCustomProcedure(customProcedureInput);
                       setCustomProcedureInput('');
                     }
                   }}
@@ -2484,7 +2902,7 @@ export const DoctorConsultationView: React.FC = () => {
                   type="button"
                   onClick={() => {
                     if (!customProcedureInput.trim()) return;
-                    toggleArrayItem(setRecommendedProcedures, customProcedureInput.trim());
+                    addCustomProcedure(customProcedureInput);
                     setCustomProcedureInput('');
                   }}
                   className="px-3 py-1.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer"

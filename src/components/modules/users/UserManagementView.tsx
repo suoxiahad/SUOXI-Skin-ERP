@@ -14,6 +14,7 @@ import {
   Edit2,
   KeyRound,
   Eye,
+  EyeOff,
   Check,
   Copy,
   Clock,
@@ -150,11 +151,14 @@ export const UserManagementView: React.FC = () => {
   const [branchFilter, setBranchFilter] = useState('all');
   const [roleFilter, setRoleFilter] = useState('all');
   const [statusFilter, setStatusFilter] = useState('all');
+  const [evalAssistantFilter, setEvalAssistantFilter] = useState<'all' | 'only'>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [togglingEvalAssistantId, setTogglingEvalAssistantId] = useState<string | null>(null);
 
   // Modals
   const [isAddStaffOpen, setIsAddStaffOpen] = useState(false);
   const [editingUser, setEditingUser] = useState<User | null>(null);
+  const [showStaffPassword, setShowStaffPassword] = useState(false);
   const [tempPasswordModal, setTempPasswordModal] = useState<{ userName: string; tempPass: string } | null>(null);
   const [copiedPass, setCopiedPass] = useState(false);
   const [isRosterModalOpen, setIsRosterModalOpen] = useState(false);
@@ -239,6 +243,7 @@ export const UserManagementView: React.FC = () => {
                 branchId: branchFilter !== 'all' ? branchFilter : undefined,
                 role: roleFilter !== 'all' ? roleFilter : undefined,
                 status: statusFilter !== 'all' ? statusFilter : undefined,
+                evaluationAssistant: evalAssistantFilter === 'only' ? true : undefined,
                 search: searchQuery || undefined,
               })
               .catch(() => [] as User[])
@@ -268,7 +273,7 @@ export const UserManagementView: React.FC = () => {
 
   useEffect(() => {
     fetchData();
-  }, [branchFilter, roleFilter, statusFilter, searchQuery, allowReadUsers, allowReadRosters, allowViewSecurityLogs]);
+  }, [branchFilter, roleFilter, statusFilter, evalAssistantFilter, searchQuery, allowReadUsers, allowReadRosters, allowViewSecurityLogs]);
 
   useEffect(() => {
     fetchStaffDirectory();
@@ -581,6 +586,43 @@ export const UserManagementView: React.FC = () => {
         title: 'Failed to update status',
         description: err.message,
       });
+    }
+  };
+
+  // 1-Click Toggle for Assistant Evaluation Eligibility
+  const handleToggleEvaluationAssistant = async (user: User) => {
+    if (!allowUpdateStaff || togglingEvalAssistantId === user.id) return;
+    const nextValue = !Boolean(user.isEvaluationAssistant);
+    setTogglingEvalAssistantId(user.id);
+    try {
+      const updated = await api.users.update(user.id, { isEvaluationAssistant: nextValue });
+      setUsers((prev) => {
+        const mapped = prev.map((u) => (u.id === user.id ? updated : u));
+        return evalAssistantFilter === 'only' && !updated.isEvaluationAssistant
+          ? mapped.filter((u) => u.id !== user.id)
+          : mapped;
+      });
+      addToast({
+        type: 'success',
+        title: isBn
+          ? nextValue
+            ? 'অ্যাসিস্ট্যান্ট তালিকায় যুক্ত হয়েছে'
+            : 'অ্যাসিস্ট্যান্ট তালিকা থেকে সরানো হয়েছে'
+          : nextValue
+          ? 'Added to Assistant Evaluation List'
+          : 'Removed from Assistant Evaluation List',
+        description: isBn
+          ? `${user.name} এখন ডাক্তারের অ্যাসিস্ট্যান্ট মূল্যায়ন তালিকায় ${nextValue ? 'থাকবেন' : 'থাকবেন না'}।`
+          : `${user.name} ${nextValue ? 'will now appear' : 'will no longer appear'} in Assistant Evaluation.`,
+      });
+    } catch (err: any) {
+      addToast({
+        type: 'error',
+        title: isBn ? 'আপডেট ব্যর্থ হয়েছে' : 'Failed to update',
+        description: err.message || 'Could not update assistant evaluation flag',
+      });
+    } finally {
+      setTogglingEvalAssistantId(null);
     }
   };
 
@@ -905,6 +947,7 @@ export const UserManagementView: React.FC = () => {
     nameBn: '',
     email: '',
     phone: '',
+    password: '123456',
     role: 'doctor' as UserRole,
     branchId: activeBranchId || branches[0]?.id || '',
     designation: '',
@@ -915,6 +958,7 @@ export const UserManagementView: React.FC = () => {
     roomNumber: '',
     shift: 'full_day' as 'morning' | 'evening' | 'full_day',
     certifications: [] as string[],
+    isEvaluationAssistant: false,
   });
 
   const openAddModal = () => {
@@ -924,6 +968,7 @@ export const UserManagementView: React.FC = () => {
       nameBn: '',
       email: '',
       phone: '+8801',
+      password: '123456',
       role: 'doctor',
       branchId: activeBranchId || branches[0]?.id || '',
       designation: '',
@@ -934,7 +979,9 @@ export const UserManagementView: React.FC = () => {
       roomNumber: '',
       shift: 'full_day',
       certifications: [],
+      isEvaluationAssistant: false,
     });
+    setShowStaffPassword(false);
     setEditingUser(null);
     setIsAddStaffOpen(true);
   };
@@ -947,6 +994,7 @@ export const UserManagementView: React.FC = () => {
       nameBn: u.nameBn || '',
       email: u.email,
       phone: u.phone,
+      password: '',
       role: u.role,
       branchId: u.branchId,
       designation: u.designation || '',
@@ -957,7 +1005,9 @@ export const UserManagementView: React.FC = () => {
       roomNumber: u.roomNumber || '',
       shift: 'full_day',
       certifications: u.certifications || [],
+      isEvaluationAssistant: Boolean(u.isEvaluationAssistant),
     });
+    setShowStaffPassword(false);
     setIsAddStaffOpen(true);
   };
 
@@ -975,11 +1025,25 @@ export const UserManagementView: React.FC = () => {
       return;
     }
 
+    const effectiveNewPassword = formData.password.trim() || '123456';
+    if (!editingUser && effectiveNewPassword.length < 6) {
+      addToast({
+        type: 'warning',
+        title: isBn ? 'পাসওয়ার্ড খুব ছোট' : 'Password Too Short',
+        description: isBn
+          ? 'নতুন স্টাফের পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে (ডিফল্ট: 123456)।'
+          : 'Staff password must be at least 6 characters (default: 123456).',
+      });
+      return;
+    }
+
+    const { password: _unusedPass, ...baseFields } = formData;
     const payload = {
-      ...formData,
+      ...baseFields,
       employeeId: trimmedEmployeeId,
       shift: 'full_day' as const,
       branchId: formData.branchId || activeBranchId || branches[0]?.id || '',
+      isEvaluationAssistant: Boolean(formData.isEvaluationAssistant),
       consultationFeeBDT:
         formData.role === 'doctor'
           ? Math.max(0, Number.isFinite(Number(formData.consultationFeeBDT)) ? Number(formData.consultationFeeBDT) : 0)
@@ -1003,12 +1067,17 @@ export const UserManagementView: React.FC = () => {
           description: `${updated.name} updated successfully`,
         });
       } else {
-        const created = await api.users.create(payload);
+        const created = await api.users.create({
+          ...payload,
+          password: effectiveNewPassword,
+        });
         setUsers((prev) => [created, ...prev]);
         addToast({
           type: 'success',
-          title: 'Staff Registered',
-          description: `${created.name} added to ${created.branchName}`,
+          title: isBn ? 'নতুন স্টাফ নিবন্ধিত হয়েছে' : 'Staff Registered',
+          description: isBn
+            ? `${created.name} (${created.branchName}) যুক্ত হয়েছেন · ডিফল্ট পাসওয়ার্ড: ${effectiveNewPassword}`
+            : `${created.name} added to ${created.branchName} · Initial password: ${effectiveNewPassword}`,
         });
       }
       setIsAddStaffOpen(false);
@@ -1401,6 +1470,16 @@ export const UserManagementView: React.FC = () => {
                 <option value="suspended">Suspended</option>
                 <option value="inactive">Inactive</option>
               </select>
+
+              {/* Evaluation Assistant Filter */}
+              <select
+                value={evalAssistantFilter}
+                onChange={(e) => setEvalAssistantFilter(e.target.value as 'all' | 'only')}
+                className="text-xs border border-slate-200 rounded-lg px-3 py-2 bg-white text-slate-700 focus:outline-hidden focus:ring-2 focus:ring-emerald-500"
+              >
+                <option value="all">{isBn ? 'মূল্যায়ন: সকল স্টাফ' : 'Eval List: All Staff'}</option>
+                <option value="only">{isBn ? 'শুধু অ্যাসিস্ট্যান্ট তালিকা' : 'Eval Assistants Only'}</option>
+              </select>
             </div>
           </div>
 
@@ -1415,6 +1494,7 @@ export const UserManagementView: React.FC = () => {
                     <th className="py-3 px-4">Clinic Branch</th>
                     <th className="py-3 px-4">Contact Info</th>
                     <th className="py-3 px-4">Shift & Room</th>
+                    <th className="py-3 px-4 whitespace-nowrap">{isBn ? 'মূল্যায়ন তালিকা' : 'Eval Assistant'}</th>
                     <th className="py-3 px-4">Status</th>
                     <th className="py-3 px-4 text-right">Actions</th>
                   </tr>
@@ -1422,7 +1502,7 @@ export const UserManagementView: React.FC = () => {
                 <tbody className="divide-y divide-slate-100 text-slate-700">
                   {users.length === 0 ? (
                     <tr>
-                      <td colSpan={7} className="py-8 text-center text-slate-400">
+                      <td colSpan={8} className="py-8 text-center text-slate-400">
                         {isBn ? 'কোন কর্মী পাওয়া যায়নি' : 'No staff members match the selected criteria.'}
                       </td>
                     </tr>
@@ -1515,6 +1595,54 @@ export const UserManagementView: React.FC = () => {
                                 {u.roomNumber}
                               </p>
                             )}
+                          </td>
+
+                          {/* Assistant Evaluation 1-Click Switch */}
+                          <td className="py-3 px-4 whitespace-nowrap">
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-checked={Boolean(u.isEvaluationAssistant)}
+                              disabled={!allowUpdateStaff || togglingEvalAssistantId === u.id}
+                              onClick={() => handleToggleEvaluationAssistant(u)}
+                              title={
+                                u.isEvaluationAssistant
+                                  ? 'Included in Assistant Evaluation picker — click to remove'
+                                  : 'Click to include in Assistant Evaluation picker'
+                              }
+                              className={`inline-flex items-center gap-2 group ${
+                                allowUpdateStaff ? 'cursor-pointer' : 'opacity-60 cursor-not-allowed'
+                              }`}
+                            >
+                              <span
+                                className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
+                                  u.isEvaluationAssistant
+                                    ? 'bg-emerald-600 border-emerald-600'
+                                    : 'bg-slate-200 border-slate-300'
+                                }`}
+                              >
+                                <span
+                                  className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition-transform ${
+                                    u.isEvaluationAssistant ? 'translate-x-4' : 'translate-x-0.5'
+                                  }`}
+                                />
+                              </span>
+                              <span
+                                className={`text-[11px] font-semibold ${
+                                  u.isEvaluationAssistant ? 'text-emerald-700' : 'text-slate-400'
+                                }`}
+                              >
+                                {togglingEvalAssistantId === u.id
+                                  ? '...'
+                                  : u.isEvaluationAssistant
+                                  ? isBn
+                                    ? 'চালু'
+                                    : 'Yes'
+                                  : isBn
+                                  ? 'বন্ধ'
+                                  : 'Off'}
+                              </span>
+                            </button>
                           </td>
 
                           {/* Status */}
@@ -2917,7 +3045,7 @@ export const UserManagementView: React.FC = () => {
                 </div>
 
                 {/* Employee ID */}
-                <div className="sm:col-span-2">
+                <div className={editingUser ? 'sm:col-span-2' : ''}>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
                     {isBn ? 'এমপ্লয়ি আইডি (Employee ID) *' : 'Employee ID (Used for Staff Login) *'}
                   </label>
@@ -2930,6 +3058,34 @@ export const UserManagementView: React.FC = () => {
                     className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2 focus:ring-2 focus:ring-blue-500 font-mono uppercase tracking-wider"
                   />
                 </div>
+
+                {/* Default Initial Password (only when registering new staff) */}
+                {!editingUser && (
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      {isBn ? 'প্রাথমিক পাসওয়ার্ড (ডিফল্ট: 123456) *' : 'Initial Password (Default: 123456) *'}
+                    </label>
+                    <div className="relative">
+                      <input
+                        type={showStaffPassword ? 'text' : 'password'}
+                        required
+                        minLength={6}
+                        value={formData.password}
+                        onChange={(e) => setFormData({ ...formData, password: e.target.value })}
+                        placeholder="123456"
+                        className="w-full text-xs border border-slate-200 rounded-lg pl-3 pr-9 py-2 focus:ring-2 focus:ring-blue-500 font-mono"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowStaffPassword((p) => !p)}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 p-1 cursor-pointer"
+                        aria-label={showStaffPassword ? 'Hide password' : 'Show password'}
+                      >
+                        {showStaffPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {/* Email */}
                 <div>
@@ -3152,6 +3308,30 @@ export const UserManagementView: React.FC = () => {
                   />
                 </div>
               </div>
+
+              {/* Assistant Evaluation Picker Inclusion Toggle */}
+              <label className="flex items-start gap-3 p-3 rounded-xl border border-emerald-200/80 bg-emerald-50/40 cursor-pointer hover:bg-emerald-50/70 transition-colors">
+                <input
+                  type="checkbox"
+                  checked={Boolean(formData.isEvaluationAssistant)}
+                  onChange={(e) =>
+                    setFormData({ ...formData, isEvaluationAssistant: e.target.checked })
+                  }
+                  className="mt-0.5 rounded-sm text-emerald-600 focus:ring-emerald-500"
+                />
+                <div className="text-xs">
+                  <div className="font-semibold text-slate-800">
+                    {isBn
+                      ? 'ডাক্তারের অ্যাসিস্ট্যান্ট মূল্যায়ন তালিকায় রাখুন'
+                      : "Include in Doctor's Assistant Evaluation List"}
+                  </div>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    {isBn
+                      ? 'এটি চালু থাকলে ট্রিটমেন্টের পর ডাক্তার এই স্টাফকে অ্যাসিস্ট্যান্ট হিসেবে সিলেক্ট করে মূল্যায়ন নম্বর দিতে পারবেন।'
+                      : 'When enabled, doctors can select this staff member for post-treatment assistant evaluation.'}
+                  </p>
+                </div>
+              </label>
 
               {/* Footer */}
               <div className="flex items-center justify-end gap-3 pt-4 border-t border-slate-100">

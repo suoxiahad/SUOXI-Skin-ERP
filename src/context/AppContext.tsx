@@ -646,6 +646,34 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     syncBranchesSelection(branchList, currentUser?.branchId);
   };
 
+  const sessionTimeoutMinutesRef = useRef<number>(60);
+  const lastActivityAtRef = useRef<number>(Date.now());
+  const lastHeartbeatAtRef = useRef<number>(Date.now());
+  const isAutoLoggingOutRef = useRef<boolean>(false);
+
+  const touchUserActivity = (forceSyncStorage = false) => {
+    const now = Date.now();
+    if (!forceSyncStorage && now - lastActivityAtRef.current < 5_000) return;
+    lastActivityAtRef.current = now;
+    try {
+      window.localStorage.setItem('suoxi_last_activity_at', String(now));
+    } catch {
+      // ignore storage quota errors
+    }
+  };
+
+  const syncPolicyTimeout = async () => {
+    try {
+      const summary = await api.settings.getPolicySummary();
+      const mins = Number(summary?.sessionTimeoutMinutes || 60);
+      if (Number.isFinite(mins) && mins >= 5) {
+        sessionTimeoutMinutesRef.current = Math.min(24 * 60, Math.round(mins));
+      }
+    } catch {
+      // keep existing timeout default (60 mins)
+    }
+  };
+
   const loadAuthenticatedContext = async () => {
     const [mePayload, branchList] = await Promise.all([api.auth.meWithMeta(), api.branches.list()]);
     isAuthenticatedRef.current = true;
@@ -653,6 +681,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     setCurrentUser(mePayload.user);
     setAuthRequired(false);
     syncBranchesSelection(branchList, mePayload.user.branchId);
+    touchUserActivity(true);
+    void syncPolicyTimeout();
     return mePayload.user;
   };
 
@@ -762,6 +792,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         setActiveBranchId(user.branchId);
       }
     }
+    touchUserActivity(true);
+    void syncPolicyTimeout();
     if (!needsPwdReset) {
       navigate(resolveLandingPathForUser(user, postLoginPathRef.current), true);
     }
@@ -846,6 +878,93 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       document.removeEventListener('visibilitychange', syncPermissionsOnResume);
     };
   }, []);
+
+  // Real-time Inactivity Auto-Logout (honors Security Settings `sessionTimeoutMinutes`, default 60 mins)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+
+    const handleActivity = () => {
+      if (!isAuthenticatedRef.current) return;
+      touchUserActivity(false);
+    };
+
+    const handlePolicyUpdated = () => {
+      if (!isAuthenticatedRef.current) return;
+      void syncPolicyTimeout();
+    };
+
+    const handleStorage = (e: StorageEvent) => {
+      if (e.key === 'suoxi_last_activity_at' && e.newValue) {
+        const parsed = Number(e.newValue);
+        if (Number.isFinite(parsed) && parsed > lastActivityAtRef.current) {
+          lastActivityAtRef.current = parsed;
+        }
+      }
+    };
+
+    const activityEvents: Array<keyof WindowEventMap> = [
+      'mousemove',
+      'mousedown',
+      'keydown',
+      'touchstart',
+      'scroll',
+      'click',
+    ];
+    for (const ev of activityEvents) {
+      window.addEventListener(ev, handleActivity, { passive: true });
+    }
+    window.addEventListener('suoxi:policy-updated', handlePolicyUpdated);
+    window.addEventListener('storage', handleStorage);
+
+    const intervalId = window.setInterval(() => {
+      if (!isAuthenticatedRef.current || isAutoLoggingOutRef.current) return;
+
+      let latestActivity = lastActivityAtRef.current;
+      try {
+        const stored = Number(window.localStorage.getItem('suoxi_last_activity_at') || 0);
+        if (Number.isFinite(stored) && stored > latestActivity) {
+          latestActivity = stored;
+          lastActivityAtRef.current = stored;
+        }
+      } catch {
+        // ignore
+      }
+
+      const timeoutMins = Math.max(5, sessionTimeoutMinutesRef.current || 60);
+      const idleMs = Date.now() - latestActivity;
+
+      if (idleMs >= timeoutMins * 60_000) {
+        isAutoLoggingOutRef.current = true;
+        void logout().finally(() => {
+          isAutoLoggingOutRef.current = false;
+          addToast({
+            type: 'warning',
+            title: language === 'bn' ? 'নিষ্ক্রিয়তার কারণে লগআউট হয়েছে' : 'Logged Out Due to Inactivity',
+            description:
+              language === 'bn'
+                ? `${timeoutMins} মিনিট কোনো কাজ না করায় নিরাপত্তার জন্য আপনার সেশন লগআউট করা হয়েছে।`
+                : `Your session was automatically locked after ${timeoutMins} minutes of inactivity.`,
+          });
+        });
+        return;
+      }
+
+      // Keep server sliding session alive if user has been active recently (max once every 5 mins)
+      if (idleMs < 180_000 && Date.now() - lastHeartbeatAtRef.current >= 300_000) {
+        lastHeartbeatAtRef.current = Date.now();
+        void refreshCurrentUser(true);
+      }
+    }, 15_000);
+
+    return () => {
+      for (const ev of activityEvents) {
+        window.removeEventListener(ev, handleActivity);
+      }
+      window.removeEventListener('suoxi:policy-updated', handlePolicyUpdated);
+      window.removeEventListener('storage', handleStorage);
+      window.clearInterval(intervalId);
+    };
+  }, [language]);
 
   const addToast = (toast: Omit<ToastMessage, 'id'>) => {
     const id = `toast-${Date.now()}-${Math.random()}`;

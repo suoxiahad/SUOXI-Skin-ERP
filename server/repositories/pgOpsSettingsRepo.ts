@@ -358,7 +358,32 @@ export const pgOpsSettingsRepo = {
     actor: User,
     ipAddress: string
   ): Promise<ClinicSecuritySettings> {
-    const saved = await upsertSettingValue('security', DEFAULT_SECURITY_SETTINGS, patch, actor);
+    const cleanPatch: Partial<ClinicSecuritySettings> = { ...patch };
+    if (cleanPatch.maxDiscountPercentWithoutApproval !== undefined) {
+      cleanPatch.maxDiscountPercentWithoutApproval = Math.max(
+        0,
+        Math.min(100, Number(cleanPatch.maxDiscountPercentWithoutApproval) || 0)
+      );
+    }
+    if (cleanPatch.staffOwnMaxDiscountPercent !== undefined) {
+      cleanPatch.staffOwnMaxDiscountPercent = Math.max(
+        0,
+        Math.min(100, Number(cleanPatch.staffOwnMaxDiscountPercent) || 0)
+      );
+    }
+    if (cleanPatch.staffReferMaxDiscountPercent !== undefined) {
+      cleanPatch.staffReferMaxDiscountPercent = Math.max(
+        0,
+        Math.min(100, Number(cleanPatch.staffReferMaxDiscountPercent) || 0)
+      );
+    }
+    if (cleanPatch.sessionTimeoutMinutes !== undefined) {
+      cleanPatch.sessionTimeoutMinutes = Math.max(
+        5,
+        Math.min(24 * 60, Math.round(Number(cleanPatch.sessionTimeoutMinutes) || 60))
+      );
+    }
+    const saved = await upsertSettingValue('security', DEFAULT_SECURITY_SETTINGS, cleanPatch, actor);
     await pgLogAuditEvent(
       actor,
       'SECURITY_SETTINGS_UPDATED',

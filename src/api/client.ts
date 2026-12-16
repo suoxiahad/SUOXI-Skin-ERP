@@ -628,6 +628,13 @@ export const api = {
         sebum: string;
       };
       recommendedProcedures: string[];
+      recommendedProcedureItems?: Array<{
+        treatmentId?: string;
+        name: string;
+        category?: string;
+        unitPriceBDT?: number;
+        sessions: number;
+      }>;
       nextSessionDate?: string;
       nextSessionNotes?: string;
     }): Promise<Consultation> => {
@@ -656,6 +663,13 @@ export const api = {
       operationHistory?: string;
       investigations?: string;
       recommendedProcedures?: string[];
+      recommendedProcedureItems?: Array<{
+        treatmentId?: string;
+        name: string;
+        category?: string;
+        unitPriceBDT?: number;
+        sessions: number;
+      }>;
       adviceList?: string[];
       planNotes?: string;
       skinAnalysis?: {
@@ -1811,12 +1825,21 @@ export const api = {
     },
   },
   users: {
-    list: async (params?: { branchId?: string; role?: string; status?: string; search?: string }): Promise<User[]> => {
+    list: async (params?: {
+      branchId?: string;
+      role?: string;
+      status?: string;
+      search?: string;
+      evaluationAssistant?: boolean;
+    }): Promise<User[]> => {
       const searchParams = new URLSearchParams();
       if (params?.branchId) searchParams.set('branchId', params.branchId);
       if (params?.role) searchParams.set('role', params.role);
       if (params?.status) searchParams.set('status', params.status);
       if (params?.search) searchParams.set('search', params.search);
+      if (params?.evaluationAssistant !== undefined) {
+        searchParams.set('evaluationAssistant', params.evaluationAssistant ? 'true' : 'false');
+      }
       const query = searchParams.toString() ? `?${searchParams.toString()}` : '';
       const res = await request<User[]>(`/api/v1/users${query}`);
       return res.data;
@@ -1825,7 +1848,7 @@ export const api = {
       const res = await request<User>(`/api/v1/users/${id}`);
       return res.data;
     },
-    create: async (data: Partial<User>): Promise<User> => {
+    create: async (data: Partial<User> & { password?: string }): Promise<User> => {
       const res = await request<User>('/api/v1/users', {
         method: 'POST',
         body: JSON.stringify(data),

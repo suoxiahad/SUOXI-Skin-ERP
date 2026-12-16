@@ -18,6 +18,7 @@ import {
   changeOwnPassword,
   isDemoRoleSwitcherAllowed,
   isProductionAuthEnabled,
+  issueDailyTwoFactorCookie,
   loginWithPassword,
   logoutSession,
   resolveSessionFromRequest,
@@ -64,7 +65,8 @@ export interface PreviewAuthAdapter {
     identifier: string,
     password: string,
     ipAddress?: string,
-    deviceInfo?: string
+    deviceInfo?: string,
+    req?: Request
   ) => PreviewAuthResult | Promise<PreviewAuthResult>;
   verifyTwoFactor?: (
     challengeId: string,
@@ -347,7 +349,13 @@ export function createPhase4PlatformRouter(deps: Phase4RouterDeps): express.Rout
       if (isPreviewAuthAllowed() && deps.previewAuth) {
         const ipAddress = extractClientIp(req.headers, req.ip || '127.0.0.1');
         const deviceInfo = String(req.headers['user-agent'] || 'Web Browser').slice(0, 180);
-        const result = await deps.previewAuth.authenticate(loginIdentifier, parsed.data.password, ipAddress, deviceInfo);
+        const result = await deps.previewAuth.authenticate(
+          loginIdentifier,
+          parsed.data.password,
+          ipAddress,
+          deviceInfo,
+          req
+        );
         if ('errorCode' in result) {
           return sendPgError(res, result.statusCode, result.errorCode, result.message);
         }
@@ -453,6 +461,7 @@ export function createPhase4PlatformRouter(deps: Phase4RouterDeps): express.Rout
           'Set-Cookie',
           `${PREVIEW_SESSION_COOKIE_NAME}=${encodeURIComponent(verified.sessionId)}; ${buildPreviewCookieAttributes(req, ttlSeconds)}`
         );
+        issueDailyTwoFactorCookie(req, res, verified.user.id, { previewIframeCompatible: true });
         const hydratedUser = await attachEffectivePermissions(verified.user);
         return sendPgSuccess(res, {
           user: hydratedUser,

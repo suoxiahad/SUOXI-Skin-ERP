@@ -26,6 +26,24 @@ import {
   toNumber,
 } from './pgHelpers.ts';
 
+let evaluationFlagColEnsured = false;
+
+async function ensureUsersEvaluationFlagColumn(): Promise<void> {
+  if (evaluationFlagColEnsured) return;
+  const colCheck = await pgQuery(
+    `SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'users' AND column_name = 'is_evaluation_assistant' LIMIT 1`
+  );
+  if (colCheck.rows.length === 0) {
+    await pgQuery(
+      `ALTER TABLE users ADD COLUMN IF NOT EXISTS is_evaluation_assistant BOOLEAN NOT NULL DEFAULT FALSE`
+    );
+    await pgQuery(
+      `UPDATE users SET is_evaluation_assistant = TRUE WHERE role = 'therapist' AND is_evaluation_assistant = FALSE`
+    );
+  }
+  evaluationFlagColEnsured = true;
+}
+
 function mapBranchRow(row: Record<string, unknown>): Branch {
   return {
     id: String(row.id),
@@ -77,6 +95,7 @@ function mapUserRow(row: Record<string, unknown>): User {
     createdAt: toIsoString(row.created_at),
     permissions: Array.isArray(row.permissions) ? (row.permissions as string[]) : undefined,
     designation: row.designation ? String(row.designation) : undefined,
+    isEvaluationAssistant: Boolean(row.is_evaluation_assistant),
   };
 }
 
@@ -346,7 +365,9 @@ export const pgOrgRepo = {
     role?: string;
     status?: string;
     search?: string;
+    evaluationAssistant?: boolean;
   }): Promise<User[]> {
+    await ensureUsersEvaluationFlagColumn();
     const conditions: string[] = [];
     const params: unknown[] = [];
 
@@ -362,6 +383,11 @@ export const pgOrgRepo = {
       params.push(filters.status);
       conditions.push(`status = $${params.length}`);
     }
+    if (filters.evaluationAssistant === true) {
+      conditions.push(`is_evaluation_assistant = TRUE`);
+    } else if (filters.evaluationAssistant === false) {
+      conditions.push(`is_evaluation_assistant = FALSE`);
+    }
     if (filters.search && filters.search.trim()) {
       params.push(`%${filters.search.trim().toLowerCase()}%`);
       const p = `$${params.length}`;
@@ -376,6 +402,7 @@ export const pgOrgRepo = {
   },
 
   async getUserById(id: string): Promise<User | null> {
+    await ensureUsersEvaluationFlagColumn();
     const res = await pgQuery('SELECT * FROM users WHERE id = $1', [id]);
     return res.rows[0] ? mapUserRow(res.rows[0]) : null;
   },
@@ -386,11 +413,22 @@ export const pgOrgRepo = {
     ipAddress: string
   ): Promise<User> {
     await ensureUsersPasswordChangedAtColumn();
+    await ensureUsersEvaluationFlagColumn();
     return withPgTransaction(async (client) => {
       const branch = await pgRequireBranch(input.branchId || actor.branchId, client);
 
       const id = `usr-${Date.now().toString().slice(-6)}-${crypto.randomBytes(2).toString('hex')}`;
-      const rawPassword = input.password || `Suoxi@${crypto.randomInt(1000, 9999)}`;
+      const providedPassword = typeof input.password === 'string' ? input.password.trim() : '';
+      const rawPassword = providedPassword || '123456';
+      if (rawPassword.length < 6 || rawPassword.length > 128) {
+        const err = new Error('Password must be between 6 and 128 characters') as Error & {
+          statusCode?: number;
+          code?: string;
+        };
+        err.statusCode = 400;
+        err.code = 'BAD_REQUEST';
+        throw err;
+      }
       const passwordHash = await argon2.hash(rawPassword);
 
       const employeeId = input.employeeId ? input.employeeId.trim().toUpperCase() : '';
@@ -420,13 +458,13 @@ export const pgOrgRepo = {
         INSERT INTO users (
           id, employee_id, name, name_bn, email, password_hash, must_change_password, password_changed_at, role, phone,
           branch_id, branch_name, specialization, bmdc_reg_no, consultation_fee_bdt,
-          follow_up_fee_bdt, room_number, certifications, shift, status, designation,
+          follow_up_fee_bdt, room_number, certifications, shift, status, designation, is_evaluation_assistant,
           created_at, updated_at
         )
         VALUES (
           $1, $2, $3, $4, $5, $6, $7, NOW(), $8, $9,
           $10, $11, $12, $13, $14,
-          $15, $16, $17::jsonb, $18, 'active', $19,
+          $15, $16, $17::jsonb, $18, 'active', $19, $20,
           NOW(), NOW()
         )
         RETURNING *
@@ -438,7 +476,7 @@ export const pgOrgRepo = {
           input.nameBn || null,
           input.email.trim().toLowerCase(),
           passwordHash,
-          !input.password,
+          false,
           input.role,
           input.phone,
           branch.id,
@@ -461,6 +499,7 @@ export const pgOrgRepo = {
           JSON.stringify(Array.isArray(input.certifications) ? input.certifications : []),
           input.shift || 'full_day',
           input.designation || null,
+          Boolean(input.isEvaluationAssistant),
         ]
       );
 
@@ -501,6 +540,7 @@ export const pgOrgRepo = {
     actor: User,
     ipAddress: string
   ): Promise<User | null> {
+    await ensureUsersEvaluationFlagColumn();
     return withPgTransaction(async (client) => {
       const existingRes = await client.query('SELECT * FROM users WHERE id = $1 FOR UPDATE', [id]);
       if (existingRes.rows.length === 0) return null;
@@ -538,6 +578,11 @@ export const pgOrgRepo = {
       }
 
       const nextRole = patch.role ?? cur.role;
+      const nextIsEvaluationAssistant =
+        patch.isEvaluationAssistant !== undefined
+          ? Boolean(patch.isEvaluationAssistant)
+          : Boolean(cur.isEvaluationAssistant);
+
       const res = await client.query(
         `
         UPDATE users SET
@@ -558,6 +603,7 @@ export const pgOrgRepo = {
           shift = $16,
           status = $17,
           designation = $18,
+          is_evaluation_assistant = $19,
           updated_at = NOW()
         WHERE id = $1
         RETURNING *
@@ -597,6 +643,7 @@ export const pgOrgRepo = {
           patch.shift ?? cur.shift ?? 'full_day',
           patch.status ?? cur.status ?? 'active',
           patch.designation !== undefined ? patch.designation || null : cur.designation || null,
+          nextIsEvaluationAssistant,
         ]
       );
 

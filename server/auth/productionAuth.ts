@@ -17,7 +17,7 @@ import argon2 from 'argon2';
 import type { Request, Response } from 'express';
 import type { User, UserRole } from '../../src/types/index.ts';
 import { getRedisClient } from '../cache/redisClient.ts';
-import { isHostedFallbackWithoutDb } from '../config/securityConfig.ts';
+import { getEncryptionMasterKey, isHostedFallbackWithoutDb } from '../config/securityConfig.ts';
 import { isPostgresConfigured, pgQuery } from '../db/pgPool.ts';
 import { extractClientIp, pgLogAuditEvent, pgLogSecurityEvent } from '../repositories/pgHelpers.ts';
 import {
@@ -217,6 +217,109 @@ export function getSessionIdFromRequest(req: Request): string | null {
   return null;
 }
 
+export const DAILY_2FA_COOKIE_NAME = 'suoxi_2fa_daily';
+
+export function getDhakaDateKey(): string {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dhaka' }).format(new Date());
+}
+
+function getDailyTwoFactorCookieSecret(): Buffer {
+  const raw = (process.env.SESSION_SECRET || process.env.JWT_SECRET || '').trim();
+  if (raw.length >= 16) {
+    return crypto.createHash('sha256').update(`suoxi-daily-2fa:${raw}`).digest();
+  }
+  return crypto
+    .createHash('sha256')
+    .update(Buffer.concat([Buffer.from('suoxi-daily-2fa:', 'utf8'), getEncryptionMasterKey()]))
+    .digest();
+}
+
+function signDailyTwoFactorPayload(payloadB64: string): string {
+  return crypto.createHmac('sha256', getDailyTwoFactorCookieSecret()).update(payloadB64, 'utf8').digest('hex');
+}
+
+function parseDailyTwoFactorEntries(req: Request): Record<string, string> {
+  try {
+    const cookies = parseCookieHeader(req.headers.cookie);
+    const rawCookie = cookies[DAILY_2FA_COOKIE_NAME];
+    if (!rawCookie) return {};
+    const dotIdx = rawCookie.indexOf('.');
+    if (dotIdx <= 0) return {};
+    const payloadB64 = rawCookie.slice(0, dotIdx);
+    const sigHex = rawCookie.slice(dotIdx + 1);
+    if (!/^[a-f0-9]{64}$/i.test(sigHex)) return {};
+    const expectedHex = signDailyTwoFactorPayload(payloadB64);
+    const sigBuf = Buffer.from(sigHex, 'hex');
+    const expBuf = Buffer.from(expectedHex, 'hex');
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      return {};
+    }
+    const decoded = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+      u?: Record<string, string>;
+    };
+    const entries = decoded?.u;
+    if (!entries || typeof entries !== 'object' || Array.isArray(entries)) return {};
+    const today = getDhakaDateKey();
+    const cleaned: Record<string, string> = {};
+    for (const [uid, dateVal] of Object.entries(entries)) {
+      if (typeof uid === 'string' && dateVal === today) {
+        cleaned[uid] = dateVal;
+      }
+    }
+    return cleaned;
+  } catch {
+    return {};
+  }
+}
+
+export function hasValidDailyTwoFactorCookie(req: Request | undefined, userId: string): boolean {
+  if (!req || !userId) return false;
+  const today = getDhakaDateKey();
+  const entries = parseDailyTwoFactorEntries(req);
+  return entries[userId] === today;
+}
+
+export function issueDailyTwoFactorCookie(
+  req: Request,
+  res: Response,
+  userId: string,
+  options?: { previewIframeCompatible?: boolean }
+): void {
+  if (!userId) return;
+  const today = getDhakaDateKey();
+  const existing = parseDailyTwoFactorEntries(req);
+  existing[userId] = today;
+  const limited = Object.fromEntries(Object.entries(existing).slice(-12));
+  const payloadB64 = Buffer.from(JSON.stringify({ u: limited }), 'utf8').toString('base64url');
+  const sigHex = signDailyTwoFactorPayload(payloadB64);
+  const value = `${payloadB64}.${sigHex}`;
+
+  const isHttps =
+    req.secure ||
+    req.headers['x-forwarded-proto'] === 'https' ||
+    process.env.COOKIE_SECURE === 'true';
+
+  if (options?.previewIframeCompatible && isHttps) {
+    res.append(
+      'Set-Cookie',
+      `${DAILY_2FA_COOKIE_NAME}=${encodeURIComponent(value)}; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=86400`
+    );
+    return;
+  }
+
+  const parts = [
+    `${DAILY_2FA_COOKIE_NAME}=${encodeURIComponent(value)}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    'Max-Age=86400',
+  ];
+  if (process.env.NODE_ENV === 'production' && isHttps) {
+    parts.push('Secure');
+  }
+  res.append('Set-Cookie', parts.join('; '));
+}
+
 export function setSessionCookie(res: Response, sessionId: string, ttlSeconds: number, req: Request): void {
   const isSecure =
     process.env.NODE_ENV === 'production' &&
@@ -232,7 +335,7 @@ export function setSessionCookie(res: Response, sessionId: string, ttlSeconds: n
   if (isSecure) {
     parts.push('Secure');
   }
-  res.setHeader('Set-Cookie', parts.join('; '));
+  res.append('Set-Cookie', parts.join('; '));
 }
 
 export function clearSessionCookie(res: Response): void {
@@ -432,8 +535,9 @@ export async function loginWithPassword(params: {
   const changedAtMs = changedAtRaw ? new Date(String(changedAtRaw)).getTime() : Date.now();
   const isExpired = pwdDays > 0 && Number.isFinite(changedAtMs) && Date.now() - changedAtMs > pwdDays * 86_400_000;
   const mustChangePassword = Boolean(row.must_change_password) || isExpired;
+  const alreadyVerifiedToday = hasValidDailyTwoFactorCookie(params.req, user.id);
 
-  if (securityPolicy.twoFactorEnforced) {
+  if (securityPolicy.twoFactorEnforced && !alreadyVerifiedToday) {
     const phoneCheck = normalizeBdSmsPhone(user.phone || '');
     if (!phoneCheck.valid) {
       await pgLogSecurityEvent(
@@ -663,7 +767,7 @@ export async function verifyTwoFactorLogin(params: {
   }
 
   const user = mapPgUserToSessionUser(userRes.rows[0] as Record<string, unknown>);
-  return establishAuthenticatedSession({
+  const session = await establishAuthenticatedSession({
     user,
     mustChangePassword: challenge.mustChangePassword,
     ipAddress: challenge.ipAddress,
@@ -671,6 +775,8 @@ export async function verifyTwoFactorLogin(params: {
     req: params.req,
     res: params.res,
   });
+  issueDailyTwoFactorCookie(params.req, params.res, user.id);
+  return session;
 }
 
 export async function resolveSessionFromRequest(req: Request): Promise<AuthenticatedSession | null> {
@@ -684,7 +790,24 @@ export async function resolveSessionFromRequest(req: Request): Promise<Authentic
       const raw = await redis.get(`${REDIS_SESSION_PREFIX}${sessionId}`);
       if (raw) {
         const parsed = JSON.parse(raw) as AuthenticatedSession;
-        if (new Date(parsed.expiresAt).getTime() > Date.now()) {
+        const expiresAtMs = new Date(parsed.expiresAt).getTime();
+        if (expiresAtMs > Date.now()) {
+          const ttlSeconds = await getSessionTimeoutSeconds();
+          const targetExpiresMs = Date.now() + ttlSeconds * 1000;
+          if (targetExpiresMs - expiresAtMs >= 60_000) {
+            const nextExpiresAt = new Date(targetExpiresMs).toISOString();
+            const refreshed: AuthenticatedSession = { ...parsed, expiresAt: nextExpiresAt };
+            redis
+              .set(`${REDIS_SESSION_PREFIX}${sessionId}`, JSON.stringify(refreshed), 'EX', ttlSeconds)
+              .catch(() => {});
+            if (isPostgresConfigured()) {
+              pgQuery(
+                'UPDATE active_sessions SET expires_at = $2::timestamptz, last_active_time = NOW() WHERE id = $1 AND revoked_at IS NULL',
+                [sessionId, nextExpiresAt]
+              ).catch(() => {});
+            }
+            return refreshed;
+          }
           return parsed;
         }
         await redis.del(`${REDIS_SESSION_PREFIX}${sessionId}`);
@@ -719,11 +842,15 @@ export async function resolveSessionFromRequest(req: Request): Promise<Authentic
 
   const row = res.rows[0] as Record<string, unknown>;
   const user = mapPgUserToSessionUser(row);
-  const expiresAt = row.expires_at
-    ? new Date(String(row.expires_at)).toISOString()
-    : new Date(Date.now() + 3600 * 1000).toISOString();
-
   const securityPolicy = await getSecurityPolicySnapshot();
+  const ttlSeconds = Math.max(60, securityPolicy.sessionTimeoutMinutes * 60);
+  const currentExpMs = row.expires_at
+    ? new Date(String(row.expires_at)).getTime()
+    : Date.now() + ttlSeconds * 1000;
+  const targetExpMs = Date.now() + ttlSeconds * 1000;
+  const shouldSlide = targetExpMs - currentExpMs >= 60_000;
+  const expiresAt = new Date(shouldSlide ? targetExpMs : currentExpMs).toISOString();
+
   const pwdDays = Number(securityPolicy.passwordExpiryDays || 0);
   const changedAtRaw = row.password_changed_at || row.created_at;
   const changedAtMs = changedAtRaw ? new Date(String(changedAtRaw)).getTime() : Date.now();
@@ -736,12 +863,19 @@ export async function resolveSessionFromRequest(req: Request): Promise<Authentic
     expiresAt,
   };
 
-  // Re-warm Redis cache & touch last_active_time
+  // Re-warm Redis cache & touch last_active_time / sliding expiration
   const remainingSec = Math.max(60, Math.floor((new Date(expiresAt).getTime() - Date.now()) / 1000));
   if (redis) {
     redis.set(`${REDIS_SESSION_PREFIX}${sessionId}`, JSON.stringify(payload), 'EX', remainingSec).catch(() => {});
   }
-  pgQuery('UPDATE active_sessions SET last_active_time = NOW() WHERE id = $1', [sessionId]).catch(() => {});
+  if (shouldSlide) {
+    pgQuery(
+      'UPDATE active_sessions SET expires_at = $2::timestamptz, last_active_time = NOW() WHERE id = $1',
+      [sessionId, expiresAt]
+    ).catch(() => {});
+  } else {
+    pgQuery('UPDATE active_sessions SET last_active_time = NOW() WHERE id = $1', [sessionId]).catch(() => {});
+  }
 
   return payload;
 }

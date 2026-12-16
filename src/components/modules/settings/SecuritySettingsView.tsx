@@ -244,6 +244,9 @@ export const SecuritySettingsView: React.FC = () => {
     try {
       const updated = await api.settings.updateSecurity(security);
       setSecurity(updated);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new Event('suoxi:policy-updated'));
+      }
       addToast({
         type: 'success',
         title: isBn ? 'সিকিউরিটি পলিসি সংরক্ষিত' : 'Security Policies Saved',
@@ -1113,13 +1116,16 @@ export const SecuritySettingsView: React.FC = () => {
                 <input
                   type="number"
                   min={0}
-                  max={20}
+                  max={100}
                   value={security.maxDiscountPercentWithoutApproval}
-                  onChange={(e) => setSecurity({ ...security, maxDiscountPercentWithoutApproval: Number(e.target.value) })}
+                  onChange={(e) => {
+                    const nextVal = Math.max(0, Math.min(100, Number(e.target.value) || 0));
+                    setSecurity({ ...security, maxDiscountPercentWithoutApproval: nextVal });
+                  }}
                   className="w-full border border-slate-200 rounded-lg px-2.5 py-1.5 bg-white font-mono"
                 />
                 <p className="text-[11px] text-slate-500">
-                  Discounts exceeding this threshold require Manager OTP clearance.
+                  Discounts exceeding this threshold require Manager OTP clearance (0–100%).
                 </p>
               </div>
 

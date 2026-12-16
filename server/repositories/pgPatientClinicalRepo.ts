@@ -31,6 +31,23 @@ import { pgOpsSettingsRepo } from './pgOpsSettingsRepo.ts';
 import { pgEnqueueNotification } from './pgNotificationsReportsRepo.ts';
 import { timeToMinutes, validateSchedulingPolicy } from '../utils/policyHelpers.ts';
 
+let procedureItemsColsEnsured = false;
+
+async function ensureProcedureItemsColumns(): Promise<void> {
+  if (procedureItemsColsEnsured) return;
+  try {
+    await pgQuery(
+      `ALTER TABLE consultations ADD COLUMN IF NOT EXISTS recommended_procedure_items JSONB DEFAULT '[]'::jsonb`
+    );
+    await pgQuery(
+      `ALTER TABLE prescriptions ADD COLUMN IF NOT EXISTS recommended_procedure_items JSONB DEFAULT '[]'::jsonb`
+    );
+    procedureItemsColsEnsured = true;
+  } catch (err) {
+    console.warn('[SUOXI PG] ensureProcedureItemsColumns notice:', err instanceof Error ? err.message : err);
+  }
+}
+
 export function mapPatientRow(row: Record<string, unknown>): Patient {
   return {
     id: String(row.id),
@@ -125,6 +142,9 @@ function mapConsultationRow(row: Record<string, unknown>): Consultation {
     recommendedProcedures: Array.isArray(row.recommended_procedures)
       ? (row.recommended_procedures as string[])
       : [],
+    recommendedProcedureItems: Array.isArray(row.recommended_procedure_items)
+      ? (row.recommended_procedure_items as Consultation['recommendedProcedureItems'])
+      : undefined,
     nextSessionDate: row.next_session_date ? toDateOnly(row.next_session_date) : undefined,
     nextSessionNotes: row.next_session_notes ? String(row.next_session_notes) : undefined,
     prescriptionId: row.prescription_id ? String(row.prescription_id) : undefined,
@@ -155,6 +175,9 @@ function mapPrescriptionRow(row: Record<string, unknown>): Prescription {
     skinAnalysis: (row.skin_analysis as Prescription['skinAnalysis']) || undefined,
     recommendedProcedures: Array.isArray(row.recommended_procedures)
       ? (row.recommended_procedures as string[])
+      : undefined,
+    recommendedProcedureItems: Array.isArray(row.recommended_procedure_items)
+      ? (row.recommended_procedure_items as Prescription['recommendedProcedureItems'])
       : undefined,
     adviceList: Array.isArray(row.advice_list) ? (row.advice_list as string[]) : undefined,
     planNotes: row.plan_notes ? String(row.plan_notes) : undefined,
@@ -973,12 +996,14 @@ export const pgPatientClinicalRepo = {
       clinicalDiagnosis: string;
       skinAnalysis?: Consultation['skinAnalysis'];
       recommendedProcedures: string[];
+      recommendedProcedureItems?: Consultation['recommendedProcedureItems'];
       nextSessionDate?: string;
       nextSessionNotes?: string;
     },
     actor: User,
     ipAddress: string
   ): Promise<Consultation> {
+    await ensureProcedureItemsColumns();
     return withPgTransaction(async (client) => {
       const pt = await this.findPatientByIdentifier(data.patientId, client);
       if (!pt) {
@@ -994,14 +1019,14 @@ export const pgPatientClinicalRepo = {
           id, patient_id, patient_name, doctor_id, doctor_name, appointment_id,
           visit_type, previous_prescription_id,
           consultation_date, chief_complaints, examination_notes, clinical_diagnosis,
-          skin_analysis, recommended_procedures, next_session_date, next_session_notes,
+          skin_analysis, recommended_procedures, recommended_procedure_items, next_session_date, next_session_notes,
           created_at
         )
         VALUES (
           $1, $2, $3, $4, $5, $6,
           $7, $8,
           NOW(), $9, $10, $11,
-          $12::jsonb, $13::jsonb, $14, $15,
+          $12::jsonb, $13::jsonb, $14::jsonb, $15, $16,
           NOW()
         )
         RETURNING *
@@ -1020,6 +1045,7 @@ export const pgPatientClinicalRepo = {
           data.clinicalDiagnosis,
           data.skinAnalysis ? JSON.stringify(data.skinAnalysis) : null,
           JSON.stringify(data.recommendedProcedures || []),
+          JSON.stringify(data.recommendedProcedureItems || []),
           data.nextSessionDate || null,
           data.nextSessionNotes || null,
         ]
@@ -1067,6 +1093,7 @@ export const pgPatientClinicalRepo = {
   },
 
   async listPrescriptions(patientId?: string): Promise<Prescription[]> {
+    await ensureProcedureItemsColumns();
     const res = patientId
       ? await pgQuery('SELECT * FROM prescriptions WHERE patient_id = $1 ORDER BY created_at DESC', [
           patientId,
@@ -1087,6 +1114,7 @@ export const pgPatientClinicalRepo = {
       operationHistory?: string;
       investigations?: string;
       recommendedProcedures?: string[];
+      recommendedProcedureItems?: Prescription['recommendedProcedureItems'];
       adviceList?: string[];
       planNotes?: string;
       skinAnalysis?: Prescription['skinAnalysis'];
@@ -1101,6 +1129,7 @@ export const pgPatientClinicalRepo = {
     actor: User,
     ipAddress: string
   ): Promise<Prescription> {
+    await ensureProcedureItemsColumns();
     return withPgTransaction(async (client) => {
       const pt = await this.findPatientByIdentifier(data.patientId, client);
       if (!pt) {
@@ -1138,7 +1167,7 @@ export const pgPatientClinicalRepo = {
           doctor_credentials, consultation_id, visit_type, previous_prescription_id,
           chief_complaints, past_history,
           operation_history, investigations, diagnosis, skin_analysis,
-          recommended_procedures, advice_list, plan_notes, medicines,
+          recommended_procedures, recommended_procedure_items, advice_list, plan_notes, medicines,
           lifestyle_guidance, next_session_date, version, is_finalized, language, created_at
         )
         VALUES (
@@ -1147,8 +1176,8 @@ export const pgPatientClinicalRepo = {
           $12, $13, $14, $15,
           $16, $17,
           $18, $19, $20, $21::jsonb,
-          $22::jsonb, $23::jsonb, $24, $25::jsonb,
-          $26::jsonb, $27, 1, TRUE, $28, NOW()
+          $22::jsonb, $23::jsonb, $24::jsonb, $25, $26::jsonb,
+          $27::jsonb, $28, 1, TRUE, $29, NOW()
         )
         RETURNING *
         `,
@@ -1175,6 +1204,7 @@ export const pgPatientClinicalRepo = {
           data.diagnosis,
           data.skinAnalysis ? JSON.stringify(data.skinAnalysis) : null,
           JSON.stringify(data.recommendedProcedures || []),
+          JSON.stringify(data.recommendedProcedureItems || []),
           JSON.stringify(data.adviceList || []),
           data.planNotes || null,
           JSON.stringify(medicines),

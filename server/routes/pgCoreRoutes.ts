@@ -443,12 +443,23 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
           'consultations:read',
           'consultations:create',
           'call_center:read',
+          'evaluations:read',
+          'evaluations:create',
+          'evaluations:manage',
         ]));
       if (!canLookupStaffDropdown) {
         return sendPgError(res, 403, 'FORBIDDEN', 'Missing permission to list staff directory');
       }
-      const { branchId, role, status, search } = req.query as Record<string, string>;
-      const list = await pgOrgRepo.listUsers({ branchId, role, status, search });
+      const { branchId, role, status, search, evaluationAssistant } = req.query as Record<string, string>;
+      const evalAssistantFilter =
+        evaluationAssistant === 'true' ? true : evaluationAssistant === 'false' ? false : undefined;
+      const list = await pgOrgRepo.listUsers({
+        branchId,
+        role,
+        status,
+        search,
+        evaluationAssistant: evalAssistantFilter,
+      });
       const payload = canViewFullUsers
         ? list
         : list.map((u) => ({
@@ -493,7 +504,20 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
       if (!employeeId || !body.name || !body.email || !body.role || !body.phone) {
         return sendPgError(res, 400, 'BAD_REQUEST', 'Employee ID, name, email, role, and phone are required');
       }
-      const created = await pgOrgRepo.createUser({ ...body, employeeId }, deps.getCurrentUser(), extractClientIp(req.headers));
+      const rawPassword = typeof body.password === 'string' ? body.password.trim() : '';
+      if (rawPassword.length > 0 && (rawPassword.length < 6 || rawPassword.length > 128)) {
+        return sendPgError(res, 400, 'BAD_REQUEST', 'Password must be between 6 and 128 characters');
+      }
+      const created = await pgOrgRepo.createUser(
+        {
+          ...body,
+          employeeId,
+          password: rawPassword || '123456',
+          isEvaluationAssistant: Boolean(body.isEvaluationAssistant),
+        },
+        deps.getCurrentUser(),
+        extractClientIp(req.headers)
+      );
       return sendPgSuccess(res, created, {}, 201);
     } catch (err) {
       return handlePgRouteError(res, err, 'Failed to create user');
@@ -502,9 +526,32 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
 
   router.put('/api/v1/users/:id', usersUpdateGuard, async (req, res) => {
     try {
+      const body = req.body || {};
+      const patch: Record<string, unknown> = {};
+      if (body.employeeId !== undefined) patch.employeeId = String(body.employeeId);
+      if (body.name !== undefined) patch.name = String(body.name);
+      if (body.nameBn !== undefined) patch.nameBn = body.nameBn ? String(body.nameBn) : undefined;
+      if (body.email !== undefined) patch.email = String(body.email);
+      if (body.role !== undefined) patch.role = body.role;
+      if (body.phone !== undefined) patch.phone = String(body.phone);
+      if (body.branchId !== undefined) patch.branchId = String(body.branchId);
+      if (body.designation !== undefined) patch.designation = body.designation ? String(body.designation) : undefined;
+      if (body.specialization !== undefined)
+        patch.specialization = body.specialization ? String(body.specialization) : undefined;
+      if (body.bmdcRegNo !== undefined) patch.bmdcRegNo = body.bmdcRegNo ? String(body.bmdcRegNo) : undefined;
+      if (body.consultationFeeBDT !== undefined) patch.consultationFeeBDT = body.consultationFeeBDT;
+      if (body.followUpFeeBDT !== undefined) patch.followUpFeeBDT = body.followUpFeeBDT;
+      if (body.roomNumber !== undefined) patch.roomNumber = body.roomNumber ? String(body.roomNumber) : undefined;
+      if (body.certifications !== undefined && Array.isArray(body.certifications))
+        patch.certifications = body.certifications;
+      if (body.shift !== undefined) patch.shift = body.shift;
+      if (body.status !== undefined) patch.status = body.status;
+      if (body.isEvaluationAssistant !== undefined)
+        patch.isEvaluationAssistant = Boolean(body.isEvaluationAssistant);
+
       const updated = await pgOrgRepo.updateUser(
         String(req.params.id),
-        req.body || {},
+        patch,
         deps.getCurrentUser(),
         extractClientIp(req.headers)
       );
@@ -1044,6 +1091,17 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
           })
           .optional(),
         recommendedProcedures: z.array(z.string()).default([]),
+        recommendedProcedureItems: z
+          .array(
+            z.object({
+              treatmentId: z.string().optional(),
+              name: z.string().min(1),
+              category: z.string().optional(),
+              unitPriceBDT: z.number().min(0).optional(),
+              sessions: z.number().int().min(1).max(99).default(1),
+            })
+          )
+          .optional(),
         nextSessionDate: z.string().optional(),
         nextSessionNotes: z.string().optional(),
       });
@@ -1094,6 +1152,17 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
         operationHistory: z.string().optional(),
         investigations: z.string().optional(),
         recommendedProcedures: z.array(z.string()).optional(),
+        recommendedProcedureItems: z
+          .array(
+            z.object({
+              treatmentId: z.string().optional(),
+              name: z.string().min(1),
+              category: z.string().optional(),
+              unitPriceBDT: z.number().min(0).optional(),
+              sessions: z.number().int().min(1).max(99).default(1),
+            })
+          )
+          .optional(),
         adviceList: z.array(z.string()).optional(),
         planNotes: z.string().optional(),
         skinAnalysis: z

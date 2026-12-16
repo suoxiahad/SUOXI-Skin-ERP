@@ -44,7 +44,18 @@ export const TomorrowsCallList: React.FC = () => {
   const [tasks, setTasks] = useState<CallCenterTask[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
-  const [activeTab, setActiveTab] = useState<'all' | 'pending' | 'scheduled_followups' | 'connected' | 'callback' | 'confirmed' | 'rescheduled'>('all');
+  const [activeTab, setActiveTab] = useState<
+    | 'all'
+    | 'upcoming_24h'
+    | 'tomorrow_appointment'
+    | 'absent_patient'
+    | 'pending'
+    | 'scheduled_followups'
+    | 'connected'
+    | 'callback'
+    | 'confirmed'
+    | 'rescheduled'
+  >('all');
   const [activeTaskModal, setActiveTaskModal] = useState<CallCenterTask | null>(null);
 
   // Modal Form States (HubSpot / Zoho CRM Style)
@@ -391,6 +402,54 @@ export const TomorrowsCallList: React.FC = () => {
     return 'bg-sky-50 text-sky-700 border-sky-200';
   };
 
+  const getDhakaDateYmd = (offsetDays = 0): string =>
+    new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dhaka' }).format(
+      new Date(Date.now() + offsetDays * 86_400_000)
+    );
+
+  const dhakaToday = getDhakaDateYmd(0);
+  const dhakaTomorrow = getDhakaDateYmd(1);
+
+  const isAbsentTask = (t: CallCenterTask): boolean => {
+    const aptSt = (t.appointmentStatus || '').toLowerCase();
+    const oLower = (t.callOutcome || '').toLowerCase();
+    const iLower = (t.patientIntent || '').toLowerCase();
+    if (aptSt === 'no_show') return true;
+    if (
+      Boolean(t.appointmentId) &&
+      ['scheduled', 'booked', 'confirmed', 'no_show'].includes(aptSt) &&
+      Boolean(t.appointmentDate) &&
+      t.appointmentDate.slice(0, 10) < dhakaToday
+    ) {
+      return true;
+    }
+    return (
+      oLower.includes('absent') ||
+      oLower.includes('no_show') ||
+      iLower.includes('absent') ||
+      iLower.includes('no_show')
+    );
+  };
+
+  const isTomorrowAppointmentTask = (t: CallCenterTask): boolean => {
+    const aptSt = (t.appointmentStatus || '').toLowerCase();
+    return (
+      Boolean(t.appointmentId) &&
+      t.appointmentDate?.slice(0, 10) === dhakaTomorrow &&
+      aptSt !== 'cancelled' &&
+      aptSt !== 'no_show' &&
+      t.callStatus !== 'cancelled'
+    );
+  };
+
+  const isUpcoming24hTask = (t: CallCenterTask): boolean => {
+    if (isAbsentTask(t)) return false;
+    const aptSt = (t.appointmentStatus || '').toLowerCase();
+    if (aptSt === 'cancelled' || aptSt === 'completed' || t.callStatus === 'cancelled') return false;
+    const targetDate = (t.nextFollowupDate || t.appointmentDate || '').slice(0, 10);
+    return targetDate === dhakaTomorrow || targetDate === dhakaToday;
+  };
+
   // Filter pipeline tabs
   const filteredTasks = tasks.filter((t) => {
     // 1. Search Query
@@ -410,6 +469,9 @@ export const TomorrowsCallList: React.FC = () => {
     const iLower = (t.patientIntent || '').toLowerCase();
 
     if (activeTab === 'all') return true;
+    if (activeTab === 'upcoming_24h') return isUpcoming24hTask(t);
+    if (activeTab === 'tomorrow_appointment') return isTomorrowAppointmentTask(t);
+    if (activeTab === 'absent_patient') return isAbsentTask(t);
     if (activeTab === 'pending') return t.callStatus === 'pending' || t.callAttempts === 0;
     if (activeTab === 'scheduled_followups') {
       return (
@@ -428,6 +490,9 @@ export const TomorrowsCallList: React.FC = () => {
 
   // KPI Metrics
   const totalTasks = tasks.length;
+  const upcoming24hCount = tasks.filter(isUpcoming24hTask).length;
+  const tomorrowAptCount = tasks.filter(isTomorrowAppointmentTask).length;
+  const absentCount = tasks.filter(isAbsentTask).length;
   const pendingCalls = tasks.filter((t) => t.callAttempts === 0 || t.callStatus === 'pending').length;
   const connectedCalls = tasks.filter((t) => (t.callOutcome || '').toLowerCase().includes('connected') || t.callStatus === 'confirmed').length;
   const confirmedCalls = tasks.filter((t) => (t.patientIntent || '').toLowerCase().includes('confirmed') || t.callStatus === 'confirmed').length;
@@ -545,8 +610,11 @@ export const TomorrowsCallList: React.FC = () => {
       <div className="bg-white p-3 rounded-xl border border-slate-200 flex flex-wrap items-center justify-between gap-3 shadow-2xs">
         <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
           {[
-            { id: 'all', label: 'All Follow-ups' },
-            { id: 'pending', label: 'Pending Calls' },
+            { id: 'all', label: 'All Follow-ups', count: totalTasks },
+            { id: 'upcoming_24h', label: 'Upcoming (24h)', count: upcoming24hCount },
+            { id: 'tomorrow_appointment', label: 'Tomorrow Appointment', count: tomorrowAptCount },
+            { id: 'absent_patient', label: 'Absent Patient', count: absentCount },
+            { id: 'pending', label: 'Pending Calls', count: pendingCalls },
             { id: 'scheduled_followups', label: 'Doctor & Therapist Follow-ups' },
             { id: 'connected', label: 'Connected' },
             { id: 'callback', label: 'Call Back Requested' },
@@ -556,13 +624,26 @@ export const TomorrowsCallList: React.FC = () => {
             <button
               key={tab.id}
               onClick={() => setActiveTab(tab.id as any)}
-              className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition-all duration-200 cursor-pointer ${
+              className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition-all duration-200 cursor-pointer flex items-center gap-1.5 ${
                 activeTab === tab.id
-                  ? 'bg-gradient-to-r from-[#0DA54F] to-[#0a8740] text-white font-semibold shadow-xs shadow-emerald-600/20 scale-[1.02]'
+                  ? tab.id === 'absent_patient'
+                    ? 'bg-rose-600 text-white font-semibold shadow-xs'
+                    : 'bg-gradient-to-r from-[#0DA54F] to-[#0a8740] text-white font-semibold shadow-xs shadow-emerald-600/20 scale-[1.02]'
+                  : tab.id === 'absent_patient' && absentCount > 0
+                  ? 'bg-rose-50 text-rose-700 hover:bg-rose-100 border border-rose-200'
                   : 'bg-slate-50 text-slate-600 hover:text-slate-900 hover:bg-slate-100/80 border border-slate-200/80'
               }`}
             >
-              {tab.label}
+              <span>{tab.label}</span>
+              {typeof tab.count === 'number' && (
+                <span
+                  className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono font-bold ${
+                    activeTab === tab.id ? 'bg-white/20 text-white' : 'bg-slate-200/70 text-slate-700'
+                  }`}
+                >
+                  {tab.count}
+                </span>
+              )}
             </button>
           ))}
         </div>
@@ -657,7 +738,7 @@ export const TomorrowsCallList: React.FC = () => {
                             <Tag className="w-3 h-3 text-slate-400" />
                             <span>{purpose}</span>
                           </span>
-                          <div className="flex items-center gap-1">
+                          <div className="flex items-center gap-1 flex-wrap">
                             {task.sourceType && task.sourceType !== 'appointment' && task.sourceType !== 'manual' && (
                               <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 uppercase">
                                 {task.sourceType === 'package_session'
@@ -665,6 +746,21 @@ export const TomorrowsCallList: React.FC = () => {
                                   : task.sourceType === 'prescription'
                                   ? 'Doctor Rx'
                                   : 'Doctor Consult'}
+                              </span>
+                            )}
+                            {isUpcoming24hTask(task) && (
+                              <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-sky-50 text-sky-700 border border-sky-200">
+                                Due in 24h
+                              </span>
+                            )}
+                            {isTomorrowAppointmentTask(task) && (
+                              <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">
+                                Tomorrow Appt
+                              </span>
+                            )}
+                            {isAbsentTask(task) && (
+                              <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-rose-50 text-rose-700 border border-rose-200">
+                                Absent / Missed
                               </span>
                             )}
                             {!task.appointmentId && (

@@ -492,11 +492,35 @@ export const POSBillingCounterView: React.FC = () => {
             if (delta > 0 && i.type === 'product' && typeof i.maxStock === 'number' && newQ > i.maxStock) {
               return i;
             }
-            return newQ > 0 ? { ...i, quantity: newQ } : null;
+            return newQ > 0
+              ? {
+                  ...i,
+                  quantity: newQ,
+                  totalSessions: i.type === 'procedure' ? newQ : i.totalSessions,
+                }
+              : null;
           }
           return i;
         })
         .filter(Boolean) as CartItem[]
+    );
+  };
+
+  const setExactQuantity = (id: string, rawQty: number) => {
+    const parsed = Math.max(1, Math.min(99, Math.round(Number(rawQty) || 1)));
+    setCart((prev) =>
+      prev.map((i) => {
+        if (i.id !== id) return i;
+        const clamped =
+          i.type === 'product' && typeof i.maxStock === 'number'
+            ? Math.max(1, Math.min(i.maxStock, parsed))
+            : parsed;
+        return {
+          ...i,
+          quantity: clamped,
+          totalSessions: i.type === 'procedure' ? clamped : i.totalSessions,
+        };
+      })
     );
   };
 
@@ -761,11 +785,15 @@ export const POSBillingCounterView: React.FC = () => {
     [cart]
   );
   const showBundleOption = totalProcedureSessions >= 2;
+  const prevShowBundleOptionRef = React.useRef(false);
 
   useEffect(() => {
-    if (!showBundleOption && createBundleSessions) {
+    if (showBundleOption && !prevShowBundleOptionRef.current) {
+      setCreateBundleSessions(true);
+    } else if (!showBundleOption && createBundleSessions) {
       setCreateBundleSessions(false);
     }
+    prevShowBundleOptionRef.current = showBundleOption;
   }, [showBundleOption, createBundleSessions]);
 
   const isBundleOrPackageOrder = hasPackageItems || (showBundleOption && createBundleSessions);
@@ -913,26 +941,110 @@ export const POSBillingCounterView: React.FC = () => {
       const matchedCart: CartItem[] = [];
       const seenIds = new Set<string>();
 
-      for (const procName of latestRx.recommendedProcedures || []) {
-        const needle = procName.trim().toLowerCase();
-        if (!needle) continue;
-        const match = procedureCatalog.find(
-          (p) =>
-            p.name.toLowerCase() === needle ||
-            p.name.toLowerCase().includes(needle) ||
-            needle.includes(p.name.toLowerCase())
+      const findCatalogProcedure = (opts: {
+        treatmentId?: string;
+        name: string;
+        category?: string;
+        unitPriceBDT?: number;
+      }) => {
+        if (opts.treatmentId) {
+          const byId = procedureCatalog.find((p) => p.id === opts.treatmentId);
+          if (byId) return byId;
+        }
+        const needle = opts.name.trim().toLowerCase();
+        if (!needle) return undefined;
+
+        const catNeedle = (opts.category || '').trim().toLowerCase();
+        if (catNeedle) {
+          const exactWithCat = procedureCatalog.find(
+            (p) => p.name.toLowerCase() === needle && p.category.toLowerCase() === catNeedle
+          );
+          if (exactWithCat) return exactWithCat;
+        }
+
+        if (typeof opts.unitPriceBDT === 'number' && opts.unitPriceBDT > 0) {
+          const exactWithPrice = procedureCatalog.find(
+            (p) => p.name.toLowerCase() === needle && Math.abs(p.price - opts.unitPriceBDT!) < 0.01
+          );
+          if (exactWithPrice) return exactWithPrice;
+        }
+
+        return (
+          procedureCatalog.find((p) => p.name.toLowerCase() === needle) ||
+          procedureCatalog.find(
+            (p) => p.name.toLowerCase().includes(needle) || needle.includes(p.name.toLowerCase())
+          )
         );
-        if (match && !seenIds.has(match.id)) {
-          seenIds.add(match.id);
-          matchedCart.push({
-            id: match.id,
-            type: 'procedure',
-            name: match.name,
-            nameBn: match.nameBn,
-            category: match.category,
-            price: match.price,
-            quantity: 1,
+      };
+
+      const structuredProcs = latestRx.recommendedProcedureItems || [];
+      if (structuredProcs.length > 0) {
+        for (const item of structuredProcs) {
+          const sessions = Math.max(1, Math.min(99, Math.round(Number(item.sessions || 1))));
+          const match = findCatalogProcedure({
+            treatmentId: item.treatmentId,
+            name: item.name,
+            category: item.category,
+            unitPriceBDT: item.unitPriceBDT,
           });
+          if (match) {
+            if (!seenIds.has(match.id)) {
+              seenIds.add(match.id);
+              matchedCart.push({
+                id: match.id,
+                type: 'procedure',
+                name: match.name,
+                nameBn: match.nameBn,
+                category: match.category,
+                price: match.price,
+                quantity: sessions,
+                totalSessions: sessions,
+              });
+            }
+          } else if (Number(item.unitPriceBDT || 0) > 0) {
+            const fallbackId = item.treatmentId || `custom-rx:${item.name.trim().toLowerCase()}`;
+            if (!seenIds.has(fallbackId)) {
+              seenIds.add(fallbackId);
+              matchedCart.push({
+                id: fallbackId,
+                type: 'procedure',
+                name: item.name.trim(),
+                category: item.category || 'Clinical Procedure',
+                price: Number(item.unitPriceBDT),
+                quantity: sessions,
+                totalSessions: sessions,
+              });
+            }
+          }
+        }
+      } else {
+        for (const rawProc of latestRx.recommendedProcedures || []) {
+          let cleanName = rawProc.trim();
+          let parsedSessions = 1;
+          const multiMatch = cleanName.match(/^(.*?)\s*\((\d+)\s*Sessions?\)\s*$/i);
+          const singleMatch = cleanName.match(/^(.*?)\s*\(Session\s*(\d+)\)\s*$/i);
+          if (multiMatch) {
+            cleanName = multiMatch[1].trim();
+            parsedSessions = Math.max(1, Math.min(99, parseInt(multiMatch[2], 10) || 1));
+          } else if (singleMatch) {
+            cleanName = singleMatch[1].trim();
+            parsedSessions = Math.max(1, Math.min(99, parseInt(singleMatch[2], 10) || 1));
+          }
+          if (!cleanName) continue;
+          const match = findCatalogProcedure({ name: cleanName });
+          if (match && !seenIds.has(match.id)) {
+            seenIds.add(match.id);
+            matchedCart.push({
+              id: match.id,
+              type: 'procedure',
+              name: match.name,
+              nameBn: match.nameBn,
+              category: match.category,
+              price: match.price,
+              quantity: parsedSessions,
+              totalSessions: parsedSessions,
+            });
+          }
         }
       }
 
@@ -1307,31 +1419,72 @@ export const POSBillingCounterView: React.FC = () => {
                     </button>
                   </div>
 
-                  <div className="p-3 rounded-xl border border-slate-200 bg-slate-50/70 flex items-center justify-between gap-2">
-                    <div className="min-w-0">
-                      <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider flex items-center gap-1">
-                        <Layers className="w-3.5 h-3.5 text-slate-600" />
-                        <span>{isBn ? 'সক্রিয় সেশন প্ল্যান' : 'Active Session Plans'}</span>
-                      </span>
-                      <p className="text-xs font-semibold text-slate-800 mt-1 truncate">
-                        {activePatientPlans.length > 0
-                          ? `${activePatientPlans.length} Plan(s) · ${activePatientPlans.reduce(
-                              (s, p) => s + Math.max(0, (p.unlockedSessions || 0) - p.completedSessions),
-                              0
-                            )} Unlocked Session(s)`
-                          : isBn
-                          ? 'কোনো সক্রিয় সেশন প্ল্যান নেই'
-                          : 'No active session plans'}
-                      </p>
+                  <div className="p-3 rounded-xl border border-slate-200 bg-slate-50/70 flex flex-col justify-between gap-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider flex items-center gap-1">
+                          <Layers className="w-3.5 h-3.5 text-slate-600" />
+                          <span>{isBn ? 'সক্রিয় সেশন প্ল্যান' : 'Active Session Plans'}</span>
+                        </span>
+                        <p className="text-xs font-semibold text-slate-800 mt-1 truncate">
+                          {activePatientPlans.length > 0
+                            ? `${activePatientPlans.length} Plan(s) · ${activePatientPlans.reduce(
+                                (s, p) => s + Math.max(0, (p.unlockedSessions || 0) - p.completedSessions),
+                                0
+                              )} Unlocked Session(s)`
+                            : isBn
+                            ? 'কোনো সক্রিয় সেশন প্ল্যান নেই'
+                            : 'No active session plans'}
+                        </p>
+                      </div>
+                      {activePatientPlans.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => navigate('/packages/sessions')}
+                          className="px-2.5 py-1.5 rounded-lg bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 text-[11px] font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          {isBn ? 'বিস্তারিত / পেমেন্ট' : 'View / Deduct'}
+                        </button>
+                      )}
                     </div>
+
                     {activePatientPlans.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => navigate('/packages/sessions')}
-                        className="px-2.5 py-1.5 rounded-lg bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 text-[11px] font-semibold whitespace-nowrap shrink-0 cursor-pointer"
-                      >
-                        {isBn ? 'দেখুন' : 'View Plans'}
-                      </button>
+                      <div className="space-y-1.5 pt-2 border-t border-slate-200/80 max-h-[128px] overflow-y-auto pr-0.5">
+                        {activePatientPlans.map((plan) => {
+                          const dueAmt = Math.max(0, Number(plan.dueAmountBDT || 0));
+                          return (
+                            <div
+                              key={plan.id}
+                              className="p-2 rounded-lg bg-white border border-slate-200/90 flex items-center justify-between gap-2 text-[11px]"
+                            >
+                              <div className="min-w-0">
+                                <p className="font-bold text-slate-800 truncate">{plan.packageName}</p>
+                                <p className="text-[10px] text-slate-500 font-mono">
+                                  {isBn
+                                    ? `${plan.completedSessions}/${plan.totalSessions} সম্পন্ন · বাকি ${plan.remainingSessions}`
+                                    : `${plan.completedSessions}/${plan.totalSessions} done · ${plan.remainingSessions} left`}
+                                  {dueAmt > 0 ? ` · Due ${formatBDT(dueAmt)}` : ' · Paid'}
+                                </p>
+                              </div>
+                              <div className="shrink-0 text-right">
+                                {plan.nextSessionDate ? (
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-800 border border-emerald-200 font-semibold text-[10px]">
+                                    <Clock className="w-3 h-3 text-[#0DA54F]" />
+                                    <span>
+                                      {isBn ? 'পরের সেশন: ' : 'Next: '}
+                                      {formatDateDhaka(plan.nextSessionDate)}
+                                    </span>
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-slate-100 text-slate-500 border border-slate-200 text-[10px]">
+                                    {isBn ? 'তারিখ নির্ধারিত নয়' : 'Date not set'}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
                     )}
                   </div>
                 </div>
@@ -1825,30 +1978,50 @@ export const POSBillingCounterView: React.FC = () => {
                   >
                     <div className="flex-1 min-w-0">
                       <p className="font-semibold text-slate-800 truncate">{item.name}</p>
-                      <span className="text-[10px] text-slate-400 font-mono">
-                        {formatBDT(item.price)} × {item.quantity}
-                      </span>
+                      <div className="flex items-center gap-1.5 text-[10px] text-slate-400 font-mono truncate">
+                        <span>
+                          {formatBDT(item.price)} × {item.quantity}
+                          {item.type === 'procedure' ? (isBn ? ' সেশন' : ' session(s)') : ''}
+                        </span>
+                        {item.category && (
+                          <span className="font-sans text-[10px] text-slate-500 truncate">
+                            • {item.category}
+                          </span>
+                        )}
+                      </div>
                     </div>
 
-                    <div className="flex items-center gap-1.5 shrink-0">
+                    <div className="flex items-center gap-1 shrink-0">
                       <button
+                        type="button"
                         onClick={() => updateQuantity(item.id, -1)}
-                        className="w-5 h-5 rounded bg-white border border-slate-200 flex items-center justify-center font-bold text-slate-600 hover:bg-slate-100"
+                        className="w-5 h-5 rounded bg-white border border-slate-200 flex items-center justify-center font-bold text-slate-600 hover:bg-slate-100 cursor-pointer"
+                        title={isBn ? 'কমান' : 'Decrease'}
                       >
                         -
                       </button>
-                      <span className="font-mono font-bold text-slate-800 w-4 text-center">
-                        {item.quantity}
-                      </span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={item.type === 'product' && typeof item.maxStock === 'number' ? item.maxStock : 99}
+                        value={item.quantity}
+                        onChange={(e) => setExactQuantity(item.id, parseInt(e.target.value, 10))}
+                        aria-label={`${item.name} quantity`}
+                        className="w-9 h-5 font-mono font-bold text-xs text-slate-800 text-center bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-[#0DA54F]"
+                      />
                       <button
+                        type="button"
                         onClick={() => updateQuantity(item.id, 1)}
-                        className="w-5 h-5 rounded bg-white border border-slate-200 flex items-center justify-center font-bold text-slate-600 hover:bg-slate-100"
+                        className="w-5 h-5 rounded bg-white border border-slate-200 flex items-center justify-center font-bold text-slate-600 hover:bg-slate-100 cursor-pointer"
+                        title={isBn ? 'বাড়ান' : 'Increase'}
                       >
                         +
                       </button>
                       <button
+                        type="button"
                         onClick={() => removeFromCart(item.id)}
-                        className="p-1 text-slate-400 hover:text-rose-600 ml-1"
+                        className="p-1 text-slate-400 hover:text-rose-600 ml-0.5 cursor-pointer"
+                        title={isBn ? 'মুছে ফেলুন' : 'Remove'}
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
