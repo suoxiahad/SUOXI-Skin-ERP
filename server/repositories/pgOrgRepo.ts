@@ -429,7 +429,7 @@ export const pgOrgRepo = {
         err.code = 'BAD_REQUEST';
         throw err;
       }
-      const passwordHash = await argon2.hash(rawPassword);
+      const passwordHash = await argon2.hash(rawPassword, { type: argon2.argon2id });
 
       const employeeId = input.employeeId ? input.employeeId.trim().toUpperCase() : '';
       if (!employeeId) {

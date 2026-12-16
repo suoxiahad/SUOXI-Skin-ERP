@@ -18,7 +18,7 @@ import type { Request, Response } from 'express';
 import type { User, UserRole } from '../../src/types/index.ts';
 import { getRedisClient } from '../cache/redisClient.ts';
 import { getEncryptionMasterKey, isHostedFallbackWithoutDb } from '../config/securityConfig.ts';
-import { isPostgresConfigured, pgQuery } from '../db/pgPool.ts';
+import { isPostgresConfigured, pgQuery, withPgTransaction } from '../db/pgPool.ts';
 import { extractClientIp, pgLogAuditEvent, pgLogSecurityEvent } from '../repositories/pgHelpers.ts';
 import {
   checkPersistentLoginLockout,
@@ -51,6 +51,73 @@ export async function ensureUsersPasswordChangedAtColumn(): Promise<void> {
   } catch (err) {
     console.warn('[SUOXI Auth] ensureUsersPasswordChangedAtColumn notice:', err instanceof Error ? err.message : err);
   }
+}
+
+const LEGACY_STAFF_DEFAULT_PWD_MARKER = 'staff_default_pwd_123456_backfill';
+let legacyStaffPwdBackfillDone = false;
+let legacyStaffPwdBackfillPromise: Promise<void> | null = null;
+
+export async function ensureLegacyStaffDefaultPasswords(): Promise<void> {
+  if (legacyStaffPwdBackfillDone || !isPostgresConfigured()) return;
+  if (legacyStaffPwdBackfillPromise) return legacyStaffPwdBackfillPromise;
+
+  legacyStaffPwdBackfillPromise = (async () => {
+    try {
+      const markerCheck = await pgQuery(
+        `SELECT 1 FROM clinic_settings WHERE setting_key = $1 LIMIT 1`,
+        [LEGACY_STAFF_DEFAULT_PWD_MARKER]
+      );
+      if (markerCheck.rows.length > 0) {
+        legacyStaffPwdBackfillDone = true;
+        return;
+      }
+
+      await ensureUsersPasswordChangedAtColumn();
+      const defaultHash = await argon2.hash('123456', { type: argon2.argon2id });
+
+      await withPgTransaction(async (client) => {
+        const claim = await client.query(
+          `
+          INSERT INTO clinic_settings (setting_key, value, updated_at)
+          VALUES ($1, $2::jsonb, NOW())
+          ON CONFLICT (setting_key) DO NOTHING
+          RETURNING setting_key
+          `,
+          [
+            LEGACY_STAFF_DEFAULT_PWD_MARKER,
+            JSON.stringify({ applied: true, source: 'runtime_backfill' }),
+          ]
+        );
+
+        if ((claim.rowCount || 0) > 0) {
+          await client.query(
+            `
+            UPDATE users
+            SET password_hash = $1,
+                must_change_password = FALSE,
+                password_changed_at = NOW(),
+                updated_at = NOW()
+            WHERE role <> 'super_admin'
+               OR password_hash IS NULL
+               OR TRIM(password_hash) = ''
+            `,
+            [defaultHash]
+          );
+        }
+      });
+
+      legacyStaffPwdBackfillDone = true;
+    } catch (err) {
+      console.warn(
+        '[SUOXI Auth] ensureLegacyStaffDefaultPasswords notice:',
+        err instanceof Error ? err.message : err
+      );
+    } finally {
+      legacyStaffPwdBackfillPromise = null;
+    }
+  })();
+
+  return legacyStaffPwdBackfillPromise;
 }
 
 interface SecurityPolicySnapshot {
@@ -452,6 +519,7 @@ export async function loginWithPassword(params: {
   res: Response;
 }): Promise<LoginFlowResult> {
   await ensureUsersPasswordChangedAtColumn();
+  await ensureLegacyStaffDefaultPasswords();
 
   const rawIdentifier = (params.identifier ?? params.email ?? '').trim();
   const normalizedUpper = rawIdentifier.toUpperCase();

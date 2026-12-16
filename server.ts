@@ -13,6 +13,7 @@ import fs from 'fs';
 import crypto from 'crypto';
 import { z } from 'zod';
 import {
+  ensureLegacyStaffDefaultPasswords,
   hasValidDailyTwoFactorCookie,
   isDemoRoleSwitcherAllowed,
   isProductionAuthEnabled,
@@ -13297,6 +13298,17 @@ app.post('/api/v1/settings/backups/restore/:id', (req, res) => {
   if (snap) {
     branches.splice(0, branches.length, ...structuredClone(snap.branches));
     staffUsers.splice(0, staffUsers.length, ...structuredClone(snap.staffUsers));
+    if ((process.env.NODE_ENV !== 'production' || isHostedFallbackWithoutDb()) && !isPostgresConfigured()) {
+      for (const restoredUser of staffUsers) {
+        if (!previewStaffPasswords.has(restoredUser.id)) {
+          previewStaffPasswords.set(restoredUser.id, '123456');
+        }
+        if (!previewPasswordChangedAt.has(restoredUser.id)) {
+          previewPasswordChangedAt.set(restoredUser.id, Date.now());
+        }
+        previewMustChangePassword.set(restoredUser.id, false);
+      }
+    }
     patients.splice(0, patients.length, ...structuredClone(snap.patients));
     appointments.splice(0, appointments.length, ...structuredClone(snap.appointments));
     callTasks.splice(0, callTasks.length, ...structuredClone(snap.callTasks));
@@ -14350,6 +14362,10 @@ app.use(['/portal', '/api', '/api/v1'], errorHandlerMiddleware as unknown as exp
 async function start() {
   // Enforce fail-closed production security validation before accepting traffic
   assertProductionSecurityOrThrow();
+
+  if (isPostgresConfigured()) {
+    await ensureLegacyStaffDefaultPasswords();
+  }
 
   // Catch unhandled API requests and respond with JSON 404 (never return HTML for API requests)
   app.use(['/api', '/portal/api'], (req, res) => {
