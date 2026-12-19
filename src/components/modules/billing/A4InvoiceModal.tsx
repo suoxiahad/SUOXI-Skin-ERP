@@ -158,7 +158,7 @@ export const A4InvoiceModal: React.FC<A4InvoiceModalProps> = ({ invoice, onClose
           @media print {
             @page {
               size: A4 portrait;
-              margin: 10mm 12mm 10mm 12mm;
+              margin: 10mm 12mm 14mm 12mm;
             }
             html, body {
               margin: 0 !important;
@@ -168,15 +168,17 @@ export const A4InvoiceModal: React.FC<A4InvoiceModalProps> = ({ invoice, onClose
               -webkit-print-color-adjust: exact !important;
               print-color-adjust: exact !important;
               overflow: visible !important;
-              height: 100% !important;
+              height: auto !important;
             }
             /* 1. Hide everything on the page */
             body * {
               visibility: hidden !important;
             }
-            /* 2. Show ONLY the invoice sheet and its inner contents */
+            /* 2. Show ONLY the invoice sheet, its contents, and the fixed repeating print footer */
             #printable-a4-invoice,
-            #printable-a4-invoice * {
+            #printable-a4-invoice *,
+            .invoice-print-footer-fixed,
+            .invoice-print-footer-fixed * {
               visibility: visible !important;
             }
             /* 3. Strip overlay background, shadows, borders and position cleanly */
@@ -194,7 +196,7 @@ export const A4InvoiceModal: React.FC<A4InvoiceModalProps> = ({ invoice, onClose
               padding: 0 !important;
               width: 100% !important;
               max-width: 100% !important;
-              height: 100% !important;
+              height: auto !important;
               overflow: visible !important;
             }
             #printable-a4-invoice {
@@ -202,23 +204,43 @@ export const A4InvoiceModal: React.FC<A4InvoiceModalProps> = ({ invoice, onClose
               left: 0 !important;
               top: 0 !important;
               width: 100% !important;
-              min-height: calc(297mm - 20mm) !important;
-              height: calc(297mm - 20mm) !important;
+              min-height: calc(297mm - 24mm) !important;
+              height: auto !important;
               display: flex !important;
               flex-direction: column !important;
               justify-content: space-between !important;
               box-sizing: border-box !important;
               margin: 0 !important;
-              padding: 0 !important;
+              padding: 0 0 14mm 0 !important;
               background: #ffffff !important;
               box-shadow: none !important;
               border: none !important;
               border-radius: 0 !important;
               overflow: visible !important;
             }
+            .invoice-item-row {
+              break-inside: avoid !important;
+              page-break-inside: avoid !important;
+            }
             .print-invoice-footer {
               margin-top: auto !important;
               width: 100% !important;
+              break-inside: avoid !important;
+              page-break-inside: avoid !important;
+            }
+            .invoice-print-footer-fixed {
+              display: block !important;
+              position: fixed !important;
+              bottom: 0mm !important;
+              left: 0 !important;
+              right: 0 !important;
+              width: 100% !important;
+              background: #ffffff !important;
+              padding-top: 4px !important;
+              padding-bottom: 1mm !important;
+              z-index: 9999 !important;
+              -webkit-print-color-adjust: exact !important;
+              print-color-adjust: exact !important;
             }
             .print-footer-line {
               display: block !important;
@@ -268,6 +290,14 @@ export const A4InvoiceModal: React.FC<A4InvoiceModalProps> = ({ invoice, onClose
               background-color: #0f172a !important;
               -webkit-print-color-adjust: exact !important;
               print-color-adjust: exact !important;
+            }
+          }
+          .invoice-print-footer-fixed {
+            display: none;
+          }
+          @media print {
+            .invoice-print-footer-fixed {
+              display: block !important;
             }
           }
         `}</style>
@@ -489,7 +519,7 @@ export const A4InvoiceModal: React.FC<A4InvoiceModalProps> = ({ invoice, onClose
                   return (
                     <div
                       key={idx}
-                      className="flex items-center py-1 text-slate-900 font-normal"
+                      className="invoice-item-row flex items-center py-1 text-slate-900 font-normal"
                     >
                       <div className="flex-1 text-left pr-2">{item.description}</div>
                       <div className="w-12 sm:w-16 text-center shrink-0">{item.quantity}</div>
@@ -616,8 +646,8 @@ export const A4InvoiceModal: React.FC<A4InvoiceModalProps> = ({ invoice, onClose
               </div>
             </div>
 
-            {/* Bottom Footer Line & Credit */}
-            <div className="w-full pt-2 pb-1">
+            {/* Bottom Footer Line & Credit (On-screen preview; replaced by fixed footer on every printed page) */}
+            <div className="w-full pt-2 pb-1 print:hidden">
               <div
                 className="w-full h-[1.5px] bg-slate-900 print-footer-line"
                 style={{
@@ -626,12 +656,33 @@ export const A4InvoiceModal: React.FC<A4InvoiceModalProps> = ({ invoice, onClose
                   borderBottom: '1.5px solid #0f172a',
                 }}
               />
-              <p className="font-medium text-xs text-slate-900 tracking-wide text-center pt-2">
+              <p
+                className="font-architects text-xs sm:text-[13px] text-slate-900 tracking-wide text-center pt-2"
+                style={{ fontFamily: "'Architects Daughter', cursive" }}
+              >
                 Developed & Designed By SUOXI IT
               </p>
             </div>
           </div>
         </div>
+      </div>
+
+      {/* Fixed Bottom Footer & Credit — repeats at the bottom of EVERY printed page */}
+      <div className="invoice-print-footer-fixed" aria-hidden="true">
+        <div
+          className="w-full h-[1.5px] bg-slate-900 print-footer-line"
+          style={{
+            height: '1.5px',
+            backgroundColor: '#0f172a',
+            borderBottom: '1.5px solid #0f172a',
+          }}
+        />
+        <p
+          className="font-architects text-[11px] text-slate-900 tracking-wide text-center pt-1.5"
+          style={{ fontFamily: "'Architects Daughter', cursive" }}
+        >
+          Developed & Designed By SUOXI IT
+        </p>
       </div>
     </div>
   );
