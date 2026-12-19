@@ -2,11 +2,6 @@ import React, { useState, useEffect } from 'react';
 import {
   Printer,
   X,
-  Phone,
-  User,
-  Calendar,
-  Sparkles,
-  Download,
 } from 'lucide-react';
 import type { Invoice } from '../../../types/index.ts';
 import { api } from '../../../api/client.ts';
@@ -229,22 +224,35 @@ export const A4InvoiceModal: React.FC<A4InvoiceModalProps> = ({ invoice, onClose
               display: block !important;
               width: 100% !important;
               height: 1.5px !important;
-              background-color: #334155 !important;
-              border-bottom: 1.5px solid #334155 !important;
+              background-color: #0f172a !important;
+              border-bottom: 1.5px solid #0f172a !important;
+              -webkit-print-color-adjust: exact !important;
+              print-color-adjust: exact !important;
+            }
+            .print-divider-line {
+              display: block !important;
+              width: 100% !important;
+              height: 1px !important;
+              background-color: #0f172a !important;
+              border-bottom: 1px solid #0f172a !important;
+              -webkit-print-color-adjust: exact !important;
+              print-color-adjust: exact !important;
+            }
+            .print-pill-badge {
+              background-color: #ffffff !important;
+              border: 1px solid #0f172a !important;
+              color: #0f172a !important;
+              -webkit-print-color-adjust: exact !important;
+              print-color-adjust: exact !important;
+            }
+            .print-watermark {
+              opacity: 0.12 !important;
               -webkit-print-color-adjust: exact !important;
               print-color-adjust: exact !important;
             }
             .no-print {
               display: none !important;
               visibility: hidden !important;
-            }
-            .print-straight-line {
-              display: block !important;
-              height: 2.5px !important;
-              background-color: #E5007D !important;
-              border-bottom: 2.5px solid #E5007D !important;
-              -webkit-print-color-adjust: exact !important;
-              print-color-adjust: exact !important;
             }
             .print-pink-text {
               color: #E5007D !important;
@@ -253,6 +261,11 @@ export const A4InvoiceModal: React.FC<A4InvoiceModalProps> = ({ invoice, onClose
             .print-patient-icon {
               display: inline-block !important;
               visibility: visible !important;
+              -webkit-print-color-adjust: exact !important;
+              print-color-adjust: exact !important;
+            }
+            .print-meta-dash {
+              background-color: #0f172a !important;
               -webkit-print-color-adjust: exact !important;
               print-color-adjust: exact !important;
             }
@@ -324,26 +337,31 @@ export const A4InvoiceModal: React.FC<A4InvoiceModalProps> = ({ invoice, onClose
           </div>
 
           {/* ======================================================== */}
-          {/* 2. INVOICE HEADER LINE (STRAIGHT PINK/MAGENTA LINE)      */}
+          {/* 2. INVOICE HEADER LINE WITH CENTERED "Patient Invoice"   */}
           {/* ======================================================== */}
-          <div className="w-full my-4">
+          <div className="relative w-full my-4 flex items-center justify-center">
             <div
-              className="w-full h-[2.5px] bg-[#E5007D] print-straight-line"
+              className="w-full h-[1px] bg-slate-900 print-divider-line"
               style={{
-                backgroundColor: '#E5007D',
-                height: '2.5px',
-                borderBottom: '2.5px solid #E5007D',
+                backgroundColor: '#0f172a',
+                height: '1px',
               }}
             />
+            <span
+              className="absolute px-5 py-0.5 bg-white border border-slate-900 rounded-full text-xs sm:text-[13px] font-medium text-slate-900 tracking-wide print-pill-badge"
+              style={{ backgroundColor: '#ffffff' }}
+            >
+              Patient Invoice
+            </span>
           </div>
 
           {/* ======================================================== */}
           {/* 3. BILL TO & INVOICE META                                */}
           {/* ======================================================== */}
-          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-6 mb-8">
+          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-6 mb-7 mt-2">
             {/* Bill To Info */}
             <div className="space-y-1">
-              <p className="text-sm font-semibold text-slate-700">Bill To:</p>
+              <p className="text-sm font-bold text-slate-900">Bill To:</p>
               <h2
                 className="text-xl sm:text-2xl font-black text-[#E5007D] print-pink-text tracking-tight"
                 style={{ color: '#E5007D' }}
@@ -413,165 +431,202 @@ export const A4InvoiceModal: React.FC<A4InvoiceModalProps> = ({ invoice, onClose
             </div>
 
             {/* Invoice Meta & Patient ID */}
-            <div className="text-left sm:text-right space-y-1">
-              <p className="text-xs sm:text-sm font-medium text-slate-700">
+            <div className="text-left sm:text-right space-y-1 sm:pt-3">
+              <p className="text-xs sm:text-sm font-medium text-slate-800">
                 Invoice No : <span className="font-semibold text-slate-900">{invoice.invoiceNumber}</span>
               </p>
-              <p className="text-xs sm:text-sm font-medium text-slate-700">
+              <p className="text-xs sm:text-sm font-medium text-slate-800">
                 Invoice Date : <span className="font-semibold text-slate-900">{formatInvoiceDate(invoice.createdAt)}</span>
               </p>
 
-              {/* Bold separator dash under date */}
-              <div className="w-8 h-1 bg-slate-800 rounded-full my-2 sm:ml-auto" />
+              {/* Short thick separator dash under date */}
+              <div
+                className="w-7 h-[3px] bg-slate-900 rounded-xs my-2 sm:ml-auto print-meta-dash"
+                style={{ backgroundColor: '#0f172a' }}
+              />
 
-              <div className="text-base sm:text-lg text-slate-800 font-bold pt-1">
-                <span className="text-slate-700">Patient ID: </span>
-                <span className="font-black text-slate-900">{patientIdCode}</span>
+              <div className="text-base sm:text-xl text-slate-900 font-bold pt-1">
+                <span className="text-slate-900">Patient ID: </span>
+                <span className="font-medium text-slate-900">{patientIdCode}</span>
               </div>
             </div>
           </div>
 
           {/* ======================================================== */}
-          {/* 4. SERVICE ITEMS TABLE                                   */}
+          {/* 4 & 5. MAIN BODY WITH LARGE CENTERED WATERMARK           */}
           {/* ======================================================== */}
-          <div className="mb-4">
-            {/* Table Header (Capsule Pill Box) */}
-            <div className="border border-slate-900 rounded-full px-6 py-2.5 flex items-center justify-between text-xs sm:text-sm font-semibold text-slate-900 mb-3 shadow-2xs">
-              <div className="flex-1 text-left">Service Name</div>
-              <div className="w-16 sm:w-20 text-center">Qty</div>
-              <div className="w-24 sm:w-28 text-right">Unit Price</div>
-              <div className="w-24 sm:w-28 text-right">Total</div>
+          <div className="relative">
+            {/* Large Centered Background Watermark spanning items, totals & payment method */}
+            <div
+              aria-hidden="true"
+              className="pointer-events-none select-none absolute inset-x-0 top-6 flex justify-center z-0 opacity-[0.12] print-watermark"
+            >
+              <img
+                src={logoUrl}
+                alt=""
+                className="w-[340px] h-[340px] sm:w-[410px] sm:h-[410px] object-contain"
+                crossOrigin="anonymous"
+              />
             </div>
 
-            {/* Table Rows */}
-            <div className="px-6 space-y-2.5 text-xs sm:text-sm">
-              {displayItems.map((item, idx) => {
-                const itemTotal = item.totalBDT !== undefined ? item.totalBDT : (item.quantity * item.unitPriceBDT);
-                return (
-                  <div key={idx} className="flex items-center justify-between py-1 text-slate-800 font-medium">
-                    <div className="flex-1 text-left text-slate-900 font-normal">{item.description}</div>
-                    <div className="w-16 sm:w-20 text-center font-normal">{item.quantity}</div>
-                    <div className="w-24 sm:w-28 text-right font-normal">{formatNumber(item.unitPriceBDT)}</div>
-                    <div className="w-24 sm:w-28 text-right font-normal">{formatDecimals(itemTotal)}</div>
+            {/* Service Items Table (5 Columns: Service Name, Qty, Unit Price, Discount, Total) */}
+            <div className="relative z-10 mb-4">
+              {/* Table Header (Capsule Pill Box) */}
+              <div className="border border-slate-900 rounded-full px-5 sm:px-6 py-2.5 flex items-center text-xs sm:text-sm font-semibold text-slate-900 mb-3 bg-white/90">
+                <div className="flex-1 text-left pr-2">Service Name</div>
+                <div className="w-12 sm:w-16 text-center shrink-0">Qty</div>
+                <div className="w-20 sm:w-24 text-right shrink-0">Unit Price</div>
+                <div className="w-20 sm:w-24 text-right shrink-0">Discount</div>
+                <div className="w-24 sm:w-28 text-right shrink-0">Total</div>
+              </div>
+
+              {/* Table Rows */}
+              <div className="px-5 sm:px-6 space-y-2.5 text-xs sm:text-sm">
+                {displayItems.map((item, idx) => {
+                  const itemTotal =
+                    item.totalBDT !== undefined ? item.totalBDT : item.quantity * item.unitPriceBDT;
+                  const itemDiscount = item.discountBDT ?? 0;
+                  return (
+                    <div
+                      key={idx}
+                      className="flex items-center py-1 text-slate-900 font-normal"
+                    >
+                      <div className="flex-1 text-left pr-2">{item.description}</div>
+                      <div className="w-12 sm:w-16 text-center shrink-0">{item.quantity}</div>
+                      <div className="w-20 sm:w-24 text-right shrink-0">
+                        {formatNumber(item.unitPriceBDT)}
+                      </div>
+                      <div className="w-20 sm:w-24 text-right shrink-0">
+                        {formatNumber(itemDiscount)}
+                      </div>
+                      <div className="w-24 sm:w-28 text-right shrink-0">
+                        {formatDecimals(itemTotal)}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Dotted divider line below table items */}
+              <div className="border-b-2 border-dotted border-slate-900 my-5 w-full" />
+            </div>
+
+            {/* Totals Breakdown */}
+            <div className="relative z-10 space-y-2 text-xs sm:text-sm">
+              {/* Upper Totals (Right-aligned) */}
+              <div className="flex justify-end">
+                <div className="w-full sm:w-72 space-y-2 pr-4 sm:pr-5">
+                  <div className="flex items-center justify-between text-slate-800">
+                    <span>Sub-total :</span>
+                    <span className="font-medium text-slate-900">{formatDecimals(subtotal)}</span>
                   </div>
-                );
-              })}
+
+                  <div className="flex items-center justify-between text-slate-800">
+                    <span>
+                      Discount
+                      {invoice.discountCategory === 'staff_own'
+                        ? ' (Staff Own)'
+                        : invoice.discountCategory === 'staff_refer'
+                        ? ' (Staff Refer)'
+                        : ''}{' '}
+                      :
+                    </span>
+                    <span className="font-medium text-slate-900">{formatDecimals(discount)}</span>
+                  </div>
+                  {invoice.discountCategory &&
+                    invoice.discountCategory !== 'general' &&
+                    invoice.staffEmployeeId && (
+                      <div className="text-[11px] text-slate-600 text-right font-mono">
+                        Staff ID:{' '}
+                        <span className="font-semibold text-slate-800">
+                          {invoice.staffEmployeeId}
+                        </span>
+                        {invoice.staffEmployeeName ? ` — ${invoice.staffEmployeeName}` : ''}
+                      </div>
+                    )}
+
+                  <div className="flex items-center justify-between text-slate-800">
+                    <span>Net Payable :</span>
+                    <span className="font-medium text-slate-900">{formatDecimals(netPayable)}</span>
+                  </div>
+                </div>
+              </div>
+
+              {/* In Words (Left) aligned horizontally with Total Payment Pill (Right) */}
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-1">
+                <div className="text-xs sm:text-sm text-slate-900 font-medium">
+                  <span>In Words: </span>
+                  <span className="font-normal">{numberToWordsBD(netPayable)}</span>
+                </div>
+
+                <div className="w-full sm:w-72 border border-slate-900 rounded-full px-5 py-2 flex items-center justify-between text-sm sm:text-base font-black text-slate-900 bg-white/90 shrink-0">
+                  <span>Total Payment:</span>
+                  <span>{formatDecimals(totalPayment)}</span>
+                </div>
+              </div>
+
+              {/* Advance Wallet (if used) & Due Row */}
+              <div className="flex justify-end">
+                <div className="w-full sm:w-72 space-y-1.5 pr-4 sm:pr-5 pt-1">
+                  {walletAppliedBDT > 0 && (
+                    <div className="flex items-center justify-between text-xs font-semibold text-slate-700">
+                      <span>From Advance Wallet:</span>
+                      <span>{formatDecimals(walletAppliedBDT)}</span>
+                    </div>
+                  )}
+
+                  <div className="flex items-center justify-between text-sm sm:text-base font-black text-slate-900">
+                    <span>Due:</span>
+                    <span>{dueAmount === 0 ? '0' : formatDecimals(dueAmount)}</span>
+                  </div>
+                </div>
+              </div>
             </div>
 
-            {/* Dotted divider line below table items */}
-            <div className="border-b-2 border-dotted border-slate-800 my-5 w-full" />
+            {/* Payment Method (Positioned directly below Totals / In Words on left) */}
+            <div className="relative z-10 mt-4 space-y-1 text-xs sm:text-sm text-slate-800">
+              <p className="font-black text-sm sm:text-base text-slate-900 mb-1">
+                Payment Method :
+              </p>
+              <p className="font-normal text-slate-800">Bank Name : {paymentMethodName}</p>
+              <p className="font-normal text-slate-800">
+                Account Number : {paymentAccountNumber}
+              </p>
+            </div>
           </div>
 
           {/* ======================================================== */}
-          {/* 5. TOTALS & IN WORD SECTION                              */}
+          {/* 6. PREPARED BY & BOTTOM FOOTER (ANCHORED AT PAGE BOTTOM) */}
           {/* ======================================================== */}
-          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-6 mb-6">
-            {/* Left: In Word */}
-            <div className="text-xs sm:text-sm text-slate-800 font-medium pt-2">
-              <span>In Words: </span>
-              <span className="font-normal">{numberToWordsBD(netPayable)}</span>
-            </div>
-
-            {/* Right: Subtotal, Discount, Net Payable & Total Payment Pill */}
-            <div className="w-full sm:w-72 space-y-2 text-xs sm:text-sm">
-              <div className="flex items-center justify-between text-slate-700">
-                <span>Sub-total :</span>
-                <span className="font-medium text-slate-900">{formatDecimals(subtotal)}</span>
-              </div>
-
-              <div className="flex items-center justify-between text-slate-700">
-                <span>
-                  Discount
-                  {invoice.discountCategory === 'staff_own'
-                    ? ' (Staff Own)'
-                    : invoice.discountCategory === 'staff_refer'
-                    ? ' (Staff Refer)'
-                    : ''}{' '}
-                  :
-                </span>
-                <span className="font-medium text-slate-900">{formatDecimals(discount)}</span>
-              </div>
-              {invoice.discountCategory && invoice.discountCategory !== 'general' && invoice.staffEmployeeId && (
-                <div className="text-[11px] text-slate-600 text-right font-mono">
-                  Staff ID: <span className="font-semibold text-slate-800">{invoice.staffEmployeeId}</span>
-                  {invoice.staffEmployeeName ? ` — ${invoice.staffEmployeeName}` : ''}
-                </div>
-              )}
-
-              <div className="flex items-center justify-between text-slate-700">
-                <span>Net Payable :</span>
-                <span className="font-medium text-slate-900">{formatDecimals(netPayable)}</span>
-              </div>
-
-              {/* Total Payment Pill Box */}
-              <div className="border border-slate-900 rounded-full px-5 py-2 flex items-center justify-between text-sm sm:text-base font-black text-slate-900 my-2.5 shadow-2xs">
-                <span>Total Payment:</span>
-                <span>{formatDecimals(totalPayment)}</span>
-              </div>
-
-              {walletAppliedBDT > 0 && (
-                <div className="flex items-center justify-between text-xs font-semibold text-slate-700 pr-2">
-                  <span>From Advance Wallet:</span>
-                  <span>{formatDecimals(walletAppliedBDT)}</span>
-                </div>
-              )}
-
-              {/* Due Row */}
-              <div className="flex items-center justify-between text-sm sm:text-base font-black text-slate-900 pr-2">
-                <span>Due:</span>
-                <span>{dueAmount === 0 ? '0' : formatDecimals(dueAmount)}</span>
-              </div>
-            </div>
-          </div>
-
-          {/* ======================================================== */}
-          {/* 6. PAYMENT METHOD, WATERMARK, PREPARED BY & BOTTOM FOOTER*/}
-          {/* ======================================================== */}
-          <div className="mt-auto pt-6 w-full flex flex-col justify-end relative print-invoice-footer">
-            {/* Payment Method, Watermark & Prepared By */}
-            <div className="relative min-h-[130px] flex flex-col sm:flex-row sm:items-end justify-between gap-6 pb-6">
-              {/* Left: Payment Method */}
-              <div className="space-y-1 text-xs sm:text-sm text-slate-800 z-10">
-                <p className="font-black text-sm sm:text-base text-slate-900 mb-1">Payment Method :</p>
-                <p className="font-medium text-slate-700">Bank Name : {paymentMethodName}</p>
-                <p className="font-medium text-slate-700">Account Number : {paymentAccountNumber}</p>
-              </div>
-
-              {/* Center Background Watermark - safely contained above footer line */}
-              <div className="absolute inset-x-0 bottom-0 top-0 flex items-center justify-center pointer-events-none opacity-20 z-0">
-                <img
-                  src={logoUrl}
-                  alt="SUOXI Watermark"
-                  className="w-40 h-40 sm:w-44 sm:h-44 object-contain"
-                  crossOrigin="anonymous"
-                />
-              </div>
-
-              {/* Right: Prepared By */}
-              <div className="text-left sm:text-right text-xs sm:text-sm text-slate-800 z-10 sm:pb-1 space-y-0.5">
+          <div className="mt-auto pt-12 w-full flex flex-col justify-end relative z-10 print-invoice-footer">
+            {/* Right: Prepared By */}
+            <div className="flex justify-end pb-5">
+              <div className="text-left sm:text-right text-xs sm:text-sm text-slate-900 space-y-0.5">
                 <p className="font-bold text-slate-900">
                   Prepared By: <span className="font-normal text-slate-800">{preparedBy}</span>
                 </p>
                 {invoice.discountAuthorizedBy && (
                   <p className="text-[11px] font-semibold text-slate-700">
                     Discount Authorized By:{' '}
-                    <span className="font-normal text-slate-800">{invoice.discountAuthorizedBy}</span>
+                    <span className="font-normal text-slate-800">
+                      {invoice.discountAuthorizedBy}
+                    </span>
                   </p>
                 )}
               </div>
             </div>
 
-            {/* 7. BOTTOM FOOTER LINE & BRANDING (ALWAYS AT THE VERY BOTTOM OF THE INVOICE) */}
-            <div className="w-full pt-2 pb-1 z-10">
+            {/* Bottom Footer Line & Credit */}
+            <div className="w-full pt-2 pb-1">
               <div
-                className="w-full h-[1.5px] bg-slate-700 print-footer-line"
+                className="w-full h-[1.5px] bg-slate-900 print-footer-line"
                 style={{
                   height: '1.5px',
-                  backgroundColor: '#334155',
-                  borderBottom: '1.5px solid #334155',
+                  backgroundColor: '#0f172a',
+                  borderBottom: '1.5px solid #0f172a',
                 }}
               />
-              <p className="font-bold text-xs sm:text-sm text-slate-900 tracking-wide text-center pt-2">
+              <p className="font-medium text-xs text-slate-900 tracking-wide text-center pt-2">
                 Developed & Designed By SUOXI IT
               </p>
             </div>

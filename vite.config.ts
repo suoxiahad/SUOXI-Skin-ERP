@@ -21,9 +21,10 @@ export default defineConfig({
       },
     },
     VitePWA({
-      registerType: 'autoUpdate',
+      registerType: 'prompt',
       includeAssets: [
-        'icon.svg',
+        'favicon.ico',
+        'favicon-32x32.png',
         'apple-touch-icon.png',
         'pwa-192x192.png',
         'pwa-512x512.png',
@@ -36,7 +37,7 @@ export default defineConfig({
         description:
           'Clinic operations and CRM platform for SUOXI Skin Care & Aesthetic Center in Dhaka, Bangladesh.',
         theme_color: '#0DA54F',
-        background_color: '#051812',
+        background_color: '#ffffff',
         display: 'standalone',
         start_url: '/',
         scope: '/',
@@ -62,6 +63,8 @@ export default defineConfig({
         ],
       },
       workbox: {
+        skipWaiting: false,
+        clientsClaim: false,
         globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
         maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
         navigateFallbackDenylist: [/^\/api\//, /^\/portal\/auth/],

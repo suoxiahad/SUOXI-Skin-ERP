@@ -13,7 +13,6 @@ import {
   Loader2,
   Lock,
   ShieldCheck,
-  Sparkles,
   Stethoscope,
   X,
 } from 'lucide-react';
@@ -38,6 +37,7 @@ export const StaffLoginView: React.FC = () => {
   const {
     login,
     verifyTwoFactor,
+    logout,
     mustChangePassword,
     clearMustChangePassword,
     currentUser,
@@ -60,6 +60,7 @@ export const StaffLoginView: React.FC = () => {
   const [verifyingOtp, setVerifyingOtp] = useState(false);
 
   // First-login mandatory password rotation state
+  const [manualCurrentPassword, setManualCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showNewPassword, setShowNewPassword] = useState(false);
@@ -175,10 +176,25 @@ export const StaffLoginView: React.FC = () => {
     e.preventDefault();
     setWarningPopup(null);
 
+    const effectiveCurrentPassword = password || manualCurrentPassword.trim();
+    if (!effectiveCurrentPassword) {
+      showWarning(
+        'Current Password Required',
+        'Please enter your current or default password (e.g., 123456) to verify your identity.'
+      );
+      return;
+    }
     if (newPassword.length < 8) {
       showWarning(
         'Password Too Short',
         'Your new password must be at least 8 characters long.'
+      );
+      return;
+    }
+    if (newPassword === effectiveCurrentPassword) {
+      showWarning(
+        'Choose a Different Password',
+        'Your new personal password must be different from the default password.'
       );
       return;
     }
@@ -192,8 +208,9 @@ export const StaffLoginView: React.FC = () => {
 
     setUpdatingPwd(true);
     try {
-      await api.auth.changePassword(password, newPassword);
+      await api.auth.changePassword(effectiveCurrentPassword, newPassword);
       setPassword('');
+      setManualCurrentPassword('');
       setNewPassword('');
       setConfirmPassword('');
       clearMustChangePassword();
@@ -259,17 +276,13 @@ export const StaffLoginView: React.FC = () => {
         />
 
         {/* Top Brand Mark */}
-        <div className="relative z-10 flex items-center gap-3 animate-suoxi-stagger">
-          <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-[#0DA54F] to-emerald-400 flex items-center justify-center text-white shadow-md shadow-emerald-950/50 border border-white/15 shrink-0">
-            <Sparkles className="w-5 h-5 text-white" />
-          </div>
-          <div>
-            <span className="block text-base font-extrabold tracking-tight text-white leading-none">
-              SUOXI
-            </span>
-            <span className="block text-[11px] font-medium text-emerald-200/80 mt-1">
-              Skin Care &amp; Aesthetic Center
-            </span>
+        <div className="relative z-10 animate-suoxi-stagger">
+          <div className="inline-flex items-center bg-white/95 rounded-2xl px-4 py-2.5 shadow-lg shadow-emerald-950/35 border border-white/60">
+            <img
+              src="/assets/suoxi-logo.png"
+              alt="SUOXI Hospital (Skin Care) ERP & CRM Software"
+              className="h-11 sm:h-12 w-auto object-contain"
+            />
           </div>
         </div>
 
@@ -484,12 +497,36 @@ export const StaffLoginView: React.FC = () => {
               </div>
 
               <form onSubmit={handlePasswordUpdate} className="space-y-4">
+                {!password && (
+                  <div>
+                    <label
+                      htmlFor="current-staff-password"
+                      className="block text-xs font-semibold text-slate-700 mb-1.5"
+                    >
+                      Current / Default Password
+                    </label>
+                    <div className="relative group">
+                      <Lock className="w-4 h-4 text-slate-400 group-focus-within:text-[#0DA54F] transition-colors duration-150 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        id="current-staff-password"
+                        type={showNewPassword ? 'text' : 'password'}
+                        autoComplete="current-password"
+                        required
+                        value={manualCurrentPassword}
+                        onChange={(e) => setManualCurrentPassword(e.target.value)}
+                        placeholder="Enter current or default password (e.g. 123456)"
+                        className="w-full h-11 pl-10 pr-4 text-sm bg-slate-50/60 focus:bg-white border border-slate-200 rounded-xl text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-4 focus:ring-[#0DA54F]/12 focus:border-[#0DA54F] transition-all duration-150"
+                      />
+                    </div>
+                  </div>
+                )}
+
                 <div>
                   <label
                     htmlFor="new-staff-password"
                     className="block text-xs font-semibold text-slate-700 mb-1.5"
                   >
-                    New Password (minimum 8 characters)
+                    New Password (min. 8 chars &amp; 1 special symbol e.g. !@#$)
                   </label>
                   <div className="relative group">
                     <KeyRound className="w-4 h-4 text-slate-400 group-focus-within:text-[#0DA54F] transition-colors duration-150 absolute left-3.5 top-1/2 -translate-y-1/2" />
@@ -550,6 +587,20 @@ export const StaffLoginView: React.FC = () => {
                   <span className="whitespace-nowrap shrink-0">
                     {updatingPwd ? 'Updating password...' : 'Save Password & Continue'}
                   </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPassword('');
+                    setManualCurrentPassword('');
+                    setNewPassword('');
+                    setConfirmPassword('');
+                    void logout();
+                  }}
+                  className="w-full text-center text-xs font-medium text-slate-500 hover:text-slate-800 transition-colors py-1 cursor-pointer"
+                >
+                  Sign in with a different account
                 </button>
               </form>
             </div>

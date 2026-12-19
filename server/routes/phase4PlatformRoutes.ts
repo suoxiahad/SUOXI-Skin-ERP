@@ -16,6 +16,7 @@ import type { User } from '../../src/types/index.ts';
 import {
   type AuthedRequest,
   changeOwnPassword,
+  hydratePgSessionUserProfile,
   isDemoRoleSwitcherAllowed,
   isProductionAuthEnabled,
   issueDailyTwoFactorCookie,
@@ -83,6 +84,7 @@ export interface PreviewAuthAdapter {
     ipAddress: string
   ) => { ok: true } | { errorCode: string; statusCode: number; message: string };
   getSessionTtlSeconds?: () => number;
+  getMustChangePassword?: (userId: string) => boolean;
   getSessionUser: (sessionId: string) => User | undefined;
   createSession: (user: User, ipAddress: string, deviceInfo: string) => string;
   revokeSession: (sessionId: string) => void;
@@ -196,6 +198,7 @@ export function createPhase4AuthMiddleware(options?: {
       if (session) {
         authedReq.authUser = session.user;
         authedReq.sessionId = session.sessionId;
+        authedReq.mustChangePassword = session.mustChangePassword;
       } else if (
         !isProductionAuthEnabled() &&
         isPreviewAuthAllowed() &&
@@ -296,9 +299,11 @@ export function createPhase4PlatformRouter(deps: Phase4RouterDeps): express.Rout
       if (!authed.authUser) {
         return sendPgError(res, 401, 'AUTH_REQUIRED', 'Not authenticated');
       }
-      const hydratedUser = await attachEffectivePermissions(authed.authUser);
+      const freshUser = await hydratePgSessionUserProfile(authed.authUser);
+      const hydratedUser = await attachEffectivePermissions(freshUser);
       return sendPgSuccess(res, {
         user: hydratedUser,
+        mustChangePassword: Boolean(authed.mustChangePassword),
         authMode: 'production_session',
         allowRoleSwitcher: isDemoRoleSwitcherAllowed(),
       });
@@ -313,6 +318,7 @@ export function createPhase4PlatformRouter(deps: Phase4RouterDeps): express.Rout
       const hydratedUser = await attachEffectivePermissions(previewUser);
       return sendPgSuccess(res, {
         user: hydratedUser,
+        mustChangePassword: Boolean(deps.previewAuth.getMustChangePassword?.(previewUser.id)),
         authMode: 'preview_demo',
         allowRoleSwitcher: isDemoRoleSwitcherAllowed(),
       });
@@ -556,6 +562,7 @@ export function createPhase4PlatformRouter(deps: Phase4RouterDeps): express.Rout
     try {
       await changeOwnPassword({
         user: authed.authUser,
+        sessionId: authed.sessionId,
         currentPassword: parsed.data.currentPassword,
         newPassword: parsed.data.newPassword,
         ipAddress: extractClientIp(req.headers, req.ip || '127.0.0.1'),

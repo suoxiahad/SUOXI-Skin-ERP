@@ -255,10 +255,12 @@ export const api = {
     },
     meWithMeta: async (): Promise<{
       user: User;
+      mustChangePassword?: boolean;
       authMode?: 'production_session' | 'preview_demo';
     }> => {
       const res = await request<{
         user: User;
+        mustChangePassword?: boolean;
         authMode?: 'production_session' | 'preview_demo';
       }>('/api/v1/auth/me');
       return res.data;

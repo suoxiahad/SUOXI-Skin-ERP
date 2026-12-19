@@ -476,7 +476,7 @@ export const pgOrgRepo = {
           input.nameBn || null,
           input.email.trim().toLowerCase(),
           passwordHash,
-          false,
+          rawPassword === '123456',
           input.role,
           input.phone,
           branch.id,

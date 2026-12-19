@@ -4629,6 +4629,13 @@ app.use(
               if (currentPassword !== expectedPwd) {
                 return { statusCode: 401, errorCode: 'INVALID_CREDENTIALS', message: 'Current password is incorrect' };
               }
+              if (newPassword === currentPassword) {
+                return {
+                  statusCode: 400,
+                  errorCode: 'WEAK_PASSWORD',
+                  message: 'New password must be different from your current or default password',
+                };
+              }
               const minLen = Math.max(6, Number(securitySettings.minPasswordLength || 8));
               if (newPassword.length < minLen) {
                 return { statusCode: 400, errorCode: 'WEAK_PASSWORD', message: `New password must be at least ${minLen} characters long` };
@@ -4648,7 +4655,14 @@ app.use(
             },
             getSessionTtlSeconds: () =>
               Math.min(Math.max(Number(securitySettings.sessionTimeoutMinutes || 60), 15), 24 * 60) * 60,
-            getSessionUser: (sessionId: string) => previewSessions.get(sessionId),
+            getMustChangePassword: (userId: string) =>
+              Boolean(previewMustChangePassword.get(userId)),
+            getSessionUser: (sessionId: string) => {
+              const sUser = previewSessions.get(sessionId);
+              if (!sUser) return undefined;
+              const live = staffUsers.find((u) => u.id === sUser.id);
+              return live ? { ...sUser, ...live } : sUser;
+            },
             createSession: (user: User, ipAddress: string, deviceInfo: string) => {
               const sid = crypto.randomBytes(24).toString('hex');
               const sessionUser = { ...user, lastLoginAt: new Date().toISOString() };
@@ -4692,6 +4706,7 @@ app.get('/api/v1/auth/me', async (req, res) => {
     }
     return sendSuccess(res, {
       user: await withDefaultPermissions(previewUser),
+      mustChangePassword: Boolean(previewMustChangePassword.get(previewUser.id)),
       authMode: 'preview_demo',
       allowRoleSwitcher: true,
     });
@@ -12312,7 +12327,8 @@ app.post('/api/v1/users', (req, res) => {
 
   staffUsers.push(newUser);
   if ((process.env.NODE_ENV !== 'production' || isHostedFallbackWithoutDb()) && !isPostgresConfigured()) {
-    previewStaffPasswords.set(newUser.id, trimmedPassword || '123456');
+    const initialPwd = trimmedPassword || '123456';
+    previewStaffPasswords.set(newUser.id, initialPwd);
     previewPasswordChangedAt.set(newUser.id, Date.now());
     previewMustChangePassword.set(newUser.id, false);
   }
@@ -12397,14 +12413,6 @@ app.put('/api/v1/users/:id', (req, res) => {
 
   if (oldRole !== user.role) {
     syncPreviewUserPermissionsForUser(user.id);
-    if (currentUser && currentUser.id === user.id) {
-      currentUser = { ...currentUser, role: user.role, permissions: resolvePreviewPermissionsSync(user) };
-    }
-    for (const [sid, sUser] of previewSessions.entries()) {
-      if (sUser.id === user.id) {
-        previewSessions.set(sid, { ...sUser, role: user.role, permissions: resolvePreviewPermissionsSync(user) });
-      }
-    }
     userSecurityLogs.unshift({
       id: `sec-${Date.now()}`,
       userId: actor.id,
@@ -12417,6 +12425,16 @@ app.put('/api/v1/users/:id', (req, res) => {
       details: `Changed role of ${user.name} from ${oldRole} to ${user.role}`,
       timestamp: new Date().toISOString(),
     });
+  }
+
+  const syncedPerms = resolvePreviewPermissionsSync(user);
+  if (currentUser && currentUser.id === user.id) {
+    currentUser = { ...user, permissions: syncedPerms };
+  }
+  for (const [sid, sUser] of previewSessions.entries()) {
+    if (sUser.id === user.id) {
+      previewSessions.set(sid, { ...sUser, ...user, permissions: syncedPerms });
+    }
   }
 
   logAuditEvent('USER_UPDATED', 'user', user.id, `Updated staff profile for ${user.name}`);

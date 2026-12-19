@@ -18,7 +18,7 @@ import App from './App.tsx';
 import './index.css';
 
 if ('serviceWorker' in navigator) {
-  registerSW({ immediate: true });
+  registerSW();
 }
 
 createRoot(document.getElementById('root')!).render(<App />);

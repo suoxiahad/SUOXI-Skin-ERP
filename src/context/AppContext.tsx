@@ -48,7 +48,7 @@ interface AppContextType {
   activeBranchId: string;
   setActiveBranchId: (id: string) => void;
   refreshBranches: () => Promise<void>;
-  refreshCurrentUser: () => Promise<User | null>;
+  refreshCurrentUser: (force?: boolean) => Promise<User | null>;
   language: Language;
   setLanguage: (lang: Language) => void;
   toasts: ToastMessage[];
@@ -676,14 +676,16 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
   const loadAuthenticatedContext = async () => {
     const [mePayload, branchList] = await Promise.all([api.auth.meWithMeta(), api.branches.list()]);
-    isAuthenticatedRef.current = true;
+    const needsPwdReset = Boolean(mePayload.mustChangePassword);
+    isAuthenticatedRef.current = !needsPwdReset;
     currentUserRef.current = mePayload.user;
     setCurrentUser(mePayload.user);
-    setAuthRequired(false);
+    setMustChangePassword(needsPwdReset);
+    setAuthRequired(needsPwdReset);
     syncBranchesSelection(branchList, mePayload.user.branchId);
     touchUserActivity(true);
     void syncPolicyTimeout();
-    return mePayload.user;
+    return { user: mePayload.user, mustChangePassword: needsPwdReset };
   };
 
   const lastUserRefreshAtRef = useRef<number>(0);
@@ -727,8 +729,17 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
 
       try {
-        const user = await loadAuthenticatedContext();
+        const { user, mustChangePassword: needsPwdReset } = await loadAuthenticatedContext();
         if (!active) return;
+
+        if (needsPwdReset) {
+          setCurrentView('login');
+          setCurrentPath('/login');
+          if (typeof window !== 'undefined' && window.location.pathname !== '/login') {
+            window.history.replaceState({ path: '/login' }, '', '/login');
+          }
+          return;
+        }
 
         const currentSlug = typeof window !== 'undefined' ? window.location.pathname.toLowerCase().replace(/\/+$/, '') || '/' : '/';
         const resolved = resolveRouteFromPath(currentSlug);

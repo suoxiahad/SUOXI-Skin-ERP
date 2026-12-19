@@ -857,28 +857,32 @@ export const Sidebar: React.FC = () => {
       }`}
     >
       {/* Brand Header */}
-      <div className="flex items-center justify-between p-4 border-b border-slate-100">
-        <div className="flex items-center gap-3 overflow-hidden">
-          <div className="w-10 h-10 rounded-2xl bg-gradient-to-tr from-[#0DA54F] to-emerald-400 flex items-center justify-center text-white shadow-xs shrink-0">
-            <Sparkles className="w-5 h-5 text-white" />
-          </div>
-          {!isCollapsed && (
-            <div className="flex flex-col truncate">
-              <span className="font-extrabold text-base tracking-tight text-slate-900 leading-none">
-                SUOXI
-              </span>
-              <span className="text-[10px] uppercase font-bold text-[#0DA54F] tracking-wider mt-1 truncate">
-                Aesthetic &amp; Skin CRM
-              </span>
-              <span className="text-[10px] text-slate-400 truncate">Dhaka, Bangladesh</span>
-            </div>
+      <div
+        className={`flex items-center border-b border-slate-100 ${
+          isCollapsed ? 'flex-col gap-2 px-2 py-3' : 'justify-between gap-2 px-3 py-3'
+        }`}
+      >
+        <div className="flex items-center justify-center overflow-hidden min-w-0">
+          {isCollapsed ? (
+            <img
+              src="/assets/suoxi-logo-mark.png"
+              alt="SUOXI Hospital (Skin Care) ERP & CRM Software"
+              className="w-10 h-10 object-contain shrink-0"
+            />
+          ) : (
+            <img
+              src="/assets/suoxi-logo.png"
+              alt="SUOXI Hospital (Skin Care) ERP & CRM Software"
+              className="h-12 w-auto max-w-[196px] object-contain"
+            />
           )}
         </div>
 
         <button
           onClick={() => setIsCollapsed(!isCollapsed)}
-          className="p-1 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100 transition-colors cursor-pointer"
+          className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100 transition-colors cursor-pointer shrink-0"
           title={isCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+          aria-label={isCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
         >
           {isCollapsed ? <ChevronRight className="w-4 h-4" /> : <ChevronLeft className="w-4 h-4" />}
         </button>

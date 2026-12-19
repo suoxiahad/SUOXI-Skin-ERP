@@ -161,6 +161,7 @@ function addDaysToDhakaDate(days: number): string {
 export const DoctorConsultationView: React.FC = () => {
   const {
     currentUser,
+    refreshCurrentUser,
     branches,
     activeBranchId,
     setActiveBranchId,
@@ -203,7 +204,7 @@ export const DoctorConsultationView: React.FC = () => {
   // Visit & Branch Meta
   const [visitType, setVisitType] = useState<'New' | 'Follow-up' | 'Procedure Review'>('New');
   const [previousPrescriptionId, setPreviousPrescriptionId] = useState<string | undefined>(undefined);
-  const [consultationFee, setConsultationFee] = useState<number>(1000);
+  const [consultationFee, setConsultationFee] = useState<number>(() => currentUser?.consultationFeeBDT ?? 1000);
 
   // Workspace UI Controls
   const [showOnboardingGuide, setShowOnboardingGuide] = useState<boolean>(() => {
@@ -706,6 +707,10 @@ export const DoctorConsultationView: React.FC = () => {
     nextSessionDate,
     planNotes,
   ]);
+
+  useEffect(() => {
+    void refreshCurrentUser(true);
+  }, []);
 
   // Visit type -> automatic consultation fee update
   useEffect(() => {

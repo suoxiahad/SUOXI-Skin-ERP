@@ -19,7 +19,7 @@ import type { User, UserRole } from '../../src/types/index.ts';
 import { getRedisClient } from '../cache/redisClient.ts';
 import { getEncryptionMasterKey, isHostedFallbackWithoutDb } from '../config/securityConfig.ts';
 import { isPostgresConfigured, pgQuery, withPgTransaction } from '../db/pgPool.ts';
-import { extractClientIp, pgLogAuditEvent, pgLogSecurityEvent } from '../repositories/pgHelpers.ts';
+import { extractClientIp, pgLogAuditEvent, pgLogSecurityEvent, toNumber } from '../repositories/pgHelpers.ts';
 import {
   checkPersistentLoginLockout,
   clearPersistentLoginFailures,
@@ -54,6 +54,7 @@ export async function ensureUsersPasswordChangedAtColumn(): Promise<void> {
 }
 
 const LEGACY_STAFF_DEFAULT_PWD_MARKER = 'staff_default_pwd_123456_backfill';
+const REQUIRE_DEFAULT_PWD_CHANGE_MARKER = 'staff_require_default_pwd_change_v1';
 let legacyStaffPwdBackfillDone = false;
 let legacyStaffPwdBackfillPromise: Promise<void> | null = null;
 
@@ -63,48 +64,99 @@ export async function ensureLegacyStaffDefaultPasswords(): Promise<void> {
 
   legacyStaffPwdBackfillPromise = (async () => {
     try {
-      const markerCheck = await pgQuery(
-        `SELECT 1 FROM clinic_settings WHERE setting_key = $1 LIMIT 1`,
-        [LEGACY_STAFF_DEFAULT_PWD_MARKER]
+      const markerRes = await pgQuery<{ setting_key: string }>(
+        `SELECT setting_key FROM clinic_settings WHERE setting_key IN ($1, $2)`,
+        [LEGACY_STAFF_DEFAULT_PWD_MARKER, REQUIRE_DEFAULT_PWD_CHANGE_MARKER]
       );
-      if (markerCheck.rows.length > 0) {
-        legacyStaffPwdBackfillDone = true;
-        return;
+      const existingMarkers = new Set(markerRes.rows.map((r) => String(r.setting_key)));
+
+      if (!existingMarkers.has(LEGACY_STAFF_DEFAULT_PWD_MARKER)) {
+        await ensureUsersPasswordChangedAtColumn();
+        const defaultHash = await argon2.hash('123456', { type: argon2.argon2id });
+
+        await withPgTransaction(async (client) => {
+          const claim = await client.query(
+            `
+            INSERT INTO clinic_settings (setting_key, value, updated_at)
+            VALUES ($1, $2::jsonb, NOW())
+            ON CONFLICT (setting_key) DO NOTHING
+            RETURNING setting_key
+            `,
+            [
+              LEGACY_STAFF_DEFAULT_PWD_MARKER,
+              JSON.stringify({ applied: true, source: 'runtime_backfill' }),
+            ]
+          );
+
+          if ((claim.rowCount || 0) > 0) {
+            await client.query(
+              `
+              UPDATE users
+              SET password_hash = $1,
+                  must_change_password = TRUE,
+                  password_changed_at = NOW(),
+                  updated_at = NOW()
+              WHERE role <> 'super_admin'
+                 OR password_hash IS NULL
+                 OR TRIM(password_hash) = ''
+              `,
+              [defaultHash]
+            );
+          }
+        });
       }
 
-      await ensureUsersPasswordChangedAtColumn();
-      const defaultHash = await argon2.hash('123456', { type: argon2.argon2id });
-
-      await withPgTransaction(async (client) => {
-        const claim = await client.query(
-          `
-          INSERT INTO clinic_settings (setting_key, value, updated_at)
-          VALUES ($1, $2::jsonb, NOW())
-          ON CONFLICT (setting_key) DO NOTHING
-          RETURNING setting_key
-          `,
-          [
-            LEGACY_STAFF_DEFAULT_PWD_MARKER,
-            JSON.stringify({ applied: true, source: 'runtime_backfill' }),
-          ]
-        );
-
-        if ((claim.rowCount || 0) > 0) {
-          await client.query(
+      if (!existingMarkers.has(REQUIRE_DEFAULT_PWD_CHANGE_MARKER)) {
+        await ensureUsersPasswordChangedAtColumn();
+        await withPgTransaction(async (client) => {
+          const claimChangeFlag = await client.query(
             `
-            UPDATE users
-            SET password_hash = $1,
-                must_change_password = FALSE,
-                password_changed_at = NOW(),
-                updated_at = NOW()
-            WHERE role <> 'super_admin'
-               OR password_hash IS NULL
-               OR TRIM(password_hash) = ''
+            INSERT INTO clinic_settings (setting_key, value, updated_at)
+            VALUES ($1, $2::jsonb, NOW())
+            ON CONFLICT (setting_key) DO NOTHING
+            RETURNING setting_key
             `,
-            [defaultHash]
+            [
+              REQUIRE_DEFAULT_PWD_CHANGE_MARKER,
+              JSON.stringify({ applied: true, source: 'runtime_backfill' }),
+            ]
           );
-        }
-      });
+
+          if ((claimChangeFlag.rowCount || 0) > 0) {
+            const candidateUsers = await client.query<{ id: string; password_hash: string | null }>(
+              `
+              SELECT id, password_hash
+              FROM users
+              WHERE must_change_password = FALSE
+                AND password_hash IS NOT NULL
+                AND TRIM(password_hash) <> ''
+              `
+            );
+            const idsRequiringChange: string[] = [];
+            for (const candidate of candidateUsers.rows) {
+              if (!candidate.password_hash) continue;
+              try {
+                if (await argon2.verify(candidate.password_hash, '123456')) {
+                  idsRequiringChange.push(String(candidate.id));
+                }
+              } catch {
+                // Skip non-Argon2 or malformed hashes safely
+              }
+            }
+            if (idsRequiringChange.length > 0) {
+              await client.query(
+                `
+                UPDATE users
+                SET must_change_password = TRUE,
+                    updated_at = NOW()
+                WHERE id = ANY($1::text[])
+                `,
+                [idsRequiringChange]
+              );
+            }
+          }
+        });
+      }
 
       legacyStaffPwdBackfillDone = true;
     } catch (err) {
@@ -239,6 +291,7 @@ export type LoginFlowResult =
 export interface AuthedRequest extends Request {
   authUser?: User;
   sessionId?: string;
+  mustChangePassword?: boolean;
 }
 
 export function isProductionAuthEnabled(): boolean {
@@ -431,11 +484,39 @@ function mapPgUserToSessionUser(row: Record<string, unknown>): User {
     specialization: row.specialization ? String(row.specialization) : undefined,
     bmdcRegNo: row.bmdc_reg_no ? String(row.bmdc_reg_no) : undefined,
     avatarUrl: row.avatar_url ? String(row.avatar_url) : undefined,
+    consultationFeeBDT:
+      row.consultation_fee_bdt !== null && row.consultation_fee_bdt !== undefined
+        ? toNumber(row.consultation_fee_bdt)
+        : undefined,
+    followUpFeeBDT:
+      row.follow_up_fee_bdt !== null && row.follow_up_fee_bdt !== undefined
+        ? toNumber(row.follow_up_fee_bdt)
+        : undefined,
     roomNumber: row.room_number ? String(row.room_number) : undefined,
     status: (row.status as User['status']) || 'active',
     permissions: Array.isArray(row.permissions) ? (row.permissions as string[]) : [],
     designation: row.designation ? String(row.designation) : undefined,
+    isEvaluationAssistant: Boolean(row.is_evaluation_assistant),
   };
+}
+
+export async function hydratePgSessionUserProfile(user: User): Promise<User> {
+  if (!isPostgresConfigured()) return user;
+  try {
+    const res = await pgQuery<Record<string, unknown>>(
+      `SELECT * FROM users WHERE id = $1 LIMIT 1`,
+      [user.id]
+    );
+    if (res.rowCount === 0) return user;
+    const fresh = mapPgUserToSessionUser(res.rows[0]);
+    return {
+      ...user,
+      ...fresh,
+      permissions: user.permissions ?? fresh.permissions,
+    };
+  } catch {
+    return user;
+  }
 }
 
 async function checkLoginRateLimit(key: string): Promise<{ blocked: boolean; attempts: number }> {
@@ -602,7 +683,8 @@ export async function loginWithPassword(params: {
   const changedAtRaw = row.password_changed_at || row.created_at;
   const changedAtMs = changedAtRaw ? new Date(String(changedAtRaw)).getTime() : Date.now();
   const isExpired = pwdDays > 0 && Number.isFinite(changedAtMs) && Date.now() - changedAtMs > pwdDays * 86_400_000;
-  const mustChangePassword = Boolean(row.must_change_password) || isExpired;
+  const mustChangePassword =
+    Boolean(row.must_change_password) || params.password === '123456' || isExpired;
   const alreadyVerifiedToday = hasValidDailyTwoFactorCookie(params.req, user.id);
 
   if (securityPolicy.twoFactorEnforced && !alreadyVerifiedToday) {
@@ -860,15 +942,24 @@ export async function resolveSessionFromRequest(req: Request): Promise<Authentic
         const parsed = JSON.parse(raw) as AuthenticatedSession;
         const expiresAtMs = new Date(parsed.expiresAt).getTime();
         if (expiresAtMs > Date.now()) {
+          let hydratedParsed = parsed;
+          const missingDoctorFees =
+            parsed.user.role === 'doctor' &&
+            (parsed.user.consultationFeeBDT === undefined || parsed.user.followUpFeeBDT === undefined);
+          if (missingDoctorFees && isPostgresConfigured()) {
+            const freshUser = await hydratePgSessionUserProfile(parsed.user);
+            hydratedParsed = { ...parsed, user: freshUser };
+          }
           const ttlSeconds = await getSessionTimeoutSeconds();
           const targetExpiresMs = Date.now() + ttlSeconds * 1000;
-          if (targetExpiresMs - expiresAtMs >= 60_000) {
-            const nextExpiresAt = new Date(targetExpiresMs).toISOString();
-            const refreshed: AuthenticatedSession = { ...parsed, expiresAt: nextExpiresAt };
+          const shouldSlide = targetExpiresMs - expiresAtMs >= 60_000;
+          if (shouldSlide || missingDoctorFees) {
+            const nextExpiresAt = shouldSlide ? new Date(targetExpiresMs).toISOString() : parsed.expiresAt;
+            const refreshed: AuthenticatedSession = { ...hydratedParsed, expiresAt: nextExpiresAt };
             redis
               .set(`${REDIS_SESSION_PREFIX}${sessionId}`, JSON.stringify(refreshed), 'EX', ttlSeconds)
               .catch(() => {});
-            if (isPostgresConfigured()) {
+            if (shouldSlide && isPostgresConfigured()) {
               pgQuery(
                 'UPDATE active_sessions SET expires_at = $2::timestamptz, last_active_time = NOW() WHERE id = $1 AND revoked_at IS NULL',
                 [sessionId, nextExpiresAt]
@@ -876,7 +967,7 @@ export async function resolveSessionFromRequest(req: Request): Promise<Authentic
             }
             return refreshed;
           }
-          return parsed;
+          return hydratedParsed;
         }
         await redis.del(`${REDIS_SESSION_PREFIX}${sessionId}`);
         return null;
@@ -1000,12 +1091,23 @@ export async function logoutSession(req: Request, res: Response, actor?: User): 
 
 export async function changeOwnPassword(params: {
   user: User;
+  sessionId?: string;
   currentPassword: string;
   newPassword: string;
   ipAddress: string;
   deviceInfo: string;
 }): Promise<void> {
   await ensureUsersPasswordChangedAtColumn();
+  if (params.newPassword === params.currentPassword) {
+    const err = new Error('New password must be different from your current or default password') as Error & {
+      statusCode?: number;
+      code?: string;
+    };
+    err.statusCode = 400;
+    err.code = 'WEAK_PASSWORD';
+    throw err;
+  }
+
   const securityPolicy = await getSecurityPolicySnapshot();
   const minLen = Math.max(6, Number(securityPolicy.minPasswordLength || 8));
 
@@ -1049,11 +1151,35 @@ export async function changeOwnPassword(params: {
     throw err;
   }
 
-  const newHash = await argon2.hash(params.newPassword);
+  const newHash = await argon2.hash(params.newPassword, { type: argon2.argon2id });
   await pgQuery(
     'UPDATE users SET password_hash = $2, must_change_password = FALSE, password_changed_at = NOW(), updated_at = NOW() WHERE id = $1',
     [params.user.id, newHash]
   );
+
+  if (params.sessionId) {
+    const redis = getRedisClient();
+    if (redis) {
+      try {
+        const raw = await redis.get(`${REDIS_SESSION_PREFIX}${params.sessionId}`);
+        if (raw) {
+          const parsed = JSON.parse(raw) as AuthenticatedSession;
+          const remainingSec = Math.max(
+            60,
+            Math.floor((new Date(parsed.expiresAt).getTime() - Date.now()) / 1000)
+          );
+          await redis.set(
+            `${REDIS_SESSION_PREFIX}${params.sessionId}`,
+            JSON.stringify({ ...parsed, mustChangePassword: false }),
+            'EX',
+            remainingSec
+          );
+        }
+      } catch {
+        // Non-fatal: PG fallback also resolves must_change_password = FALSE
+      }
+    }
+  }
 
   await pgLogSecurityEvent(
     params.user,
