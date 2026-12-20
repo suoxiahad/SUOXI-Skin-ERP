@@ -49,6 +49,7 @@ import type { CommissionRuleDto, ReferrerDto } from '@suoxi/shared-types';
 import { formatBDT, formatDateDhaka } from '../../../utils/format.ts';
 import { A4InvoiceModal } from './A4InvoiceModal.tsx';
 import { canApproveUnlimitedDiscount } from '../../../utils/rbac.ts';
+import { GlassyOtpPanel, type GlassyOtpPhase } from '../../common/GlassyOtpPanel.tsx';
 
 interface CartItem {
   id: string;
@@ -194,7 +195,16 @@ export const POSBillingCounterView: React.FC = () => {
   const [managerOtpCode, setManagerOtpCode] = useState('');
   const [isRequestingOtp, setIsRequestingOtp] = useState(false);
   const [isVerifyingOtp, setIsVerifyingOtp] = useState(false);
+  const [otpPhase, setOtpPhase] = useState<GlassyOtpPhase>('idle');
   const [otpError, setOtpError] = useState<string | null>(null);
+  const otpTimersRef = React.useRef<number[]>([]);
+
+  useEffect(() => {
+    return () => {
+      otpTimersRef.current.forEach((id) => window.clearTimeout(id));
+      otpTimersRef.current = [];
+    };
+  }, []);
   const [discountApproval, setDiscountApproval] = useState<{
     approvalToken: string;
     approverId: string;
@@ -728,6 +738,7 @@ export const POSBillingCounterView: React.FC = () => {
       });
       setOtpChallenge(challenge);
       setManagerOtpCode('');
+      setOtpPhase('idle');
       addToast({
         type: 'info',
         title: isBn ? 'ম্যানেজার OTP পাঠানো হয়েছে' : 'Manager OTP Sent',
@@ -742,40 +753,57 @@ export const POSBillingCounterView: React.FC = () => {
     }
   };
 
-  const handleVerifyManagerOtp = async () => {
-    if (!otpChallenge) return;
-    const cleaned = managerOtpCode.replace(/\D/g, '').slice(0, 6);
+  const handleVerifyManagerOtp = async (submittedCode?: string) => {
+    if (!otpChallenge || otpPhase !== 'idle') return;
+    const cleaned = (submittedCode ?? managerOtpCode).replace(/\D/g, '').slice(0, 6);
     if (cleaned.length !== 6) {
       setOtpError(isBn ? '৬ সংখ্যার সঠিক OTP দিন।' : 'Enter the 6-digit Manager OTP.');
       return;
     }
+    otpTimersRef.current.forEach((id) => window.clearTimeout(id));
+    otpTimersRef.current = [];
     setOtpError(null);
     setIsVerifyingOtp(true);
+    setOtpPhase('verifying');
     try {
       const verified = await api.invoices.verifyDiscountOtp({
         challengeId: otpChallenge.challengeId,
         otpCode: cleaned,
       });
-      setDiscountApproval({
-        approvalToken: verified.approvalToken,
-        approverId: verified.approverId,
-        approverName: verified.approverName,
-        authorizedDiscountPercent: verified.authorizedDiscountPercent,
-        authorizedDiscountBDT: verified.authorizedDiscountBDT,
-      });
-      setOtpChallenge(null);
-      setManagerOtpCode('');
-      addToast({
-        type: 'success',
-        title: isBn ? 'ডিসকাউন্ট অনুমোদিত হয়েছে' : 'Discount Approved via Manager OTP',
-        description: `${verified.approverName} approved up to ${verified.authorizedDiscountPercent}% (${formatBDT(
-          verified.authorizedDiscountBDT
-        )}).`,
-      });
+      setOtpPhase('connected');
+      const t1 = window.setTimeout(() => {
+        setOtpPhase('merging');
+        const t2 = window.setTimeout(() => {
+          setDiscountApproval({
+            approvalToken: verified.approvalToken,
+            approverId: verified.approverId,
+            approverName: verified.approverName,
+            authorizedDiscountPercent: verified.authorizedDiscountPercent,
+            authorizedDiscountBDT: verified.authorizedDiscountBDT,
+          });
+          setOtpChallenge(null);
+          setManagerOtpCode('');
+          setOtpPhase('idle');
+          setIsVerifyingOtp(false);
+          addToast({
+            type: 'success',
+            title: isBn ? 'ডিসকাউন্ট অনুমোদিত হয়েছে' : 'Discount Approved via Manager OTP',
+            description: `${verified.approverName} approved up to ${verified.authorizedDiscountPercent}% (${formatBDT(
+              verified.authorizedDiscountBDT
+            )}).`,
+          });
+        }, 360);
+        otpTimersRef.current.push(t2);
+      }, 360);
+      otpTimersRef.current.push(t1);
     } catch (err: any) {
+      setOtpPhase('error');
       setOtpError(err?.message || 'Invalid or expired Manager OTP.');
-    } finally {
       setIsVerifyingOtp(false);
+      const tReset = window.setTimeout(() => {
+        setOtpPhase('idle');
+      }, 720);
+      otpTimersRef.current.push(tReset);
     }
   };
 
@@ -2328,46 +2356,24 @@ export const POSBillingCounterView: React.FC = () => {
                           <span className="font-mono text-slate-500">Valid {otpChallenge.expiresInMinutes}m</span>
                         </div>
 
-                        {otpChallenge.previewOtp && (
-                          <div className="flex items-center justify-between px-2 py-1 rounded bg-white border border-amber-200 text-[10px] text-slate-700">
-                            <span>SMS Gateway not active — Preview OTP:</span>
-                            <button
-                              type="button"
-                              onClick={() => setManagerOtpCode(otpChallenge.previewOtp || '')}
-                              className="font-mono font-bold text-amber-800 hover:underline cursor-pointer"
-                              title="Click to fill OTP"
-                            >
-                              {otpChallenge.previewOtp}
-                            </button>
-                          </div>
-                        )}
-
-                        <div className="flex items-center gap-1.5">
-                          <input
-                            type="text"
-                            inputMode="numeric"
-                            maxLength={6}
-                            value={managerOtpCode}
-                            onChange={(e) => {
-                              setManagerOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6));
-                              if (otpError) setOtpError(null);
-                            }}
-                            placeholder={isBn ? '৬ সংখ্যার OTP দিন' : 'Enter 6-digit OTP'}
-                            className="flex-1 px-2.5 py-1.5 bg-white border border-amber-300 rounded-lg font-mono text-xs tracking-widest text-slate-900 focus:outline-none focus:ring-1 focus:ring-[#0DA54F]"
-                          />
-                          <button
-                            type="button"
-                            onClick={handleVerifyManagerOtp}
-                            disabled={isVerifyingOtp || managerOtpCode.length !== 6}
-                            className="px-3 py-1.5 rounded-lg bg-[#0DA54F] hover:bg-[#0b8841] disabled:bg-slate-300 text-white text-[11px] font-bold whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-                          >
-                            {isVerifyingOtp ? 'Verifying...' : isBn ? 'যাচাই করুন' : 'Verify OTP'}
-                          </button>
-                        </div>
+                        <GlassyOtpPanel
+                          variant="compact"
+                          value={managerOtpCode}
+                          onChange={setManagerOtpCode}
+                          phase={otpPhase}
+                          errorMessage={otpError}
+                          onClearError={() => setOtpError(null)}
+                          onSubmit={handleVerifyManagerOtp}
+                          previewOtp={otpChallenge.previewOtp}
+                          submitLabel="Verify OTP"
+                          verifyingLabel="Verifying..."
+                          disabled={isVerifyingOtp && otpPhase === 'idle'}
+                          isBn={isBn}
+                        />
                       </div>
                     )}
 
-                    {otpError && (
+                    {!otpChallenge && otpError && (
                       <p className="text-[10px] font-semibold text-rose-700 flex items-center gap-1">
                         <AlertCircle className="w-3 h-3 shrink-0" />
                         <span>{otpError}</span>

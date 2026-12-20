@@ -188,6 +188,75 @@ samp {
   animation: suoxiErrorShake 320ms cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
 }
 
+@keyframes glassyOtpCaret {
+  0%, 45% { opacity: 1; }
+  50%, 100% { opacity: 0; }
+}
+
+@keyframes glassyOtpBeamDraw {
+  from { stroke-dashoffset: 1; opacity: 0.25; }
+  to { stroke-dashoffset: 0; opacity: 1; }
+}
+
+@keyframes glassyOtpOrbPop {
+  0% { transform: scale(0.35); opacity: 0; }
+  65% { transform: scale(1.1); opacity: 1; }
+  100% { transform: scale(1); opacity: 1; }
+}
+
+@keyframes glassyOtpCheckDraw {
+  from { stroke-dashoffset: 28; }
+  to { stroke-dashoffset: 0; }
+}
+
+@keyframes glassyOtpReveal {
+  0% { opacity: 0; filter: blur(8px); transform: translateY(10px); }
+  100% { opacity: 1; filter: blur(0); transform: translateY(0); }
+}
+
+@keyframes glassyOtpRingPulse {
+  0% { transform: scale(0.88); opacity: 0.55; }
+  100% { transform: scale(1.65); opacity: 0; }
+}
+
+@keyframes glassyOtpShimmer {
+  0% { background-position: -140% 0; }
+  100% { background-position: 140% 0; }
+}
+
+.animate-otp-caret {
+  animation: glassyOtpCaret 1s steps(1, end) infinite;
+}
+
+.animate-otp-beam {
+  stroke-dasharray: 1;
+  stroke-dashoffset: 1;
+  animation: glassyOtpBeamDraw 420ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-otp-orb {
+  animation: glassyOtpOrbPop 460ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-otp-check {
+  stroke-dasharray: 28;
+  stroke-dashoffset: 28;
+  animation: glassyOtpCheckDraw 360ms cubic-bezier(0.22, 1, 0.36, 1) 140ms forwards;
+}
+
+.animate-otp-reveal {
+  animation: glassyOtpReveal 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-otp-ring {
+  animation: glassyOtpRingPulse 900ms cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+.animate-otp-shimmer {
+  background-size: 220% 100%;
+  animation: glassyOtpShimmer 1.15s linear infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-suoxi-enter,
   .animate-suoxi-drawer,
@@ -196,7 +265,14 @@ samp {
   .animate-suoxi-mesh-b,
   .animate-suoxi-orbit,
   .animate-suoxi-stagger,
-  .animate-suoxi-shake {
+  .animate-suoxi-shake,
+  .animate-otp-caret,
+  .animate-otp-beam,
+  .animate-otp-orb,
+  .animate-otp-check,
+  .animate-otp-reveal,
+  .animate-otp-ring,
+  .animate-otp-shimmer {
     animation: none !important;
   }
 }

@@ -42,7 +42,14 @@ interface AppContextType {
     previewOtp?: string;
     mustChangePassword?: boolean;
   }>;
-  verifyTwoFactor: (challengeId: string, otpCode: string) => Promise<{ mustChangePassword?: boolean }>;
+  verifyTwoFactor: (
+    challengeId: string,
+    otpCode: string,
+    options?: { deferCommit?: boolean }
+  ) => Promise<{
+    mustChangePassword?: boolean;
+    commitSession?: () => Promise<{ mustChangePassword: boolean }>;
+  }>;
   logout: () => Promise<void>;
   branches: Branch[];
   activeBranchId: string;
@@ -828,8 +835,18 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     return finalizeAuthenticatedSession(result.user, result.mustChangePassword);
   };
 
-  const verifyTwoFactor = async (challengeId: string, otpCode: string) => {
+  const verifyTwoFactor = async (
+    challengeId: string,
+    otpCode: string,
+    options?: { deferCommit?: boolean }
+  ) => {
     const result = await api.auth.verify2FA(challengeId, otpCode);
+    if (options?.deferCommit) {
+      return {
+        mustChangePassword: Boolean(result.mustChangePassword),
+        commitSession: () => finalizeAuthenticatedSession(result.user, result.mustChangePassword),
+      };
+    }
     return finalizeAuthenticatedSession(result.user, result.mustChangePassword);
   };
 

@@ -19,6 +19,7 @@ import {
 import { useApp } from '../../context/AppContext.tsx';
 import { api } from '../../api/client.ts';
 import { PWAInstallButton } from '../common/PWAInstallButton.tsx';
+import { GlassyOtpPanel, type GlassyOtpPhase } from '../common/GlassyOtpPanel.tsx';
 
 interface WarningPopupState {
   title: string;
@@ -57,7 +58,22 @@ export const StaffLoginView: React.FC = () => {
     previewOtp?: string;
   } | null>(null);
   const [otpCode, setOtpCode] = useState('');
-  const [verifyingOtp, setVerifyingOtp] = useState(false);
+  const [otpPhase, setOtpPhase] = useState<GlassyOtpPhase>('idle');
+  const [otpError, setOtpError] = useState<string | null>(null);
+  const pending2FACommitRef = useRef<{
+    mustChangePassword?: boolean;
+    commitSession?: () => Promise<{ mustChangePassword: boolean }>;
+  } | null>(null);
+  const otpTimersRef = useRef<number[]>([]);
+
+  const clearOtpTimers = () => {
+    otpTimersRef.current.forEach((id) => window.clearTimeout(id));
+    otpTimersRef.current = [];
+  };
+
+  useEffect(() => {
+    return () => clearOtpTimers();
+  }, []);
 
   // First-login mandatory password rotation state
   const [manualCurrentPassword, setManualCurrentPassword] = useState('');
@@ -146,30 +162,66 @@ export const StaffLoginView: React.FC = () => {
     }
   };
 
-  const handleVerifyOtp = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!twoFactorChallenge) return;
+  const handleVerifyOtp = async (submittedCode?: string) => {
+    if (!twoFactorChallenge || otpPhase !== 'idle') return;
     setWarningPopup(null);
-    const cleanedOtp = otpCode.replace(/\D/g, '').slice(0, 6);
+    setOtpError(null);
+    const cleanedOtp = (submittedCode ?? otpCode).replace(/\D/g, '').slice(0, 6);
     if (cleanedOtp.length !== 6) {
-      showWarning('Invalid Code Format', 'Please enter the 6-digit verification code sent to your mobile.');
+      setOtpError('Please enter all 6 digits of your verification code.');
       return;
     }
 
-    setVerifyingOtp(true);
+    clearOtpTimers();
+    setOtpPhase('verifying');
+    const startedAt = Date.now();
     try {
-      const res = await verifyTwoFactor(twoFactorChallenge.challengeId, cleanedOtp);
-      setTwoFactorChallenge(null);
-      setOtpCode('');
-      if (!res?.mustChangePassword) {
-        setPassword('');
-      }
+      const res = await verifyTwoFactor(twoFactorChallenge.challengeId, cleanedOtp, {
+        deferCommit: true,
+      });
+      pending2FACommitRef.current = res;
+
+      // Ensure the 3x2 verifying morph has a beat to settle smoothly
+      const elapsed = Date.now() - startedAt;
+      const waitBeforeBeam = Math.max(0, 420 - elapsed);
+
+      const t1 = window.setTimeout(() => {
+        setOtpPhase('connected');
+        const t2 = window.setTimeout(() => {
+          setOtpPhase('merging');
+          const t3 = window.setTimeout(() => {
+            setOtpPhase('verified');
+          }, 520);
+          otpTimersRef.current.push(t3);
+        }, 720);
+        otpTimersRef.current.push(t2);
+      }, waitBeforeBeam);
+      otpTimersRef.current.push(t1);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Verification failed.';
-      showWarning('2FA Verification Failed', msg);
-    } finally {
-      setVerifyingOtp(false);
+      setOtpPhase('error');
+      setOtpError(msg);
+      const tReset = window.setTimeout(() => {
+        setOtpPhase('idle');
+      }, 820);
+      otpTimersRef.current.push(tReset);
     }
+  };
+
+  const handleContinueAfterOtp = async () => {
+    clearOtpTimers();
+    const pending = pending2FACommitRef.current;
+    pending2FACommitRef.current = null;
+    if (pending?.commitSession) {
+      const committed = await pending.commitSession();
+      if (!committed?.mustChangePassword) {
+        setPassword('');
+      }
+    }
+    setTwoFactorChallenge(null);
+    setOtpCode('');
+    setOtpError(null);
+    setOtpPhase('idle');
   };
 
   const handlePasswordUpdate = async (e: React.FormEvent) => {
@@ -606,78 +658,39 @@ export const StaffLoginView: React.FC = () => {
             </div>
           ) : twoFactorChallenge ? (
             /* -----------------------------------------------------------------
-               2FA SMS OTP VERIFICATION STEP
+               2FA SMS OTP VERIFICATION STEP (Glassy OTP V15 6-Digit Matrix)
                ----------------------------------------------------------------- */
-            <div>
-              <div className="mb-6">
-                <p className="text-[11px] font-bold uppercase tracking-wider text-[#0DA54F] mb-1.5">
-                  Two-Factor Security Verification
-                </p>
-                <h2 className="text-2xl font-bold tracking-tight text-slate-900">
-                  Enter 6-digit OTP
-                </h2>
-                <p className="mt-1.5 text-xs sm:text-sm text-slate-500 leading-relaxed">
-                  A one-time verification code was dispatched to <span className="font-semibold text-slate-700">{twoFactorChallenge.maskedPhone}</span>. Expires in {twoFactorChallenge.expiresInMinutes} min.
-                </p>
-                {twoFactorChallenge.previewOtp && (
-                  <div className="mt-3 px-3 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 flex items-center justify-between gap-2">
-                    <span>Preview Verification Code:</span>
-                    <span className="font-mono font-bold tracking-widest text-sm">{twoFactorChallenge.previewOtp}</span>
-                  </div>
-                )}
-              </div>
-
-              <form onSubmit={handleVerifyOtp} className="space-y-4">
-                <div>
-                  <label
-                    htmlFor="staff-2fa-otp"
-                    className="block text-xs font-semibold text-slate-700 mb-1.5"
-                  >
-                    6-Digit Verification Code
-                  </label>
-                  <div className="relative group">
-                    <ShieldCheck className="w-4 h-4 text-slate-400 group-focus-within:text-[#0DA54F] transition-colors duration-150 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                    <input
-                      id="staff-2fa-otp"
-                      type="text"
-                      inputMode="numeric"
-                      autoComplete="one-time-code"
-                      maxLength={6}
-                      required
-                      autoFocus
-                      value={otpCode}
-                      onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                      placeholder="123456"
-                      className="w-full h-11 pl-10 pr-4 text-base font-mono font-bold tracking-[0.35em] bg-slate-50/60 focus:bg-white border border-slate-200 rounded-xl text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-4 focus:ring-[#0DA54F]/12 focus:border-[#0DA54F] transition-all duration-150"
-                    />
-                  </div>
-                </div>
-
-                <button
-                  type="submit"
-                  disabled={verifyingOtp}
-                  className="w-full h-11 px-5 rounded-xl bg-gradient-to-r from-[#0DA54F] to-[#087A3B] hover:from-[#0b9446] hover:to-[#076631] active:scale-[0.99] disabled:opacity-60 text-white text-sm font-semibold flex items-center justify-center gap-2 transition-all duration-150 shadow-md shadow-emerald-600/20 cursor-pointer"
-                >
-                  {verifyingOtp ? (
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                  ) : (
-                    <CheckCircle2 className="w-4 h-4" />
-                  )}
-                  <span>{verifyingOtp ? 'Verifying OTP...' : 'Verify & Enter Workspace'}</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setTwoFactorChallenge(null);
-                    setOtpCode('');
-                  }}
-                  className="w-full h-10 px-4 rounded-xl border border-slate-200 text-slate-600 hover:bg-slate-50 text-xs font-semibold transition-colors cursor-pointer"
-                >
-                  Back to Sign In
-                </button>
-              </form>
-            </div>
+            <GlassyOtpPanel
+              variant="full"
+              value={otpCode}
+              onChange={setOtpCode}
+              phase={otpPhase}
+              errorMessage={otpError}
+              onClearError={() => setOtpError(null)}
+              onSubmit={handleVerifyOtp}
+              title="Verify your identity"
+              subtitle="Enter the 6-digit security code dispatched to"
+              maskedPhone={twoFactorChallenge.maskedPhone}
+              expiresInMinutes={twoFactorChallenge.expiresInMinutes}
+              previewOtp={twoFactorChallenge.previewOtp}
+              submitLabel="Verify code"
+              verifyingLabel="Verifying..."
+              backLabel="Back to Sign In"
+              onBack={() => {
+                clearOtpTimers();
+                pending2FACommitRef.current = null;
+                setTwoFactorChallenge(null);
+                setOtpCode('');
+                setOtpError(null);
+                setOtpPhase('idle');
+              }}
+              verifiedTitle="You're verified"
+              verifiedSubtitle="Your mobile code is confirmed and your SUOXI workspace session is ready."
+              continueLabel="Continue to Workspace"
+              onContinue={() => {
+                void handleContinueAfterOtp();
+              }}
+            />
           ) : (
             /* -----------------------------------------------------------------
                STANDARD STAFF SIGN-IN FLOW (EMPLOYEE ID + PASSWORD)
