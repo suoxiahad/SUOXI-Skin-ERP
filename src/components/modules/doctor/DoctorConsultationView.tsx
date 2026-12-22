@@ -81,6 +81,10 @@ import { AssistantEvaluationDrawer } from './AssistantEvaluationDrawer.tsx';
 import { PENDING_PROTOCOL_STORAGE_KEY } from './RxProtocolsView.tsx';
 import { ClinicalPresetsManager, type PresetSectionKey } from './ClinicalPresetsManager.tsx';
 import {
+  groupInvestigationCategories,
+  resolveInvestigationItems,
+} from '../../../constants/clinicalPresetsDefaults.ts';
+import {
   canCreateConsultation,
   canUpdateConsultation,
   canCreatePrescription,
@@ -272,7 +276,8 @@ export const DoctorConsultationView: React.FC = () => {
 
   // Prescription & Procedures Column State (Center)
   const [selectedProcedureDrafts, setSelectedProcedureDrafts] = useState<SelectedProcedureDraft[]>([]);
-  const [selectedProcedureCategory, setSelectedProcedureCategory] = useState<string>('all');
+  const [selectedProcedureCategory, setSelectedProcedureCategory] = useState<string>('');
+  const [selectedInvestigationCategory, setSelectedInvestigationCategory] = useState<string>('');
   const [customProcedureInput, setCustomProcedureInput] = useState('');
   const [isPushingCashier, setIsPushingCashier] = useState(false);
   const categoryStripRef = useRef<HTMLDivElement | null>(null);
@@ -282,6 +287,35 @@ export const DoctorConsultationView: React.FC = () => {
     scrollLeft: 0,
     dragged: false,
   });
+  const invCategoryStripRef = useRef<HTMLDivElement | null>(null);
+  const invCategoryDragRef = useRef({
+    isDown: false,
+    startX: 0,
+    scrollLeft: 0,
+    dragged: false,
+  });
+
+  const investigationItems = useMemo(
+    () => resolveInvestigationItems(clinicalPresets),
+    [clinicalPresets]
+  );
+
+  const investigationCategories = useMemo(
+    () => groupInvestigationCategories(investigationItems),
+    [investigationItems]
+  );
+
+  const activeInvestigationCategory = useMemo(() => {
+    if (investigationCategories.length === 0) return '';
+    return investigationCategories.some((c) => c.name === selectedInvestigationCategory)
+      ? selectedInvestigationCategory
+      : investigationCategories[0].name;
+  }, [investigationCategories, selectedInvestigationCategory]);
+
+  const filteredInvestigationItems = useMemo(() => {
+    if (!activeInvestigationCategory) return [];
+    return investigationItems.filter((item) => item.category === activeInvestigationCategory);
+  }, [investigationItems, activeInvestigationCategory]);
 
   const recommendedProcedures = useMemo(
     () =>
@@ -312,19 +346,19 @@ export const DoctorConsultationView: React.FC = () => {
     return Array.from(counts.entries()).map(([name, count]) => ({ name, count }));
   }, [liveProcedures]);
 
-  const duplicateProcedureNames = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const proc of liveProcedures) {
-      const key = proc.name.trim().toLowerCase();
-      counts.set(key, (counts.get(key) || 0) + 1);
-    }
-    return counts;
-  }, [liveProcedures]);
+  const activeProcedureCategory = useMemo(() => {
+    if (procedureCategories.length === 0) return '';
+    return procedureCategories.some((c) => c.name === selectedProcedureCategory)
+      ? selectedProcedureCategory
+      : procedureCategories[0].name;
+  }, [procedureCategories, selectedProcedureCategory]);
 
   const filteredLiveProcedures = useMemo(() => {
-    if (selectedProcedureCategory === 'all') return liveProcedures;
-    return liveProcedures.filter((p) => (p.category || 'Clinical Procedure') === selectedProcedureCategory);
-  }, [liveProcedures, selectedProcedureCategory]);
+    if (!activeProcedureCategory) return [];
+    return liveProcedures.filter(
+      (p) => (p.category || 'Clinical Procedure') === activeProcedureCategory
+    );
+  }, [liveProcedures, activeProcedureCategory]);
 
   useEffect(() => {
     const el = categoryStripRef.current;
@@ -339,6 +373,20 @@ export const DoctorConsultationView: React.FC = () => {
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
   }, [procedureCategories.length, visibleSections.procedures]);
+
+  useEffect(() => {
+    const el = invCategoryStripRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (el.scrollWidth <= el.clientWidth) return;
+      if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+        e.preventDefault();
+        el.scrollLeft += e.deltaY;
+      }
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [investigationCategories.length]);
 
   const toggleLiveProcedure = (proc: LiveProcedureOption) => {
     setSelectedProcedureDrafts((prev) => {
@@ -2306,30 +2354,117 @@ export const DoctorConsultationView: React.FC = () => {
               </div>
             </div>
 
-            {clinicalPresets.investigationChips.length === 0 ? (
+            {investigationItems.length === 0 ? (
               <p className="text-[11px] text-slate-400 italic">
-                No quick chips saved. Click Edit to add chips.
+                No quick chips saved. Click Edit to add categorized investigations.
               </p>
             ) : (
-              <div className="flex flex-wrap gap-1.5">
-                {clinicalPresets.investigationChips.map((test) => {
-                  const active = investigations.toLowerCase().includes(test.toLowerCase());
-                  return (
-                    <button
-                      key={test}
-                      type="button"
-                      onClick={() => appendTextLine(investigations, setInvestigations, test)}
-                      className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-all cursor-pointer ${
-                        active
-                          ? 'bg-emerald-50 text-[#0DA54F] border-emerald-300 font-semibold'
-                          : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
-                      }`}
-                    >
-                      + {test}
-                    </button>
-                  );
-                })}
-              </div>
+              <>
+                {/* Horizontal Draggable Investigation Category Filter Bar (No "All" filter) */}
+                <div className="relative flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      invCategoryStripRef.current?.scrollBy({ left: -180, behavior: 'smooth' })
+                    }
+                    aria-label="Scroll investigation categories left"
+                    className="w-7 h-7 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-500 flex items-center justify-center shrink-0 cursor-pointer transition-colors"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" />
+                  </button>
+
+                  <div
+                    ref={invCategoryStripRef}
+                    onMouseDown={(e) => {
+                      const el = invCategoryStripRef.current;
+                      if (!el) return;
+                      invCategoryDragRef.current = {
+                        isDown: true,
+                        startX: e.clientX,
+                        scrollLeft: el.scrollLeft,
+                        dragged: false,
+                      };
+                    }}
+                    onMouseMove={(e) => {
+                      const el = invCategoryStripRef.current;
+                      const st = invCategoryDragRef.current;
+                      if (!el || !st.isDown) return;
+                      const dx = e.clientX - st.startX;
+                      if (Math.abs(dx) > 4) {
+                        st.dragged = true;
+                        el.scrollLeft = st.scrollLeft - dx;
+                      }
+                    }}
+                    onMouseUp={() => {
+                      invCategoryDragRef.current.isDown = false;
+                      requestAnimationFrame(() => {
+                        invCategoryDragRef.current.dragged = false;
+                      });
+                    }}
+                    onMouseLeave={() => {
+                      invCategoryDragRef.current.isDown = false;
+                      invCategoryDragRef.current.dragged = false;
+                    }}
+                    className="flex-1 flex items-center gap-1.5 overflow-x-auto select-none cursor-grab active:cursor-grabbing py-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                  >
+                    {investigationCategories.map((cat) => {
+                      const isActiveCat = activeInvestigationCategory === cat.name;
+                      return (
+                        <button
+                          key={cat.name}
+                          type="button"
+                          onClick={() => {
+                            if (invCategoryDragRef.current.dragged) return;
+                            setSelectedInvestigationCategory(cat.name);
+                          }}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                            isActiveCat
+                              ? 'bg-[#0DA54F] text-white border-[#0DA54F]'
+                              : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                          }`}
+                        >
+                          {cat.name}{' '}
+                          <span className="opacity-75 tabular-nums ml-0.5">({cat.count})</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      invCategoryStripRef.current?.scrollBy({ left: 180, behavior: 'smooth' })
+                    }
+                    aria-label="Scroll investigation categories right"
+                    className="w-7 h-7 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-500 flex items-center justify-center shrink-0 cursor-pointer transition-colors"
+                  >
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                {/* Filtered Investigation Chips */}
+                <div className="flex flex-wrap gap-1.5">
+                  {filteredInvestigationItems.map((item) => {
+                    const active = investigations
+                      .toLowerCase()
+                      .includes(item.label.toLowerCase());
+                    return (
+                      <button
+                        key={`${item.category}-${item.label}`}
+                        type="button"
+                        onClick={() => appendTextLine(investigations, setInvestigations, item.label)}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-all cursor-pointer ${
+                          active
+                            ? 'bg-emerald-50 text-[#0DA54F] border-emerald-300 font-semibold'
+                            : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                        }`}
+                      >
+                        + {item.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </>
             )}
 
             <textarea
@@ -2713,23 +2848,8 @@ export const DoctorConsultationView: React.FC = () => {
                       }}
                       className="flex-1 flex items-center gap-1.5 overflow-x-auto select-none cursor-grab active:cursor-grabbing py-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
                     >
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (categoryDragRef.current.dragged) return;
-                          setSelectedProcedureCategory('all');
-                        }}
-                        className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                          selectedProcedureCategory === 'all'
-                            ? 'bg-slate-900 text-white border-slate-900'
-                            : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
-                        }`}
-                      >
-                        All <span className="opacity-75 tabular-nums ml-0.5">({liveProcedures.length})</span>
-                      </button>
-
                       {procedureCategories.map((cat) => {
-                        const isActiveCat = selectedProcedureCategory === cat.name;
+                        const isActiveCat = activeProcedureCategory === cat.name;
                         return (
                           <button
                             key={cat.name}
@@ -2767,8 +2887,6 @@ export const DoctorConsultationView: React.FC = () => {
                   <div className="flex flex-wrap gap-1.5">
                     {filteredLiveProcedures.map((proc) => {
                       const selected = selectedProcedureDrafts.some((d) => d.key === proc.id);
-                      const hasDuplicateName =
-                        (duplicateProcedureNames.get(proc.name.trim().toLowerCase()) || 0) > 1;
                       return (
                         <button
                           key={proc.id}
@@ -2783,15 +2901,6 @@ export const DoctorConsultationView: React.FC = () => {
                         >
                           {selected && <Check className="w-3 h-3 shrink-0" />}
                           <span>{proc.name}</span>
-                          {hasDuplicateName && selectedProcedureCategory === 'all' && (
-                            <span
-                              className={`text-[10px] ${
-                                selected ? 'text-emerald-100' : 'text-slate-500'
-                              }`}
-                            >
-                              · {proc.category}
-                            </span>
-                          )}
                           <span
                             className={`text-[10px] font-mono tabular-nums ${
                               selected ? 'text-emerald-100' : 'text-slate-400'

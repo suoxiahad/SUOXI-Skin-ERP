@@ -15,8 +15,18 @@ import {
 import { useApp } from '../../../context/AppContext.tsx';
 import { api } from '../../../api/client.ts';
 import { canManageClinicalPresets } from '../../../utils/rbac.ts';
-import type { ClinicalDeskPresets, PastHistoryPresetItem } from '../../../types/index.ts';
-import { DEFAULT_CLINICAL_PRESETS } from '../../../constants/clinicalPresetsDefaults.ts';
+import type {
+  ClinicalDeskPresets,
+  InvestigationPresetItem,
+  PastHistoryPresetItem,
+} from '../../../types/index.ts';
+import {
+  DEFAULT_CLINICAL_PRESETS,
+  DEFAULT_INVESTIGATION_CATEGORY,
+  DEFAULT_INVESTIGATION_ITEMS,
+  groupInvestigationCategories,
+  resolveInvestigationItems,
+} from '../../../constants/clinicalPresetsDefaults.ts';
 
 export type PresetSectionKey =
   | 'complaintChips'
@@ -109,11 +119,18 @@ export const ClinicalPresetsManager: React.FC<ClinicalPresetsManagerProps> = ({
   // Add New State
   const [newItemText, setNewItemText] = useState('');
   const [newItemCritical, setNewItemCritical] = useState(false);
+  const [newInvestigationCategory, setNewInvestigationCategory] = useState<string>(
+    DEFAULT_INVESTIGATION_ITEMS[0]?.category || DEFAULT_INVESTIGATION_CATEGORY
+  );
+  const [isAddingNewCategory, setIsAddingNewCategory] = useState(false);
+  const [customCategoryInput, setCustomCategoryInput] = useState('');
+  const [investigationFilterCategory, setInvestigationFilterCategory] = useState<string>('');
 
   // Inline Edit State
   const [editingIndex, setEditingIndex] = useState<number | null>(null);
   const [editText, setEditText] = useState('');
   const [editCritical, setEditCritical] = useState(false);
+  const [editCategory, setEditCategory] = useState('');
 
   // Reset confirmation
   const [confirmReset, setConfirmReset] = useState(false);
@@ -122,6 +139,8 @@ export const ClinicalPresetsManager: React.FC<ClinicalPresetsManagerProps> = ({
     setActiveSection(initialSection);
     setEditingIndex(null);
     setConfirmReset(false);
+    setIsAddingNewCategory(false);
+    setCustomCategoryInput('');
   }, [initialSection]);
 
   useEffect(() => {
@@ -186,7 +205,35 @@ export const ClinicalPresetsManager: React.FC<ClinicalPresetsManagerProps> = ({
     }
   };
 
+  const investigationItems = useMemo(() => resolveInvestigationItems(presets), [presets]);
+  const investigationCategories = useMemo(
+    () => groupInvestigationCategories(investigationItems),
+    [investigationItems]
+  );
+
+  // Keep selected investigation category valid when categories change
+  useEffect(() => {
+    if (investigationCategories.length === 0) {
+      if (investigationFilterCategory) setInvestigationFilterCategory('');
+      return;
+    }
+    const stillExists = investigationCategories.some((c) => c.name === investigationFilterCategory);
+    if (!investigationFilterCategory || !stillExists) {
+      setInvestigationFilterCategory(investigationCategories[0].name);
+    }
+    const addStillExists = investigationCategories.some((c) => c.name === newInvestigationCategory);
+    if (!isAddingNewCategory && (!newInvestigationCategory || !addStillExists)) {
+      setNewInvestigationCategory(investigationCategories[0].name);
+    }
+  }, [
+    investigationCategories,
+    investigationFilterCategory,
+    newInvestigationCategory,
+    isAddingNewCategory,
+  ]);
+
   const getSectionCount = (key: PresetSectionKey): number => {
+    if (key === 'investigationChips') return investigationItems.length;
     return presets[key]?.length || 0;
   };
 
@@ -196,6 +243,15 @@ export const ClinicalPresetsManager: React.FC<ClinicalPresetsManagerProps> = ({
         index: idx,
         label: item.label,
         critical: item.critical,
+        category: '',
+      }));
+    }
+    if (activeSection === 'investigationChips') {
+      return investigationItems.map((item, idx) => ({
+        index: idx,
+        label: item.label,
+        critical: false,
+        category: item.category,
       }));
     }
     const arr = presets[activeSection] as string[];
@@ -203,14 +259,40 @@ export const ClinicalPresetsManager: React.FC<ClinicalPresetsManagerProps> = ({
       index: idx,
       label,
       critical: false,
+      category: '',
     }));
-  }, [presets, activeSection]);
+  }, [presets, activeSection, investigationItems]);
 
   const filteredItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return currentItems;
-    return currentItems.filter((item) => item.label.toLowerCase().includes(q));
-  }, [currentItems, searchQuery]);
+    return currentItems.filter((item) => {
+      if (
+        activeSection === 'investigationChips' &&
+        investigationFilterCategory &&
+        item.category !== investigationFilterCategory
+      ) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        item.label.toLowerCase().includes(q) ||
+        (item.category || '').toLowerCase().includes(q)
+      );
+    });
+  }, [currentItems, searchQuery, activeSection, investigationFilterCategory]);
+
+  const persistInvestigationItems = async (
+    nextItems: InvestigationPresetItem[],
+    successMsg?: string
+  ) => {
+    await persistPatch(
+      {
+        investigationItems: nextItems,
+        investigationChips: Array.from(new Set(nextItems.map((i) => i.label))),
+      },
+      successMsg
+    );
+  };
 
   const handleAddItem = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
@@ -233,6 +315,36 @@ export const ClinicalPresetsManager: React.FC<ClinicalPresetsManagerProps> = ({
       return;
     }
 
+    if (activeSection === 'investigationChips') {
+      const targetCategory = isAddingNewCategory
+        ? customCategoryInput.trim()
+        : newInvestigationCategory.trim() || DEFAULT_INVESTIGATION_CATEGORY;
+      if (!targetCategory) {
+        addToast({ type: 'warning', title: 'Enter a category name first' });
+        return;
+      }
+      const duplicate = investigationItems.some(
+        (item) =>
+          item.category.toLowerCase() === targetCategory.toLowerCase() &&
+          item.label.toLowerCase() === trimmed.toLowerCase()
+      );
+      if (duplicate) {
+        addToast({ type: 'info', title: 'This investigation already exists in that category' });
+        return;
+      }
+      const next: InvestigationPresetItem[] = [
+        ...investigationItems,
+        { label: trimmed, category: targetCategory },
+      ];
+      setNewItemText('');
+      setIsAddingNewCategory(false);
+      setCustomCategoryInput('');
+      setNewInvestigationCategory(targetCategory);
+      setInvestigationFilterCategory(targetCategory);
+      await persistInvestigationItems(next, `Added to ${targetCategory}`);
+      return;
+    }
+
     const existing = presets[activeSection] as string[];
     if (existing.some((x) => x.toLowerCase() === trimmed.toLowerCase())) {
       addToast({ type: 'info', title: 'Item already exists in this section' });
@@ -243,10 +355,11 @@ export const ClinicalPresetsManager: React.FC<ClinicalPresetsManagerProps> = ({
     await persistPatch({ [activeSection]: next } as Partial<ClinicalDeskPresets>, 'Added quick chip');
   };
 
-  const startEdit = (index: number, label: string, critical: boolean) => {
+  const startEdit = (index: number, label: string, critical: boolean, category = '') => {
     setEditingIndex(index);
     setEditText(label);
     setEditCritical(critical);
+    setEditCategory(category || DEFAULT_INVESTIGATION_CATEGORY);
   };
 
   const handleSaveEdit = async () => {
@@ -260,6 +373,17 @@ export const ClinicalPresetsManager: React.FC<ClinicalPresetsManagerProps> = ({
       );
       setEditingIndex(null);
       await persistPatch({ pastHistoryChips: next }, 'Updated quick chip');
+      return;
+    }
+
+    if (activeSection === 'investigationChips') {
+      const nextCategory = editCategory.trim() || DEFAULT_INVESTIGATION_CATEGORY;
+      const next = investigationItems.map((item, idx) =>
+        idx === editingIndex ? { label: trimmed, category: nextCategory } : item
+      );
+      setEditingIndex(null);
+      setInvestigationFilterCategory(nextCategory);
+      await persistInvestigationItems(next, 'Updated investigation');
       return;
     }
 
@@ -285,6 +409,11 @@ export const ClinicalPresetsManager: React.FC<ClinicalPresetsManagerProps> = ({
       await persistPatch({ pastHistoryChips: next }, 'Deleted quick chip');
       return;
     }
+    if (activeSection === 'investigationChips') {
+      const next = investigationItems.filter((_, idx) => idx !== index);
+      await persistInvestigationItems(next, 'Deleted investigation');
+      return;
+    }
     const existing = presets[activeSection] as string[];
     const next = existing.filter((_, idx) => idx !== index);
     await persistPatch({ [activeSection]: next } as Partial<ClinicalDeskPresets>, 'Deleted quick chip');
@@ -298,6 +427,13 @@ export const ClinicalPresetsManager: React.FC<ClinicalPresetsManagerProps> = ({
       if (target < 0 || target >= arr.length) return;
       [arr[index], arr[target]] = [arr[target], arr[index]];
       await persistPatch({ pastHistoryChips: arr });
+      return;
+    }
+    if (activeSection === 'investigationChips') {
+      const arr = [...investigationItems];
+      if (target < 0 || target >= arr.length) return;
+      [arr[index], arr[target]] = [arr[target], arr[index]];
+      await persistInvestigationItems(arr);
       return;
     }
     const arr = [...(presets[activeSection] as string[])];
@@ -315,6 +451,13 @@ export const ClinicalPresetsManager: React.FC<ClinicalPresetsManagerProps> = ({
         { pastHistoryChips: DEFAULT_CLINICAL_PRESETS.pastHistoryChips.map((x) => ({ ...x })) },
         'Restored default Past History chips'
       );
+      return;
+    }
+    if (activeSection === 'investigationChips') {
+      const defaults = DEFAULT_INVESTIGATION_ITEMS.map((x) => ({ ...x }));
+      setInvestigationFilterCategory(defaults[0]?.category || DEFAULT_INVESTIGATION_CATEGORY);
+      setNewInvestigationCategory(defaults[0]?.category || DEFAULT_INVESTIGATION_CATEGORY);
+      await persistInvestigationItems(defaults, 'Restored default categorized Investigations');
       return;
     }
     await persistPatch(
@@ -435,6 +578,75 @@ export const ClinicalPresetsManager: React.FC<ClinicalPresetsManagerProps> = ({
         {/* Add New Item Form */}
         {canEdit && (
           <form onSubmit={handleAddItem} className="space-y-2.5">
+            {activeSection === 'investigationChips' && (
+              <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                <label className="text-[11px] font-bold text-slate-700 shrink-0">
+                  Category:
+                </label>
+                {!isAddingNewCategory ? (
+                  <div className="flex flex-1 flex-wrap items-center gap-2">
+                    <select
+                      value={newInvestigationCategory}
+                      onChange={(e) => {
+                        if (e.target.value === '__new__') {
+                          setIsAddingNewCategory(true);
+                          setCustomCategoryInput('');
+                        } else {
+                          setNewInvestigationCategory(e.target.value);
+                          setInvestigationFilterCategory(e.target.value);
+                        }
+                      }}
+                      className="flex-1 min-w-[180px] rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-800 focus:border-[#0DA54F] outline-none"
+                    >
+                      {investigationCategories.map((cat) => (
+                        <option key={cat.name} value={cat.name}>
+                          {cat.name} ({cat.count})
+                        </option>
+                      ))}
+                      {investigationCategories.length === 0 && (
+                        <option value={DEFAULT_INVESTIGATION_CATEGORY}>
+                          {DEFAULT_INVESTIGATION_CATEGORY}
+                        </option>
+                      )}
+                      <option value="__new__">+ Create New Category...</option>
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsAddingNewCategory(true);
+                        setCustomCategoryInput('');
+                      }}
+                      className="px-2.5 py-2 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[11px] font-semibold text-[#0DA54F] flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>New Category</span>
+                    </button>
+                  </div>
+                ) : (
+                  <div className="flex flex-1 items-center gap-2">
+                    <input
+                      type="text"
+                      autoFocus
+                      value={customCategoryInput}
+                      onChange={(e) => setCustomCategoryInput(e.target.value)}
+                      placeholder="e.g. Hormone Panel, Allergy Tests, Hair Profile..."
+                      className="flex-1 rounded-xl border border-[#0DA54F] bg-white px-3 py-2 text-xs text-slate-900 outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsAddingNewCategory(false);
+                        setCustomCategoryInput('');
+                      }}
+                      className="px-2.5 py-2 rounded-xl border border-slate-200 text-[11px] font-semibold text-slate-600 hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="flex flex-col sm:flex-row gap-2">
               <input
                 type="text"
@@ -445,11 +657,17 @@ export const ClinicalPresetsManager: React.FC<ClinicalPresetsManagerProps> = ({
               />
               <button
                 type="submit"
-                disabled={isSaving || !newItemText.trim()}
+                disabled={
+                  isSaving ||
+                  !newItemText.trim() ||
+                  (activeSection === 'investigationChips' &&
+                    isAddingNewCategory &&
+                    !customCategoryInput.trim())
+                }
                 className="px-4 py-2 rounded-xl bg-[#0DA54F] hover:bg-[#0a8740] disabled:opacity-50 text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
               >
                 <Plus className="w-3.5 h-3.5" />
-                <span>Add Chip</span>
+                <span>{activeSection === 'investigationChips' ? 'Add Investigation' : 'Add Chip'}</span>
               </button>
             </div>
 
@@ -466,6 +684,34 @@ export const ClinicalPresetsManager: React.FC<ClinicalPresetsManagerProps> = ({
               </label>
             )}
           </form>
+        )}
+
+        {/* Investigation Category Filter Bar (No "All" filter) */}
+        {activeSection === 'investigationChips' && investigationCategories.length > 0 && (
+          <div className="flex flex-wrap gap-1.5 pt-1">
+            {investigationCategories.map((cat) => {
+              const isSelected = investigationFilterCategory === cat.name;
+              return (
+                <button
+                  key={cat.name}
+                  type="button"
+                  onClick={() => {
+                    setInvestigationFilterCategory(cat.name);
+                    setNewInvestigationCategory(cat.name);
+                    setIsAddingNewCategory(false);
+                  }}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
+                    isSelected
+                      ? 'bg-[#0DA54F] text-white border-[#0DA54F]'
+                      : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  {cat.name}{' '}
+                  <span className="opacity-75 tabular-nums ml-0.5">({cat.count})</span>
+                </button>
+              );
+            })}
+          </div>
         )}
 
         {/* Search Filter */}
@@ -526,6 +772,16 @@ export const ClinicalPresetsManager: React.FC<ClinicalPresetsManagerProps> = ({
                         }}
                         className="flex-1 rounded-lg border border-[#0DA54F] bg-white px-2.5 py-1.5 text-xs font-bengali text-slate-900 outline-none"
                       />
+                      {activeSection === 'investigationChips' && (
+                        <input
+                          type="text"
+                          value={editCategory}
+                          onChange={(e) => setEditCategory(e.target.value)}
+                          placeholder="Category"
+                          list="investigation-category-options"
+                          className="sm:w-44 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-[#0DA54F] outline-none"
+                        />
+                      )}
                       {activeSection === 'pastHistoryChips' && (
                         <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-rose-700 cursor-pointer shrink-0">
                           <input
@@ -566,6 +822,11 @@ export const ClinicalPresetsManager: React.FC<ClinicalPresetsManagerProps> = ({
                         <span className="font-bengali text-slate-800 break-words flex-1">
                           {item.label}
                         </span>
+                        {activeSection === 'investigationChips' && item.category && (
+                          <span className="px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-slate-600 text-[10.5px] font-medium shrink-0">
+                            {item.category}
+                          </span>
+                        )}
                         {activeSection === 'pastHistoryChips' && item.critical && (
                           <button
                             type="button"
@@ -617,7 +878,7 @@ export const ClinicalPresetsManager: React.FC<ClinicalPresetsManagerProps> = ({
                           <button
                             type="button"
                             disabled={isSaving}
-                            onClick={() => startEdit(item.index, item.label, item.critical)}
+                            onClick={() => startEdit(item.index, item.label, item.critical, item.category)}
                             className="p-1 text-slate-400 hover:text-[#0DA54F] cursor-pointer"
                             title="Edit chip"
                           >
@@ -640,6 +901,13 @@ export const ClinicalPresetsManager: React.FC<ClinicalPresetsManagerProps> = ({
               );
             })}
           </div>
+        )}
+        {activeSection === 'investigationChips' && (
+          <datalist id="investigation-category-options">
+            {investigationCategories.map((cat) => (
+              <option key={cat.name} value={cat.name} />
+            ))}
+          </datalist>
         )}
       </section>
     </div>

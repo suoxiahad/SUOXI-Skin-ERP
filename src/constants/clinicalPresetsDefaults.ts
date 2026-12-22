@@ -1,4 +1,61 @@
-import type { ClinicalDeskPresets } from '../types/index.ts';
+import type { ClinicalDeskPresets, InvestigationPresetItem } from '../types/index.ts';
+
+export const DEFAULT_INVESTIGATION_CATEGORY = 'General';
+
+export const DEFAULT_INVESTIGATION_ITEMS: InvestigationPresetItem[] = [
+  { label: 'CBC', category: 'Blood & Metabolic' },
+  { label: 'HbA1c / FBS', category: 'Blood & Metabolic' },
+  { label: 'Serum IgE', category: 'Blood & Metabolic' },
+  { label: 'TSH / Thyroid Profile', category: 'Hormonal & Endocrine' },
+  { label: 'LH / FSH / Testosterone (PCOS Panel)', category: 'Hormonal & Endocrine' },
+  { label: 'Serum Ferritin', category: 'Vitamins & Minerals' },
+  { label: 'Vitamin D3', category: 'Vitamins & Minerals' },
+  { label: 'KOH / Skin Scraping', category: 'Skin & Screening' },
+  { label: "Wood's Lamp / Dermoscopy", category: 'Skin & Screening' },
+];
+
+const DEFAULT_CATEGORY_BY_LABEL = new Map<string, string>(
+  DEFAULT_INVESTIGATION_ITEMS.map((item) => [item.label.toLowerCase(), item.category])
+);
+
+export function resolveInvestigationCategoryForLabel(label: string): string {
+  const trimmed = label.trim().toLowerCase();
+  return DEFAULT_CATEGORY_BY_LABEL.get(trimmed) || DEFAULT_INVESTIGATION_CATEGORY;
+}
+
+export function resolveInvestigationItems(
+  presets?: Partial<ClinicalDeskPresets> | null
+): InvestigationPresetItem[] {
+  if (presets && Array.isArray(presets.investigationItems)) {
+    return presets.investigationItems
+      .map((item) => ({
+        label: String(item?.label || '').trim(),
+        category: String(item?.category || '').trim() || resolveInvestigationCategoryForLabel(String(item?.label || '')),
+      }))
+      .filter((item) => item.label.length > 0);
+  }
+  const legacyList = Array.isArray(presets?.investigationChips)
+    ? presets.investigationChips
+    : DEFAULT_INVESTIGATION_ITEMS.map((i) => i.label);
+  return legacyList
+    .map((label) => String(label || '').trim())
+    .filter(Boolean)
+    .map((label) => ({
+      label,
+      category: resolveInvestigationCategoryForLabel(label),
+    }));
+}
+
+export function groupInvestigationCategories(
+  items: InvestigationPresetItem[]
+): Array<{ name: string; count: number }> {
+  const counts = new Map<string, number>();
+  for (const item of items) {
+    const cat = (item.category || '').trim() || DEFAULT_INVESTIGATION_CATEGORY;
+    counts.set(cat, (counts.get(cat) || 0) + 1);
+  }
+  return Array.from(counts.entries()).map(([name, count]) => ({ name, count }));
+}
 
 export const DEFAULT_CLINICAL_PRESETS: ClinicalDeskPresets = {
   complaintChips: [
@@ -31,17 +88,8 @@ export const DEFAULT_CLINICAL_PRESETS: ClinicalDeskPresets = {
     'Hair Transplant',
     'Post-op Keloid Scar',
   ],
-  investigationChips: [
-    'CBC',
-    'TSH / Thyroid Profile',
-    'Serum Ferritin',
-    'Vitamin D3',
-    'HbA1c / FBS',
-    'LH / FSH / Testosterone (PCOS Panel)',
-    'Serum IgE',
-    'KOH / Skin Scraping',
-    "Wood's Lamp / Dermoscopy",
-  ],
+  investigationChips: DEFAULT_INVESTIGATION_ITEMS.map((item) => item.label),
+  investigationItems: DEFAULT_INVESTIGATION_ITEMS.map((item) => ({ ...item })),
   diagnosisPresets: [
     'Acne Vulgaris (Grade II)',
     'Epidermal Melasma',

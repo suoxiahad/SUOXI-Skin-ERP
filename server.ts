@@ -7241,6 +7241,14 @@ const clinicalPresetsUpdateSchema = z.object({
     .optional(),
   operationHistoryChips: z.array(z.string().trim().min(1).max(300)).optional(),
   investigationChips: z.array(z.string().trim().min(1).max(300)).optional(),
+  investigationItems: z
+    .array(
+      z.object({
+        label: z.string().trim().min(1).max(300),
+        category: z.string().trim().min(1).max(120),
+      })
+    )
+    .optional(),
   diagnosisPresets: z.array(z.string().trim().min(1).max(300)).optional(),
   targetZones: z.array(z.string().trim().min(1).max(200)).optional(),
   examFindingChips: z.array(z.string().trim().min(1).max(300)).optional(),

@@ -40,6 +40,10 @@ import {
 } from './consultationPresets.ts';
 import { ClinicalPresetsManager } from './ClinicalPresetsManager.tsx';
 import { classifyMedicinePeriod } from './PrescriptionSheetTemplate.tsx';
+import {
+  groupInvestigationCategories,
+  resolveInvestigationItems,
+} from '../../../constants/clinicalPresetsDefaults.ts';
 
 export const PENDING_PROTOCOL_STORAGE_KEY = 'suoxi_pending_protocol_id';
 
@@ -100,6 +104,26 @@ export const RxProtocolsView: React.FC = () => {
   const [eveningInput, setEveningInput] = useState('');
   const [recFoodInput, setRecFoodInput] = useState('');
   const [avoidFoodInput, setAvoidFoodInput] = useState('');
+  const [selectedInvestigationCategory, setSelectedInvestigationCategory] = useState('');
+
+  const investigationItems = useMemo(
+    () => resolveInvestigationItems(clinicalPresets),
+    [clinicalPresets]
+  );
+  const investigationCategories = useMemo(
+    () => groupInvestigationCategories(investigationItems),
+    [investigationItems]
+  );
+  const activeInvestigationCategory = useMemo(() => {
+    if (investigationCategories.length === 0) return '';
+    return investigationCategories.some((c) => c.name === selectedInvestigationCategory)
+      ? selectedInvestigationCategory
+      : investigationCategories[0].name;
+  }, [investigationCategories, selectedInvestigationCategory]);
+  const filteredInvestigationItems = useMemo(() => {
+    if (!activeInvestigationCategory) return [];
+    return investigationItems.filter((item) => item.category === activeInvestigationCategory);
+  }, [investigationItems, activeInvestigationCategory]);
 
   const loadProtocols = async (selectIdAfter?: string) => {
     setIsLoading(true);
@@ -881,21 +905,45 @@ export const RxProtocolsView: React.FC = () => {
                 <FlaskConical className="w-3.5 h-3.5 text-[#0DA54F]" />
                 <span>Default Investigation</span>
               </label>
+              {investigationCategories.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 mb-2">
+                  {investigationCategories.map((cat) => {
+                    const isActiveCat = activeInvestigationCategory === cat.name;
+                    return (
+                      <button
+                        key={cat.name}
+                        type="button"
+                        onClick={() => setSelectedInvestigationCategory(cat.name)}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
+                          isActiveCat
+                            ? 'bg-[#0DA54F] text-white border-[#0DA54F]'
+                            : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                        }`}
+                      >
+                        {cat.name}{' '}
+                        <span className="opacity-75 tabular-nums ml-0.5">({cat.count})</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
               <div className="flex flex-wrap gap-1.5 mb-2">
-                {clinicalPresets.investigationChips.map((test) => {
-                  const active = draft.investigations.toLowerCase().includes(test.toLowerCase());
+                {filteredInvestigationItems.map((item) => {
+                  const active = draft.investigations
+                    .toLowerCase()
+                    .includes(item.label.toLowerCase());
                   return (
                     <button
-                      key={test}
+                      key={`${item.category}-${item.label}`}
                       type="button"
-                      onClick={() => appendInvestigationChip(test)}
+                      onClick={() => appendInvestigationChip(item.label)}
                       className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border cursor-pointer ${
                         active
                           ? 'bg-emerald-50 text-[#0DA54F] border-emerald-300 font-semibold'
                           : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
                       }`}
                     >
-                      + {test}
+                      + {item.label}
                     </button>
                   );
                 })}

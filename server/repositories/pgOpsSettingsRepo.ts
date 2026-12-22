@@ -16,6 +16,7 @@ import type {
   EmailGatewayConfig,
   EmailLogRecord,
   EmailTemplate,
+  InvestigationPresetItem,
   PastHistoryPresetItem,
   ProductCatalogOptions,
   SmsGatewayConfig,
@@ -25,7 +26,11 @@ import type {
   User,
   UserRole,
 } from '../../src/types/index.ts';
-import { DEFAULT_CLINICAL_PRESETS } from '../../src/constants/clinicalPresetsDefaults.ts';
+import {
+  DEFAULT_CLINICAL_PRESETS,
+  DEFAULT_INVESTIGATION_ITEMS,
+  resolveInvestigationCategoryForLabel,
+} from '../../src/constants/clinicalPresetsDefaults.ts';
 import { normalizeProductCatalogOptions } from '../../src/constants/productCatalogDefaults.ts';
 import { revokeAllRedisSessionsExcept, revokeRedisSession } from '../auth/productionAuth.ts';
 import { checkRedisHealth } from '../cache/redisClient.ts';
@@ -278,11 +283,62 @@ export function normalizeClinicalPresets(raw: unknown): ClinicalDeskPresets {
     return out;
   };
 
+  const cleanInvestigationItems = (
+    itemsVal: unknown,
+    chipsVal: unknown
+  ): InvestigationPresetItem[] => {
+    const seen = new Set<string>();
+    const out: InvestigationPresetItem[] = [];
+    if (Array.isArray(itemsVal)) {
+      for (const item of itemsVal) {
+        if (!item) continue;
+        let label = '';
+        let category = '';
+        if (typeof item === 'string') {
+          label = item.trim();
+          category = resolveInvestigationCategoryForLabel(label);
+        } else if (typeof item === 'object') {
+          const rec = item as Record<string, unknown>;
+          label = String(rec.label || '').trim();
+          category = String(rec.category || '').trim() || resolveInvestigationCategoryForLabel(label);
+        }
+        if (!label) continue;
+        const key = `${category.toLowerCase()}::${label.toLowerCase()}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({ label, category });
+      }
+      return out;
+    }
+    if (Array.isArray(chipsVal)) {
+      for (const rawItem of chipsVal) {
+        const label = String(rawItem || '').trim();
+        if (!label) continue;
+        const category = resolveInvestigationCategoryForLabel(label);
+        const key = `${category.toLowerCase()}::${label.toLowerCase()}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({ label, category });
+      }
+      return out;
+    }
+    return DEFAULT_INVESTIGATION_ITEMS.map((x) => ({ ...x }));
+  };
+
+  const normalizedInvestigationItems = cleanInvestigationItems(
+    obj.investigationItems,
+    obj.investigationChips
+  );
+  const normalizedInvestigationChips = Array.isArray(obj.investigationItems)
+    ? Array.from(new Set(normalizedInvestigationItems.map((i) => i.label)))
+    : cleanStrList(obj.investigationChips, DEFAULT_CLINICAL_PRESETS.investigationChips);
+
   return {
     complaintChips: cleanStrList(obj.complaintChips, DEFAULT_CLINICAL_PRESETS.complaintChips),
     pastHistoryChips: cleanPastHistory(obj.pastHistoryChips, DEFAULT_CLINICAL_PRESETS.pastHistoryChips),
     operationHistoryChips: cleanStrList(obj.operationHistoryChips, DEFAULT_CLINICAL_PRESETS.operationHistoryChips),
-    investigationChips: cleanStrList(obj.investigationChips, DEFAULT_CLINICAL_PRESETS.investigationChips),
+    investigationChips: normalizedInvestigationChips,
+    investigationItems: normalizedInvestigationItems,
     diagnosisPresets: cleanStrList(obj.diagnosisPresets, DEFAULT_CLINICAL_PRESETS.diagnosisPresets),
     targetZones: cleanStrList(obj.targetZones, DEFAULT_CLINICAL_PRESETS.targetZones),
     examFindingChips: cleanStrList(obj.examFindingChips, DEFAULT_CLINICAL_PRESETS.examFindingChips),

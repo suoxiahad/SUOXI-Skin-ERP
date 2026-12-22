@@ -353,11 +353,17 @@ export interface PastHistoryPresetItem {
   critical: boolean;
 }
 
+export interface InvestigationPresetItem {
+  label: string;
+  category: string;
+}
+
 export interface ClinicalDeskPresets {
   complaintChips: string[];
   pastHistoryChips: PastHistoryPresetItem[];
   operationHistoryChips: string[];
   investigationChips: string[];
+  investigationItems?: InvestigationPresetItem[];
   diagnosisPresets: string[];
   targetZones: string[];
   examFindingChips: string[];
