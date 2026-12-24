@@ -8044,7 +8044,7 @@ app.post('/api/v1/packages/:id/payments', checkIdempotency, (req, res) => {
 
   const schema = z.object({
     amountBDT: z.number().positive('Payment amount must be greater than zero'),
-    method: z.enum(['cash', 'card', 'bkash', 'nagad', 'bank_transfer', 'wallet']),
+    method: z.enum(['cash', 'bangla_qr', 'card', 'bkash', 'nagad', 'bank_transfer', 'wallet']),
     transactionRef: z.string().optional(),
   });
 
@@ -8380,7 +8380,7 @@ app.post('/api/v1/invoices', checkIdempotency, async (req, res) => {
         .array(
           z.object({
             amountBDT: z.number().positive(),
-            method: z.enum(['cash', 'card', 'bkash', 'nagad', 'bank_transfer', 'wallet']),
+            method: z.enum(['cash', 'bangla_qr', 'card', 'bkash', 'nagad', 'bank_transfer', 'wallet']),
             transactionRef: z.string().optional(),
           })
         )
@@ -8780,7 +8780,7 @@ app.post('/api/v1/invoices/:id/payments', checkIdempotency, (req, res) => {
 
   const schema = z.object({
     amountBDT: z.number().positive('Payment amount must be greater than zero'),
-    method: z.enum(['cash', 'card', 'bkash', 'nagad', 'bank_transfer', 'wallet']),
+    method: z.enum(['cash', 'bangla_qr', 'card', 'bkash', 'nagad', 'bank_transfer', 'wallet']),
     transactionRef: z.string().optional(),
   });
 
@@ -13898,7 +13898,7 @@ app.post('/api/v1/patients/:id/advance-wallet/deposit', checkIdempotency, (req, 
 
   const schema = z.object({
     amountBDT: z.number().positive('Advance deposit amount must be greater than zero'),
-    method: z.enum(['cash', 'card', 'bkash', 'nagad', 'bank_transfer']),
+    method: z.enum(['cash', 'bangla_qr', 'card', 'bkash', 'nagad', 'bank_transfer']),
     branchId: z.string().optional(),
     transactionRef: z.string().optional(),
     notes: z.string().max(400).optional(),

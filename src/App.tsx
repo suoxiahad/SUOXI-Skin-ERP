@@ -28,6 +28,7 @@ import { InvoiceList } from './components/modules/billing/InvoiceList.tsx';
 import { POSBillingCounterView } from './components/modules/billing/POSBillingCounterView.tsx';
 import { DailyClosingView } from './components/modules/billing/DailyClosingView.tsx';
 import { SalesReportView } from './components/modules/billing/SalesReportView.tsx';
+import { RefundsAndReturnsView } from './components/modules/billing/RefundsAndReturnsView.tsx';
 import { ReceptionCheckInView } from './components/modules/reception/ReceptionCheckInView.tsx';
 import { PackageManagement } from './components/modules/packages/PackageManagement.tsx';
 import { StockOverviewView } from './components/modules/inventory/StockOverviewView.tsx';
@@ -178,6 +179,9 @@ const AppContent: React.FC = () => {
       case 'billing-invoices':
       case 'invoices':
         return <InvoiceList />;
+      case 'billing-refunds':
+      case 'refunds':
+        return <RefundsAndReturnsView />;
       case 'billing-closing':
         return <DailyClosingView />;
       case 'billing-sales-report':

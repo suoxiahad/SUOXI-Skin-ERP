@@ -41,6 +41,7 @@ import {
   Archive,
   Wrench,
   BookOpen,
+  RotateCcw,
   type LucideIcon,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext.tsx';
@@ -129,7 +130,7 @@ export const Sidebar: React.FC = () => {
     if (
       path.startsWith('/billing') ||
       path.startsWith('/invoices') ||
-      ['billing-counter', 'billing-invoices', 'billing-closing', 'billing-sales-report'].includes(view)
+      ['billing-counter', 'billing-invoices', 'billing-refunds', 'billing-closing', 'billing-sales-report'].includes(view)
     ) {
       return 'billing';
     }
@@ -434,7 +435,7 @@ export const Sidebar: React.FC = () => {
         {
           id: 'billing-counter',
           path: '/billing/counter',
-          label: 'POS Billing Counter',
+          label: 'Billing Counter',
           icon: CreditCard,
           action: () => navigate('/billing/counter'),
           isActive:
@@ -453,6 +454,19 @@ export const Sidebar: React.FC = () => {
             currentPath === '/invoices' ||
             currentView === 'billing-invoices' ||
             currentView === 'invoices',
+        },
+        {
+          id: 'billing-refunds',
+          path: '/billing/refunds',
+          label: 'Refunds & Returns',
+          icon: RotateCcw,
+          action: () => navigate('/billing/refunds'),
+          isActive:
+            currentPath === '/billing/refunds' ||
+            currentPath === '/billing/returns' ||
+            currentPath === '/refunds' ||
+            currentView === 'billing-refunds' ||
+            currentView === 'refunds',
         },
         {
           id: 'billing-closing',

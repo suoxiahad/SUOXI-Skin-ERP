@@ -30,6 +30,8 @@ import {
   Trash2,
   Power,
   Wallet,
+  Printer,
+  RotateCcw,
 } from 'lucide-react';
 import { useApp } from '../../../context/AppContext.tsx';
 import { api } from '../../../api/client.ts';
@@ -47,6 +49,8 @@ import {
   hasAnyPermission,
 } from '../../../utils/rbac.ts';
 import { AssistantEvaluationDrawer } from '../doctor/AssistantEvaluationDrawer.tsx';
+import { SessionInvoiceModal } from './SessionInvoiceModal.tsx';
+import { RefundReturnModal } from '../billing/RefundReturnModal.tsx';
 
 export const PackageManagement: React.FC = () => {
   const {
@@ -90,6 +94,7 @@ export const PackageManagement: React.FC = () => {
   const [nextSessionDate, setNextSessionDate] = useState('');
   const [nextSessionNotes, setNextSessionNotes] = useState('');
   const [isDeducting, setIsDeducting] = useState(false);
+  const [refundTargetPackage, setRefundTargetPackage] = useState<TreatmentPackage | null>(null);
   const [evalPromptTarget, setEvalPromptTarget] = useState<{
     patient: Patient;
     packageDeductionId: string;
@@ -97,6 +102,7 @@ export const PackageManagement: React.FC = () => {
     assistantName: string;
   } | null>(null);
   const [isEvalDrawerOpen, setIsEvalDrawerOpen] = useState(false);
+  const [sessionInvoicePackage, setSessionInvoicePackage] = useState<TreatmentPackage | null>(null);
 
   // Quick Installment / Advance Payment Modal (Zero-Due Protection)
   const [paymentPackage, setPaymentPackage] = useState<TreatmentPackage | null>(null);
@@ -261,6 +267,8 @@ export const PackageManagement: React.FC = () => {
       ) {
         setPendingDeductAfterPayment(null);
         openDeductModal(updatedPkg);
+      } else {
+        setSessionInvoicePackage(updatedPkg);
       }
     } catch (err: unknown) {
       addToast({
@@ -366,6 +374,7 @@ export const PackageManagement: React.FC = () => {
           : `Session #${res.package.completedSessions} logged. Remaining: ${res.package.remainingSessions}. Protected against duplicate deduction.`,
       });
       setDeductingPackage(null);
+      setSessionInvoicePackage(res.package);
     } catch (err: any) {
       const errorMsg = err?.message || 'Session Deduction Failed';
       if (
@@ -568,25 +577,47 @@ export const PackageManagement: React.FC = () => {
   };
 
   // Filtered lists
+  const trimmedSearch = searchQuery.trim();
+  const normalizedSearch = trimmedSearch.toLowerCase();
+  const digitsOnlySearch = trimmedSearch.replace(/\D/g, '');
+  const patientById = new Map<string, Patient>();
+  for (const pt of patients) {
+    patientById.set(pt.id, pt);
+  }
+
   const filteredMasterPackages = masterPackages.filter((pkg) => {
     if (categoryFilter !== 'all' && pkg.serviceCategory !== categoryFilter) return false;
-    if (!searchQuery) return true;
-    const q = searchQuery.toLowerCase();
+    if (!normalizedSearch) return true;
     return (
-      pkg.name.toLowerCase().includes(q) ||
-      pkg.code.toLowerCase().includes(q) ||
-      (pkg.nameBn && pkg.nameBn.includes(searchQuery)) ||
-      pkg.serviceCategory.toLowerCase().includes(q)
+      pkg.name.toLowerCase().includes(normalizedSearch) ||
+      pkg.code.toLowerCase().includes(normalizedSearch) ||
+      (pkg.nameBn && pkg.nameBn.includes(trimmedSearch)) ||
+      pkg.serviceCategory.toLowerCase().includes(normalizedSearch)
     );
   });
 
   const filteredPatientPackages = patientPackages.filter((pkg) => {
-    if (!searchQuery) return true;
-    const q = searchQuery.toLowerCase();
+    if (!normalizedSearch) return true;
+    const pt = patientById.get(pkg.patientId);
+    const rawPhone = pkg.patientPhone || pt?.phone || '';
+    const phoneLower = rawPhone.toLowerCase();
+    const phoneDigits = rawPhone.replace(/\D/g, '');
+    const phoneMatch =
+      (phoneLower && phoneLower.includes(normalizedSearch)) ||
+      (digitsOnlySearch.length >= 3 && phoneDigits.includes(digitsOnlySearch));
+    const patientCode = (pkg.patientCode || pt?.patientIdCode || '').toLowerCase();
+    const invoiceNum = (pkg.invoiceNumber || '').toLowerCase();
+
     return (
-      pkg.packageName.toLowerCase().includes(q) ||
-      pkg.patientName.toLowerCase().includes(q) ||
-      pkg.serviceCategory.toLowerCase().includes(q)
+      pkg.patientName.toLowerCase().includes(normalizedSearch) ||
+      pkg.packageName.toLowerCase().includes(normalizedSearch) ||
+      pkg.serviceCategory.toLowerCase().includes(normalizedSearch) ||
+      pkg.patientId.toLowerCase().includes(normalizedSearch) ||
+      pkg.id.toLowerCase().includes(normalizedSearch) ||
+      (patientCode && patientCode.includes(normalizedSearch)) ||
+      (pkg.invoiceId && pkg.invoiceId.toLowerCase().includes(normalizedSearch)) ||
+      (invoiceNum && invoiceNum.includes(normalizedSearch)) ||
+      phoneMatch
     );
   });
 
@@ -973,7 +1004,7 @@ export const PackageManagement: React.FC = () => {
 
       {/* Search & Filter Bar */}
       <div className="bg-white p-3.5 rounded-2xl border border-slate-200/80 flex flex-col md:flex-row md:items-center justify-between gap-3 shadow-xs">
-        <div className="relative w-full md:w-96">
+        <div className="relative w-full md:w-[420px]">
           <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
           <input
             type="text"
@@ -985,8 +1016,8 @@ export const PackageManagement: React.FC = () => {
                   ? 'প্যাকেজের নাম, কোড বা বিভাগ দিয়ে খুঁজুন...'
                   : 'Search package name, code, category...'
                 : isBn
-                ? 'রোগীর নাম, ফোন বা প্যাকেজ দিয়ে খুঁজুন...'
-                : 'Search patient name, phone, package...'
+                ? 'নাম, ফোন, Patient ID, ইনভয়েস বা প্যাকেজ দিয়ে খুঁজুন...'
+                : 'Search name, phone, ID, invoice, package...'
             }
             className="w-full pl-10 pr-9 py-2 text-xs rounded-xl border border-slate-200/90 bg-slate-50/70 hover:bg-white focus:bg-white text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-[#0DA54F] focus:ring-2 focus:ring-[#0DA54F]/10 transition-all"
           />
@@ -1302,11 +1333,13 @@ export const PackageManagement: React.FC = () => {
                                   {pkg.patientName}
                                 </div>
                                 <div className="text-[11px] text-slate-500 font-mono flex items-center gap-1.5 mt-0.5">
-                                  <span>ID: {pkg.patientId}</span>
-                                  {pkg.invoiceId && (
+                                  <span>ID: {pkg.patientCode || pkg.patientId}</span>
+                                  {(pkg.invoiceNumber || pkg.invoiceId) && (
                                     <>
                                       <span>•</span>
-                                      <span className="text-slate-400 font-mono text-[10px]">{pkg.invoiceId}</span>
+                                      <span className="text-slate-400 font-mono text-[10px]">
+                                        {pkg.invoiceNumber || pkg.invoiceId}
+                                      </span>
                                     </>
                                   )}
                                 </div>
@@ -1344,11 +1377,21 @@ export const PackageManagement: React.FC = () => {
                                   {dueAmount > 0 ? formatBDT(dueAmount) : '৳ 0 (Nil)'}
                                 </span>
                               </div>
-                              {advanceCredit > 0 && (
+                              {advanceCredit > 0 && !pkg.closedReason && (
                                 <div className="flex items-center justify-between text-[11px] bg-emerald-50 px-2 py-0.5 rounded-lg border border-emerald-100">
                                   <span className="text-emerald-800 font-medium">Advance Credit:</span>
                                   <span className="font-bold font-mono text-[#0DA54F]">
                                     {formatBDT(advanceCredit)}
+                                  </span>
+                                </div>
+                              )}
+                              {(pkg.refundedAmountBDT || 0) > 0 && (
+                                <div className="flex items-center justify-between text-[11px] bg-purple-50 px-2 py-0.5 rounded-lg border border-purple-200">
+                                  <span className="text-purple-800 font-medium">
+                                    {isBn ? 'রিফান্ডেড:' : 'Refunded:'}
+                                  </span>
+                                  <span className="font-bold font-mono text-purple-700">
+                                    {formatBDT(pkg.refundedAmountBDT || 0)}
                                   </span>
                                 </div>
                               )}
@@ -1420,20 +1463,56 @@ export const PackageManagement: React.FC = () => {
                               Started: {pkg.purchaseDate}
                             </div>
                             <span
-                              className={`inline-flex items-center gap-1 px-2 py-0.5 mt-1 rounded-full text-[10px] font-bold border ${badge.bg} ${badge.text} ${badge.border}`}
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 mt-1 rounded-full text-[10px] font-bold border ${
+                                pkg.closedReason
+                                  ? 'bg-purple-50 text-purple-700 border-purple-200'
+                                  : `${badge.bg} ${badge.text} ${badge.border}`
+                              }`}
                             >
                               <span
                                 className={`w-1.5 h-1.5 rounded-full ${
-                                  isComplete ? 'bg-emerald-500' : 'bg-emerald-500 animate-pulse'
+                                  pkg.closedReason
+                                    ? 'bg-purple-600'
+                                    : isComplete
+                                    ? 'bg-emerald-500'
+                                    : 'bg-emerald-500 animate-pulse'
                                 }`}
                               />
-                              <span className="capitalize">{pkg.status}</span>
+                              <span className="capitalize">
+                                {pkg.closedReason
+                                  ? isBn
+                                    ? 'রিফান্ডেড / বন্ধ'
+                                    : 'Refunded / Closed'
+                                  : pkg.status}
+                              </span>
                             </span>
                           </td>
 
                           {/* Actions */}
                           <td className="py-3.5 px-5 text-right">
                             <div className="flex items-center justify-end gap-2 flex-wrap">
+                              <button
+                                type="button"
+                                onClick={() => setSessionInvoicePackage(pkg)}
+                                className="px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-xl transition-colors cursor-pointer flex items-center gap-1"
+                                title={isBn ? 'সেশন ইনভয়েস প্রিন্ট করুন' : 'Print Session Invoice'}
+                              >
+                                <Printer className="w-3 h-3 text-[#0DA54F]" />
+                                <span>{isBn ? 'সেশন ইনভয়েস' : 'Session Invoice'}</span>
+                              </button>
+
+                              {paidAmount > 0 && pkg.invoiceId && (
+                                <button
+                                  type="button"
+                                  onClick={() => setRefundTargetPackage(pkg)}
+                                  className="px-2.5 py-1.5 text-[11px] font-semibold text-purple-700 bg-purple-50 hover:bg-purple-100 border border-purple-200 rounded-xl transition-colors cursor-pointer flex items-center gap-1"
+                                  title={isBn ? 'অব্যবহৃত সেশন রিফান্ড দিন' : 'Refund Unused Treatment Sessions'}
+                                >
+                                  <RotateCcw className="w-3 h-3" />
+                                  <span>{isBn ? 'রিফান্ড' : 'Refund'}</span>
+                                </button>
+                              )}
+
                               {pkgDeductions.length > 0 && (
                                 <button
                                   type="button"
@@ -2254,8 +2333,21 @@ export const PackageManagement: React.FC = () => {
               )}
             </div>
 
-            <div className="p-3.5 border-t border-slate-100 flex justify-end shrink-0 bg-slate-50/50">
+            <div className="p-3.5 border-t border-slate-100 flex items-center justify-between gap-2 shrink-0 bg-slate-50/50">
               <button
+                type="button"
+                onClick={() => {
+                  const targetPkg = patientPackages.find((p) => p.id === viewHistoryPackageId) || null;
+                  setViewHistoryPackageId(null);
+                  if (targetPkg) setSessionInvoicePackage(targetPkg);
+                }}
+                className="px-3.5 py-2 bg-[#0DA54F] hover:bg-[#0a8740] text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span>{isBn ? 'সেশন ইনভয়েস প্রিন্ট করুন' : 'Print Session Invoice'}</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => setViewHistoryPackageId(null)}
                 className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold transition-colors cursor-pointer"
               >
@@ -2300,6 +2392,26 @@ export const PackageManagement: React.FC = () => {
         preselectedAssistantName={evalPromptTarget?.assistantName}
         onSubmitted={() => setEvalPromptTarget(null)}
       />
+
+      <SessionInvoiceModal
+        pkg={sessionInvoicePackage}
+        allPackages={patientPackages}
+        deductions={deductionsHistory}
+        patient={
+          sessionInvoicePackage
+            ? patients.find((p) => p.id === sessionInvoicePackage.patientId) || null
+            : null
+        }
+        onClose={() => setSessionInvoicePackage(null)}
+      />
+
+      {refundTargetPackage && (
+        <RefundReturnModal
+          pkg={refundTargetPackage}
+          onClose={() => setRefundTargetPackage(null)}
+          onSuccess={fetchData}
+        />
+      )}
     </div>
   );
 };

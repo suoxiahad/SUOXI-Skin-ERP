@@ -395,6 +395,8 @@ export interface TreatmentPackage {
   id: string;
   patientId: string;
   patientName: string;
+  patientPhone?: string;
+  patientCode?: string;
   packageName: string;
   serviceCategory: string;
   totalSessions: number;
@@ -409,6 +411,9 @@ export interface TreatmentPackage {
   purchaseDate: string;
   expiryDate: string;
   invoiceId: string;
+  invoiceNumber?: string;
+  refundedAmountBDT?: number;
+  closedReason?: string;
   status: 'active' | 'completed' | 'expired';
   nextSessionDate?: string;
   nextSessionNotes?: string;
@@ -428,7 +433,7 @@ export interface PackageDeduction {
   nextSessionNotes?: string;
 }
 
-export type PaymentMethod = 'cash' | 'card' | 'bkash' | 'nagad' | 'bank_transfer' | 'wallet';
+export type PaymentMethod = 'cash' | 'bangla_qr' | 'card' | 'bkash' | 'nagad' | 'bank_transfer' | 'wallet';
 
 export interface AdvanceWalletTransaction {
   id: string;
@@ -559,16 +564,33 @@ export interface StaffDiscountVerifyResult {
   currentMonthLabel: string;
 }
 
+export interface ReturnedProductLine {
+  inventoryItemId?: string;
+  description: string;
+  quantity: number;
+  unitPriceBDT: number;
+  condition: 'sellable' | 'damaged';
+}
+
 export interface InvoiceRefund {
   id: string;
   refundNumber: string;
   invoiceId: string;
+  invoiceNumber?: string;
+  patientId?: string;
+  patientName?: string;
   paymentId: string;
   amountBDT: number;
   currency: string;
   method: string;
   transactionRef?: string;
   reason: string;
+  refundType?: 'payment_refund' | 'treatment_session' | 'product_return';
+  packageId?: string;
+  returnedItems?: ReturnedProductLine[];
+  packagingIntact?: boolean;
+  policyOverride?: boolean;
+  policyOverrideNote?: string;
   status: 'requested' | 'approved' | 'completed' | 'rejected' | string;
   requestedBy: string;
   approvedBy?: string;
@@ -630,7 +652,7 @@ export interface StockAdjustment {
   itemName: string;
   branchId?: string;
   batchNumber: string;
-  adjustmentType: 'damaged' | 'expired' | 'clinic_use' | 'restock' | 'tester' | 'audit_correction' | 'sale';
+  adjustmentType: 'damaged' | 'expired' | 'clinic_use' | 'restock' | 'tester' | 'audit_correction' | 'sale' | 'sale_return';
   quantityDelta: number; // + or -
   balanceAfter: number;
   unitCostBDT?: number;

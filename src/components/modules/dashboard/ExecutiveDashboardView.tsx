@@ -74,6 +74,7 @@ const EXPENSE_CATEGORIES: ClinicExpenseCategory[] = [
 
 const PAYMENT_METHODS: Array<{ value: PaymentMethod; label: string }> = [
   { value: 'cash', label: 'Cash Counter' },
+  { value: 'bangla_qr', label: 'Bangla QR' },
   { value: 'card', label: 'Card / POS' },
   { value: 'bkash', label: 'bKash Merchant' },
   { value: 'nagad', label: 'Nagad Business' },
@@ -564,6 +565,7 @@ export const ExecutiveDashboardView: React.FC = () => {
     // Collect valid payments matching timeRange by paidAt, plus legacy paidAmountBDT if payments[] empty
     const walletTotals: Record<PaymentMethod, { amount: number; txCount: number }> = {
       cash: { amount: 0, txCount: 0 },
+      bangla_qr: { amount: 0, txCount: 0 },
       card: { amount: 0, txCount: 0 },
       bkash: { amount: 0, txCount: 0 },
       nagad: { amount: 0, txCount: 0 },
@@ -769,6 +771,16 @@ export const ExecutiveDashboardView: React.FC = () => {
         gradient: 'from-sky-500 via-blue-600 to-blue-700',
         badge: 'POS CARD',
         footerLeft: 'Visa / MasterCard / Amex',
+        onClick: () => navigate('/billing/counter'),
+      },
+      {
+        id: 'bangla_qr',
+        name: 'Bangla QR',
+        subtitle: `${wt.bangla_qr.txCount} QR payment${wt.bangla_qr.txCount === 1 ? '' : 's'}`,
+        balance: wt.bangla_qr.amount,
+        gradient: 'from-emerald-600 via-green-600 to-teal-700',
+        badge: 'QR',
+        footerLeft: 'Interoperable Bangla QR',
         onClick: () => navigate('/billing/counter'),
       },
       {

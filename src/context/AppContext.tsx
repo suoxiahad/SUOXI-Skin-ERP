@@ -219,6 +219,9 @@ export function resolveRouteFromPath(rawPath: string): {
   if (clean === '/billing/invoices' || clean === '/invoices') {
     return { view: 'billing-invoices', packageTab: 'list', addTreatment: false, addCategory: false, addPackage: false, canonicalPath: '/billing/invoices' };
   }
+  if (clean === '/billing/refunds' || clean === '/billing/returns' || clean === '/refunds') {
+    return { view: 'billing-refunds', packageTab: 'list', addTreatment: false, addCategory: false, addPackage: false, canonicalPath: '/billing/refunds' };
+  }
   if (clean === '/billing/closing' || clean === '/billing/daily-closing') {
     return { view: 'billing-closing', packageTab: 'list', addTreatment: false, addCategory: false, addPackage: false, canonicalPath: '/billing/closing' };
   }
@@ -368,6 +371,9 @@ export function getCanonicalPathFromState(
     case 'billing-invoices':
     case 'invoices':
       return '/billing/invoices';
+    case 'billing-refunds':
+    case 'refunds':
+      return '/billing/refunds';
     case 'billing-closing':
       return '/billing/closing';
     case 'inventory-stock':

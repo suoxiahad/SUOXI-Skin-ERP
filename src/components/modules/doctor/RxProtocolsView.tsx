@@ -583,7 +583,9 @@ export const RxProtocolsView: React.FC = () => {
         <div className="px-4 py-3 rounded-xl border border-amber-200 bg-amber-50 text-amber-800 text-xs flex items-center gap-2">
           <AlertCircle className="w-4 h-4 shrink-0" />
           <span>
-            You are viewing in read-only mode. Only Doctors, Admin Managers, or Super Admins can modify protocols and clinical quick chips.
+            You are viewing in read-only mode. To add or edit protocols, quick chips, and investigation categories, grant{' '}
+            <span className="font-semibold">Create, Edit &amp; Delete Rx Protocols, Quick Chips &amp; Investigation Categories</span>{' '}
+            (<span className="font-mono">rx_protocols:create</span>) in Feature &amp; Action Permissions.
           </span>
         </div>
       )}

@@ -153,6 +153,8 @@ export const StockOverviewView: React.FC = () => {
         } else if (adj.adjustmentType === 'sale') {
           if (delta < 0) soldQty += Math.abs(delta);
           else if (delta > 0) saleReturnQty += delta;
+        } else if (adj.adjustmentType === 'sale_return' && delta > 0) {
+          saleReturnQty += delta;
         } else if (adj.adjustmentType === 'audit_correction') {
           if (delta > 0) restockQty += delta;
           else if (delta < 0) purchaseReturnQty += Math.abs(delta);

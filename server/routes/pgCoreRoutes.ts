@@ -1514,7 +1514,7 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
     try {
       const schema = z.object({
         amountBDT: z.number().positive('Payment amount must be greater than zero'),
-        method: z.enum(['cash', 'card', 'bkash', 'nagad', 'bank_transfer', 'wallet']),
+        method: z.enum(['cash', 'bangla_qr', 'card', 'bkash', 'nagad', 'bank_transfer', 'wallet']),
         transactionRef: z.string().optional(),
       });
       const parsed = schema.safeParse(req.body);
@@ -1792,7 +1792,7 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
       const actor = deps.getCurrentUser();
       const schema = z.object({
         amountBDT: z.number().positive('Advance deposit amount must be greater than zero'),
-        method: z.enum(['cash', 'card', 'bkash', 'nagad', 'bank_transfer']),
+        method: z.enum(['cash', 'bangla_qr', 'card', 'bkash', 'nagad', 'bank_transfer']),
         branchId: z.string().optional(),
         transactionRef: z.string().optional(),
         notes: z.string().max(400).optional(),
@@ -1870,7 +1870,7 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
           .array(
             z.object({
               amountBDT: z.number().positive(),
-              method: z.enum(['cash', 'card', 'bkash', 'nagad', 'bank_transfer', 'wallet']),
+              method: z.enum(['cash', 'bangla_qr', 'card', 'bkash', 'nagad', 'bank_transfer', 'wallet']),
               transactionRef: z.string().optional(),
             })
           )
@@ -2042,7 +2042,7 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
     try {
       const schema = z.object({
         amountBDT: z.number().positive('Payment amount must be greater than zero'),
-        method: z.enum(['cash', 'card', 'bkash', 'nagad', 'bank_transfer', 'wallet']),
+        method: z.enum(['cash', 'bangla_qr', 'card', 'bkash', 'nagad', 'bank_transfer', 'wallet']),
         transactionRef: z.string().optional(),
       });
       const parsed = schema.safeParse(req.body);

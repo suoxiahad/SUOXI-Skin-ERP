@@ -103,7 +103,9 @@ export const A4InvoiceModal: React.FC<A4InvoiceModalProps> = ({ invoice, onClose
   // Derived payment method details
   const validPayments = (invoice.payments || []).filter((p) => p.status !== 'reversed');
   const formatMethodLabel = (m?: string) =>
-    m === 'bkash'
+    m === 'bangla_qr'
+      ? 'Bangla QR'
+      : m === 'bkash'
       ? 'bKash'
       : m === 'card'
       ? 'POS Card'
@@ -541,11 +543,42 @@ export const A4InvoiceModal: React.FC<A4InvoiceModalProps> = ({ invoice, onClose
               <div className="border-b-2 border-dotted border-slate-900 my-5 w-full" />
             </div>
 
-            {/* Totals Breakdown */}
-            <div className="relative z-10 space-y-2 text-xs sm:text-sm">
-              {/* Upper Totals (Right-aligned) */}
-              <div className="flex justify-end">
-                <div className="w-full sm:w-72 space-y-2 pr-4 sm:pr-5">
+            {/* Totals Breakdown & Left-Side Info (Side-by-Side so In Words, Payment Method & Policy sit right under the dotted line) */}
+            <div className="relative z-10 flex flex-col sm:flex-row sm:items-start justify-between gap-6 text-xs sm:text-sm break-inside-avoid">
+              {/* Left Column: In Words, Payment Method & Return Policy */}
+              <div className="flex-1 min-w-0 space-y-3">
+                <div className="text-xs sm:text-sm text-slate-900 font-medium leading-snug">
+                  <span className="font-bold">In Words: </span>
+                  <span className="font-normal">{numberToWordsBD(netPayable)}</span>
+                </div>
+
+                <div className="space-y-0.5 text-xs sm:text-sm text-slate-800">
+                  <p className="font-black text-sm sm:text-[15px] text-slate-900 mb-0.5">
+                    Payment Method :
+                  </p>
+                  <p className="font-normal text-slate-800">Bank Name : {paymentMethodName}</p>
+                  <p className="font-normal text-slate-800">
+                    Account Number : {paymentAccountNumber}
+                  </p>
+                </div>
+
+                {Array.isArray(invoice.items) &&
+                  invoice.items.some((it) => it.itemType === 'product' || Boolean(it.inventoryItemId)) && (
+                    <div className="border-t border-dashed border-slate-400 pt-2 text-[10.5px] leading-snug text-slate-800 max-w-md break-inside-avoid">
+                      <p className="font-bold text-slate-900">
+                        Return &amp; Refund Policy (পণ্য ফেরত ও রিফান্ড নীতিমালা):
+                      </p>
+                      <p className="font-bengali mt-0.5">
+                        পণ্য ক্রয়ের ৩ দিনের মধ্যে অক্ষত মোড়ক ও ইনভয়েসসহ ফেরতযোগ্য। দেখে সবকিছু ঠিক থাকলে পণ্য ফেরত নিয়ে
+                        নগদ (Cash) অথবা Advance Wallet-এ রিফান্ড করা যাবে। ব্যবহৃত বা খোলা মোড়কের পণ্য ফেরতযোগ্য নয়।
+                      </p>
+                    </div>
+                  )}
+              </div>
+
+              {/* Right Column: Sub-total, Discount, Net Payable, Total Payment Pill, Due */}
+              <div className="w-full sm:w-72 shrink-0 space-y-1.5">
+                <div className="space-y-1.5 pr-4 sm:pr-5">
                   <div className="flex items-center justify-between text-slate-800">
                     <span>Sub-total :</span>
                     <span className="font-medium text-slate-900">{formatDecimals(subtotal)}</span>
@@ -580,24 +613,13 @@ export const A4InvoiceModal: React.FC<A4InvoiceModalProps> = ({ invoice, onClose
                     <span className="font-medium text-slate-900">{formatDecimals(netPayable)}</span>
                   </div>
                 </div>
-              </div>
 
-              {/* In Words (Left) aligned horizontally with Total Payment Pill (Right) */}
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-1">
-                <div className="text-xs sm:text-sm text-slate-900 font-medium">
-                  <span>In Words: </span>
-                  <span className="font-normal">{numberToWordsBD(netPayable)}</span>
-                </div>
-
-                <div className="w-full sm:w-72 border border-slate-900 rounded-full px-5 py-2 flex items-center justify-between text-sm sm:text-base font-black text-slate-900 bg-white/90 shrink-0">
+                <div className="w-full border border-slate-900 rounded-full px-5 py-1.5 flex items-center justify-between text-sm sm:text-base font-black text-slate-900 bg-white/90">
                   <span>Total Payment:</span>
                   <span>{formatDecimals(totalPayment)}</span>
                 </div>
-              </div>
 
-              {/* Advance Wallet (if used) & Due Row */}
-              <div className="flex justify-end">
-                <div className="w-full sm:w-72 space-y-1.5 pr-4 sm:pr-5 pt-1">
+                <div className="space-y-1 pr-4 sm:pr-5 pt-0.5">
                   {walletAppliedBDT > 0 && (
                     <div className="flex items-center justify-between text-xs font-semibold text-slate-700">
                       <span>From Advance Wallet:</span>
@@ -612,25 +634,14 @@ export const A4InvoiceModal: React.FC<A4InvoiceModalProps> = ({ invoice, onClose
                 </div>
               </div>
             </div>
-
-            {/* Payment Method (Positioned directly below Totals / In Words on left) */}
-            <div className="relative z-10 mt-4 space-y-1 text-xs sm:text-sm text-slate-800">
-              <p className="font-black text-sm sm:text-base text-slate-900 mb-1">
-                Payment Method :
-              </p>
-              <p className="font-normal text-slate-800">Bank Name : {paymentMethodName}</p>
-              <p className="font-normal text-slate-800">
-                Account Number : {paymentAccountNumber}
-              </p>
-            </div>
           </div>
 
           {/* ======================================================== */}
           {/* 6. PREPARED BY & BOTTOM FOOTER (ANCHORED AT PAGE BOTTOM) */}
           {/* ======================================================== */}
-          <div className="mt-auto pt-12 w-full flex flex-col justify-end relative z-10 print-invoice-footer">
+          <div className="mt-auto pt-5 w-full flex flex-col justify-end relative z-10 print-invoice-footer break-inside-avoid">
             {/* Right: Prepared By */}
-            <div className="flex justify-end pb-5">
+            <div className="flex justify-end pb-3">
               <div className="text-left sm:text-right text-xs sm:text-sm text-slate-900 space-y-0.5">
                 <p className="font-bold text-slate-900">
                   Prepared By: <span className="font-normal text-slate-800">{preparedBy}</span>

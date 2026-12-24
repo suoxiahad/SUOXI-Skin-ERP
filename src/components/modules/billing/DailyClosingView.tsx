@@ -110,7 +110,7 @@ export const DailyClosingView: React.FC = () => {
         else if (p.method === 'card') cardIn += amt;
         else if (p.method === 'bkash') bkashIn += amt;
         else if (p.method === 'nagad') nagadIn += amt;
-        else if (p.method === 'bank_transfer') bankIn += amt;
+        else if (p.method === 'bank_transfer' || p.method === 'bangla_qr') bankIn += amt;
       });
     });
 
@@ -125,12 +125,13 @@ export const DailyClosingView: React.FC = () => {
         else if (tx.method === 'card') cardIn += amt;
         else if (tx.method === 'bkash') bkashIn += amt;
         else if (tx.method === 'nagad') nagadIn += amt;
-        else if (tx.method === 'bank_transfer') bankIn += amt;
+        else if (tx.method === 'bank_transfer' || tx.method === 'bangla_qr') bankIn += amt;
       }
     });
 
     // Deduct completed/approved refunds on closingDate
     let cashRefunds = 0;
+    let walletRefunds = 0;
     let totalRefunds = 0;
     refunds.forEach((r) => {
       if (r.status !== 'approved' && r.status !== 'completed') return;
@@ -140,10 +141,11 @@ export const DailyClosingView: React.FC = () => {
       const amt = Number(r.amountBDT || 0);
       totalRefunds += amt;
       if (r.method === 'cash') cashRefunds += amt;
+      else if (r.method === 'wallet') walletRefunds += amt;
       else if (r.method === 'card') cardIn = Math.max(0, cardIn - amt);
       else if (r.method === 'bkash') bkashIn = Math.max(0, bkashIn - amt);
       else if (r.method === 'nagad') nagadIn = Math.max(0, nagadIn - amt);
-      else if (r.method === 'bank_transfer') bankIn = Math.max(0, bankIn - amt);
+      else if (r.method === 'bank_transfer' || r.method === 'bangla_qr') bankIn = Math.max(0, bankIn - amt);
     });
 
     // Cash drawer disbursements (cash expenses paid out on closingDate)
@@ -161,6 +163,7 @@ export const DailyClosingView: React.FC = () => {
       opening,
       cashIn: netCashCollected,
       cashRefunds,
+      walletRefunds,
       cashExpensesOut,
       expectedDrawerCash,
       systemCard: cardIn,
@@ -314,7 +317,14 @@ export const DailyClosingView: React.FC = () => {
             {summary.walletRedeemedTotal > 0 && (
               <span className="text-slate-600 font-medium">Wallet Used: {formatBDT(summary.walletRedeemedTotal)}</span>
             )}
-            {summary.totalRefunds > 0 && <span className="text-purple-700 font-semibold">-{formatBDT(summary.totalRefunds)} Refunded</span>}
+            {summary.totalRefunds > 0 && (
+              <span className="text-purple-700 font-semibold">
+                {summary.cashRefunds > 0 && `-${formatBDT(summary.cashRefunds)} Cash Ref`}
+                {summary.cashRefunds > 0 && summary.walletRefunds > 0 && ' · '}
+                {summary.walletRefunds > 0 && `${formatBDT(summary.walletRefunds)} Wallet Ref`}
+                {summary.cashRefunds === 0 && summary.walletRefunds === 0 && `-${formatBDT(summary.totalRefunds)} Refunded`}
+              </span>
+            )}
           </div>
         </div>
 
@@ -482,7 +492,7 @@ export const DailyClosingView: React.FC = () => {
           </div>
 
           <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 space-y-1.5">
-            <label className="block text-xs font-bold text-slate-800">6. Bank Transfer / EFT (৳)</label>
+            <label className="block text-xs font-bold text-slate-800">6. Bank Transfer / Bangla QR (৳)</label>
             <input
               type="number"
               min="0"
@@ -493,7 +503,7 @@ export const DailyClosingView: React.FC = () => {
               className="w-full p-2.5 bg-white border border-slate-300 rounded-lg font-mono font-bold text-slate-900"
             />
             <div className="flex justify-between text-[11px] text-slate-500">
-              <span>System Bank EFT:</span>
+              <span>System Bank / Bangla QR:</span>
               <span className="font-mono font-bold text-slate-700">{formatBDT(summary.systemBank)}</span>
             </div>
           </div>

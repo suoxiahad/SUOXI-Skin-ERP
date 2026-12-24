@@ -194,11 +194,43 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
     deps.getFallbackUser
   );
   const refundsReadGuard = requireAnyPermission(
-    ['refunds:request', 'refunds:approve', 'refunds:*', 'billing:read', 'billing:create', 'billing:*', 'invoices:read', 'invoices:*'],
+    [
+      'refunds:request',
+      'refunds:approve',
+      'refunds:*',
+      'billing:read',
+      'billing:create',
+      'billing:*',
+      'invoices:read',
+      'invoices:*',
+      'packages:read',
+      'packages:*',
+      'sessions:*',
+    ],
     deps.getFallbackUser
   );
   const refundsApproveGuard = requireAnyPermission(
-    ['refunds:approve', 'refunds:*', 'invoices:void', 'billing:*'],
+    [
+      'refunds:request',
+      'refunds:approve',
+      'refunds:*',
+      'invoices:read',
+      'invoices:create',
+      'invoices:void',
+      'invoices:*',
+      'payments:*',
+      'billing:read',
+      'billing:create',
+      'billing:*',
+      'packages:read',
+      'packages:create',
+      'packages:payment',
+      'packages:deduct',
+      'packages:*',
+      'sessions:create',
+      'sessions:update',
+      'sessions:*',
+    ],
     deps.getFallbackUser
   );
   const commissionOutboxGuard = requireAnyPermission(
@@ -852,11 +884,28 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
     async (req, res) => {
       const schema = z.object({
         invoiceId: z.string().min(1),
-        paymentId: z.string().min(1),
+        paymentId: z.string().min(1).optional(),
         amountBDT: z.number().positive(),
         method: z.string().optional(),
         transactionRef: z.string().optional(),
         reason: z.string().min(3),
+        refundType: z.enum(['payment_refund', 'treatment_session', 'product_return']).optional(),
+        packageId: z.string().optional(),
+        closeUnusedSessions: z.boolean().optional(),
+        returnedItems: z
+          .array(
+            z.object({
+              inventoryItemId: z.string().optional(),
+              description: z.string().min(1),
+              quantity: z.number().positive(),
+              unitPriceBDT: z.number().nonnegative(),
+              condition: z.enum(['sellable', 'damaged']),
+            })
+          )
+          .optional(),
+        packagingIntact: z.boolean().optional(),
+        policyOverride: z.boolean().optional(),
+        policyOverrideNote: z.string().optional(),
       });
       const parsed = schema.safeParse(req.body);
       if (!parsed.success) return sendPgError(res, 400, 'VALIDATION_ERROR', 'Invalid refund payload', parsed.error.format());

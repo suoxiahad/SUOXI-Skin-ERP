@@ -157,6 +157,8 @@ export const StockMovementLogsView: React.FC = () => {
         return { label: 'Expired Write-off', badge: 'bg-red-50 text-red-800 border-red-200' };
       case 'sale':
         return { label: 'POS Sale / Return', badge: 'bg-cyan-50 text-cyan-800 border-cyan-200' };
+      case 'sale_return':
+        return { label: isBn ? 'কাস্টমার রিটার্ন' : 'Customer Return', badge: 'bg-indigo-50 text-indigo-800 border-indigo-200' };
       case 'audit_correction':
         return { label: 'Physical Audit', badge: 'bg-amber-50 text-amber-800 border-amber-200' };
       default:
@@ -334,7 +336,8 @@ export const StockMovementLogsView: React.FC = () => {
           <div className="flex flex-wrap items-center gap-1 text-xs">
             {[
               { id: 'all', label: isBn ? 'সকল মুভমেন্ট' : 'All Logs' },
-              { id: 'sale', label: isBn ? 'POS বিক্রয় / রিটার্ন' : 'POS Sales' },
+              { id: 'sale', label: isBn ? 'POS বিক্রয়' : 'POS Sales' },
+              { id: 'sale_return', label: isBn ? 'কাস্টমার রিটার্ন' : 'Customer Returns' },
               { id: 'restock', label: isBn ? 'স্টক ইন / GRN' : 'Stock In / GRN' },
               { id: 'clinic_use', label: isBn ? 'ট্রিটমেন্টে ব্যবহার' : 'In-Clinic Use' },
               { id: 'tester', label: isBn ? 'টেস্টার / ডিসপ্লে' : 'Testers' },

@@ -27,6 +27,8 @@ import { TableSkeleton } from '../../common/Skeleton.tsx';
 import { EmptyState } from '../../common/EmptyState.tsx';
 import { ConfirmReasonModal } from '../../common/ConfirmReasonModal.tsx';
 import { A4InvoiceModal } from './A4InvoiceModal.tsx';
+import { SessionInvoiceModal } from '../packages/SessionInvoiceModal.tsx';
+import { RefundReturnModal } from './RefundReturnModal.tsx';
 
 type DateFilterPreset = 'today' | 'yesterday' | 'this_week' | 'this_month' | 'all' | 'custom';
 
@@ -45,6 +47,7 @@ export const InvoiceList: React.FC = () => {
   const [customStartDate, setCustomStartDate] = useState<string>('');
   const [customEndDate, setCustomEndDate] = useState<string>('');
   const [selectedInvoiceForA4, setSelectedInvoiceForA4] = useState<Invoice | null>(null);
+  const [selectedInvoiceForSession, setSelectedInvoiceForSession] = useState<Invoice | null>(null);
 
   // Modals
   const [paymentInvoice, setPaymentInvoice] = useState<Invoice | null>(null);
@@ -56,14 +59,8 @@ export const InvoiceList: React.FC = () => {
 
   const [voidingInvoiceId, setVoidingInvoiceId] = useState<string | null>(null);
 
-  // Refund Modal State
+  // Refund & Return Modal State
   const [refundInvoice, setRefundInvoice] = useState<Invoice | null>(null);
-  const [refundPaymentId, setRefundPaymentId] = useState<string>('');
-  const [refundAmount, setRefundAmount] = useState<number>(0);
-  const [refundMethod, setRefundMethod] = useState<string>('cash');
-  const [refundRef, setRefundRef] = useState<string>('');
-  const [refundReason, setRefundReason] = useState<string>('');
-  const [isSubmittingRefund, setIsSubmittingRefund] = useState(false);
 
   const fetchInvoices = async () => {
     setIsLoading(true);
@@ -105,12 +102,6 @@ export const InvoiceList: React.FC = () => {
     }
   };
 
-  const getPaymentRefundedAmount = (paymentId: string): number => {
-    return refunds
-      .filter((r) => r.paymentId === paymentId && (r.status === 'approved' || r.status === 'completed'))
-      .reduce((sum, r) => sum + Number(r.amountBDT || 0), 0);
-  };
-
   const getInvoiceRefundedAmount = (invoiceId: string): number => {
     return refunds
       .filter((r) => r.invoiceId === invoiceId && (r.status === 'approved' || r.status === 'completed'))
@@ -118,61 +109,7 @@ export const InvoiceList: React.FC = () => {
   };
 
   const openRefundModal = (inv: Invoice) => {
-    const validPayments = (inv.payments || []).filter((p) => p.status === 'valid');
-    const firstRefundable =
-      validPayments.find((p) => p.amountBDT - getPaymentRefundedAmount(p.id) > 0.01) || validPayments[0];
     setRefundInvoice(inv);
-    if (firstRefundable) {
-      const rem = Math.max(0, firstRefundable.amountBDT - getPaymentRefundedAmount(firstRefundable.id));
-      setRefundPaymentId(firstRefundable.id);
-      setRefundAmount(rem);
-      setRefundMethod(firstRefundable.method || 'cash');
-    } else {
-      setRefundPaymentId('');
-      setRefundAmount(0);
-      setRefundMethod('cash');
-    }
-    setRefundRef('');
-    setRefundReason('');
-  };
-
-  const handleSubmitRefund = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!refundInvoice || !refundPaymentId) return;
-    if (refundAmount <= 0) {
-      addToast({ type: 'error', title: 'Invalid Refund Amount', description: 'Refund amount must be greater than ৳ 0.' });
-      return;
-    }
-    if (refundReason.trim().length < 3) {
-      addToast({ type: 'error', title: 'Reason Required', description: 'Please enter a clear reason for issuing this refund.' });
-      return;
-    }
-    setIsSubmittingRefund(true);
-    try {
-      const created = await api.invoices.createRefund({
-        invoiceId: refundInvoice.id,
-        paymentId: refundPaymentId,
-        amountBDT: refundAmount,
-        method: refundMethod,
-        transactionRef: refundRef.trim() || undefined,
-        reason: refundReason.trim(),
-      });
-      addToast({
-        type: 'success',
-        title: isBn ? 'রিফান্ড সম্পন্ন হয়েছে' : 'Refund Issued & Recorded',
-        description: `Refund #${created.refundNumber} for ${formatBDT(created.amountBDT)} recorded.`,
-      });
-      setRefundInvoice(null);
-      await fetchInvoices();
-    } catch (err: unknown) {
-      addToast({
-        type: 'error',
-        title: 'Refund Failed',
-        description: (err as Error).message,
-      });
-    } finally {
-      setIsSubmittingRefund(false);
-    }
   };
 
   const handleRecordPayment = async (e: React.FormEvent) => {
@@ -703,6 +640,15 @@ export const InvoiceList: React.FC = () => {
                             <FileText className="w-4 h-4" />
                           </button>
 
+                          {/* Print Session Invoice */}
+                          <button
+                            onClick={() => setSelectedInvoiceForSession(inv)}
+                            className="p-1.5 text-slate-500 hover:text-[#E5007D] hover:bg-pink-50 rounded-md transition-colors cursor-pointer"
+                            title={isBn ? 'সেশন ইনভয়েস প্রিন্ট করুন' : 'Print Session Invoice'}
+                          >
+                            <Printer className="w-4 h-4" />
+                          </button>
+
                           {inv.status !== 'paid' && inv.status !== 'void' && inv.status !== 'refunded' && inv.dueAmountBDT > 0 && (
                             <button
                               onClick={() => openPaymentModal(inv)}
@@ -713,13 +659,18 @@ export const InvoiceList: React.FC = () => {
                           )}
 
                           {inv.status !== 'void' &&
-                            (inv.payments || []).some((p) => p.status === 'valid' && p.amountBDT - getPaymentRefundedAmount(p.id) > 0.01) && (
+                            (inv.payments || [])
+                              .filter((p) => p.status === 'valid')
+                              .reduce((sum, p) => sum + Number(p.amountBDT || 0), 0) -
+                              getInvoiceRefundedAmount(inv.id) >
+                              0.01 && (
                               <button
                                 onClick={() => openRefundModal(inv)}
-                                className="p-1 text-slate-400 hover:text-purple-700 hover:bg-purple-50 rounded-md transition-colors cursor-pointer"
-                                title={isBn ? 'রিফান্ড ইস্যু করুন' : 'Issue Refund'}
+                                className="px-2.5 py-1 text-xs font-semibold text-purple-700 bg-purple-50 hover:bg-purple-100 border border-purple-200 rounded-md transition-colors cursor-pointer inline-flex items-center gap-1 whitespace-nowrap"
+                                title={isBn ? 'পণ্য রিটার্ন / রিফান্ড ইস্যু করুন' : 'Issue Product Return / Refund'}
                               >
-                                <RotateCcw className="w-4 h-4" />
+                                <RotateCcw className="w-3.5 h-3.5" />
+                                <span>{isBn ? 'রিটার্ন / রিফান্ড' : 'Return / Refund'}</span>
                               </button>
                             )}
 
@@ -818,10 +769,11 @@ export const InvoiceList: React.FC = () => {
                   }}
                   className="w-full text-xs rounded-lg border border-slate-300 p-2 bg-white font-medium"
                 >
+                  <option value="cash">Cash (Dhaka Center Drawer)</option>
+                  <option value="bangla_qr">Bangla QR</option>
+                  <option value="card">Credit / Debit Card (POS)</option>
                   <option value="bkash">bKash Merchant Payment</option>
                   <option value="nagad">Nagad</option>
-                  <option value="card">Credit / Debit Card (POS)</option>
-                  <option value="cash">Cash (Dhaka Center Drawer)</option>
                   <option value="bank_transfer">Bank Transfer (EFT)</option>
                   <option value="wallet" disabled={paymentWalletBalance <= 0}>
                     Advance Wallet (Avail: {formatBDT(paymentWalletBalance)})
@@ -863,135 +815,14 @@ export const InvoiceList: React.FC = () => {
         </div>
       )}
 
-      {/* Issue Refund Modal */}
+      {/* Unified Refund & Product Return Modal */}
       {refundInvoice && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40 backdrop-blur-xs">
-          <div className="w-full max-w-md bg-white rounded-xl shadow-xl border border-slate-200 overflow-hidden animate-in fade-in zoom-in-95 duration-150">
-            <div className="p-4 border-b border-slate-100 bg-purple-50/60 flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <RotateCcw className="w-4 h-4 text-purple-700" />
-                <h3 className="font-bold text-slate-800 text-sm">
-                  {isBn ? 'রিফান্ড ইস্যু করুন' : 'Issue Payment Refund'} ({refundInvoice.invoiceNumber})
-                </h3>
-              </div>
-              <button onClick={() => setRefundInvoice(null)} className="text-slate-400 hover:text-slate-600 p-1">
-                ✕
-              </button>
-            </div>
-
-            <form onSubmit={handleSubmitRefund} className="p-4 space-y-3.5 text-xs">
-              <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 space-y-1">
-                <div className="flex justify-between">
-                  <span className="text-slate-500">Patient:</span>
-                  <span className="font-semibold text-slate-800">{refundInvoice.patientName}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-slate-500">Net Paid Available:</span>
-                  <span className="font-semibold text-emerald-700">{formatBDT(refundInvoice.paidAmountBDT)}</span>
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">Select Payment Receipt to Refund *</label>
-                <select
-                  value={refundPaymentId}
-                  onChange={(e) => {
-                    const pid = e.target.value;
-                    setRefundPaymentId(pid);
-                    const p = (refundInvoice.payments || []).find((x) => x.id === pid);
-                    if (p) {
-                      const rem = Math.max(0, p.amountBDT - getPaymentRefundedAmount(p.id));
-                      setRefundAmount(rem);
-                      setRefundMethod(p.method || 'cash');
-                    }
-                  }}
-                  className="w-full rounded-lg border border-slate-300 p-2 bg-white font-medium"
-                >
-                  {(refundInvoice.payments || [])
-                    .filter((p) => p.status === 'valid')
-                    .map((p) => {
-                      const rem = Math.max(0, p.amountBDT - getPaymentRefundedAmount(p.id));
-                      return (
-                        <option key={p.id} value={p.id} disabled={rem <= 0.01}>
-                          {p.receiptNumber} • {p.method.toUpperCase()} • Refundable: {formatBDT(rem)}
-                        </option>
-                      );
-                    })}
-                </select>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">Refund Amount (৳) *</label>
-                  <input
-                    type="number"
-                    min="1"
-                    step="1"
-                    required
-                    value={refundAmount || ''}
-                    onChange={(e) => setRefundAmount(parseFloat(e.target.value) || 0)}
-                    className="w-full rounded-lg border border-slate-300 p-2 font-mono font-bold text-right"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">Refund Channel</label>
-                  <select
-                    value={refundMethod}
-                    onChange={(e) => setRefundMethod(e.target.value)}
-                    className="w-full rounded-lg border border-slate-300 p-2 bg-white"
-                  >
-                    <option value="cash">Cash Counter</option>
-                    <option value="bkash">bKash</option>
-                    <option value="nagad">Nagad</option>
-                    <option value="card">Card Reversal</option>
-                    <option value="bank_transfer">Bank Transfer</option>
-                  </select>
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">Reference / Slip # (Optional)</label>
-                <input
-                  type="text"
-                  value={refundRef}
-                  onChange={(e) => setRefundRef(e.target.value)}
-                  placeholder="Optional reversal TrxID or voucher #"
-                  className="w-full rounded-lg border border-slate-300 p-2 font-mono"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">Mandatory Refund Reason *</label>
-                <textarea
-                  rows={2}
-                  required
-                  minLength={3}
-                  value={refundReason}
-                  onChange={(e) => setRefundReason(e.target.value)}
-                  placeholder="e.g. Service cancelled by patient prior to procedure"
-                  className="w-full rounded-lg border border-slate-300 p-2"
-                />
-              </div>
-
-              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
-                <button
-                  type="button"
-                  onClick={() => setRefundInvoice(null)}
-                  className="px-3 py-1.5 font-medium text-slate-600 hover:bg-slate-100 rounded-lg"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={isSubmittingRefund}
-                  className="px-4 py-1.5 font-semibold text-white bg-purple-700 hover:bg-purple-800 rounded-lg shadow-xs disabled:opacity-60"
-                >
-                  {isSubmittingRefund ? 'Processing...' : `Confirm Refund (${formatBDT(refundAmount)})`}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+        <RefundReturnModal
+          invoice={refundInvoice}
+          existingRefunds={refunds}
+          onClose={() => setRefundInvoice(null)}
+          onSuccess={fetchInvoices}
+        />
       )}
 
       {/* Void Invoice Reason Modal (Hard Rule 3 & 6) */}
@@ -1009,6 +840,14 @@ export const InvoiceList: React.FC = () => {
         <A4InvoiceModal
           invoice={selectedInvoiceForA4}
           onClose={() => setSelectedInvoiceForA4(null)}
+        />
+      )}
+
+      {/* Session Invoice Modal */}
+      {selectedInvoiceForSession && (
+        <SessionInvoiceModal
+          invoice={selectedInvoiceForSession}
+          onClose={() => setSelectedInvoiceForSession(null)}
         />
       )}
     </div>

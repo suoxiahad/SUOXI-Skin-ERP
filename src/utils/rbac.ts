@@ -239,6 +239,7 @@ export function getDefaultHomePathForUser(user: User | null | undefined): string
     { view: 'assistant-evaluations', path: '/consultation/assistant-evaluations' },
     { view: 'billing-counter', path: '/billing/counter' },
     { view: 'billing-invoices', path: '/billing/invoices' },
+    { view: 'billing-refunds', path: '/billing/refunds' },
     { view: 'billing-closing', path: '/billing/closing' },
     { view: 'billing-sales-report', path: '/billing/sales-report' },
     { view: 'inventory-stock', path: '/inventory/stock' },

@@ -21,6 +21,7 @@ import {
   Layers,
   BadgeCheck,
   Wallet,
+  RotateCcw,
 } from 'lucide-react';
 import { useApp } from '../../../context/AppContext.tsx';
 import { api } from '../../../api/client.ts';
@@ -59,10 +60,11 @@ interface ProductReportRow {
 }
 
 export const SalesReportView: React.FC = () => {
-  const { addToast, language, branches, activeBranchId, currentUser } = useApp();
+  const { addToast, language, branches, activeBranchId, currentUser, setCurrentView } = useApp();
   const isBn = language === 'bn';
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('summary');
+  const [printMode, setPrintMode] = useState<'active_tab' | 'invoices_only'>('active_tab');
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [refunds, setRefunds] = useState<InvoiceRefund[]>([]);
   const [advanceTransactions, setAdvanceTransactions] = useState<AdvanceWalletTransaction[]>([]);
@@ -212,7 +214,7 @@ export const SalesReportView: React.FC = () => {
   }, [inventoryItems]);
 
   // 1. Sales Report Summary + Payment-Date Cash Collection & Advance Ledger
-  const { salesSummary, cashLedgerRows } = useMemo(() => {
+  const { salesSummary, cashLedgerRows, periodRefunds } = useMemo(() => {
     let totalAestheticIncome = 0;
     let packageSales = 0;
     let totalDiscount = 0;
@@ -264,6 +266,7 @@ export const SalesReportView: React.FC = () => {
     let advanceRedeemed = 0;
     const channelTotals = {
       cash: 0,
+      bangla_qr: 0,
       card: 0,
       bkash: 0,
       nagad: 0,
@@ -318,6 +321,7 @@ export const SalesReportView: React.FC = () => {
         }
 
         if (p.method === 'cash') channelTotals.cash += amt;
+        else if (p.method === 'bangla_qr') channelTotals.bangla_qr += amt;
         else if (p.method === 'card') channelTotals.card += amt;
         else if (p.method === 'bkash') channelTotals.bkash += amt;
         else if (p.method === 'nagad') channelTotals.nagad += amt;
@@ -348,6 +352,7 @@ export const SalesReportView: React.FC = () => {
       if (tx.type === 'deposit') {
         advanceDeposits += amt;
         if (tx.method === 'cash') channelTotals.cash += amt;
+        else if (tx.method === 'bangla_qr') channelTotals.bangla_qr += amt;
         else if (tx.method === 'card') channelTotals.card += amt;
         else if (tx.method === 'bkash') channelTotals.bkash += amt;
         else if (tx.method === 'nagad') channelTotals.nagad += amt;
@@ -368,23 +373,68 @@ export const SalesReportView: React.FC = () => {
     });
 
     // Refunds processed on Payment Date (within branch invoices)
-    const totalRefunded = refunds
+    let cashRefunded = 0;
+    let walletRefunded = 0;
+    let otherRefunded = 0;
+    const invoiceById = new Map<string, Invoice>();
+    branchValidInvoices.forEach((inv) => invoiceById.set(inv.id, inv));
+
+    const matchedRefunds = refunds
       .filter((r) => {
         if (!branchInvIds.has(r.invoiceId)) return false;
         if (r.status !== 'approved' && r.status !== 'completed') return false;
         return matchesDateRange(r.paidAt || r.createdAt);
       })
-      .reduce((sum, r) => sum + Number(r.amountBDT || 0), 0);
+      .map((r) => {
+        const inv = invoiceById.get(r.invoiceId);
+        return {
+          ...r,
+          invoiceNumber: r.invoiceNumber || inv?.invoiceNumber || r.invoiceId,
+          patientName: r.patientName || inv?.patientName || '—',
+        };
+      })
+      .sort((a, b) => new Date(b.paidAt || b.createdAt).getTime() - new Date(a.paidAt || a.createdAt).getTime());
+
+    matchedRefunds.forEach((r) => {
+      const amt = Number(r.amountBDT || 0);
+      if (r.method === 'wallet') {
+        walletRefunded += amt;
+      } else if (r.method === 'cash') {
+        cashRefunded += amt;
+        channelTotals.cash = Math.max(0, channelTotals.cash - amt);
+      } else if (r.method === 'bangla_qr') {
+        otherRefunded += amt;
+        channelTotals.bangla_qr = Math.max(0, channelTotals.bangla_qr - amt);
+      } else if (r.method === 'card') {
+        otherRefunded += amt;
+        channelTotals.card = Math.max(0, channelTotals.card - amt);
+      } else if (r.method === 'bkash') {
+        otherRefunded += amt;
+        channelTotals.bkash = Math.max(0, channelTotals.bkash - amt);
+      } else if (r.method === 'nagad') {
+        otherRefunded += amt;
+        channelTotals.nagad = Math.max(0, channelTotals.nagad - amt);
+      } else if (r.method === 'bank_transfer') {
+        otherRefunded += amt;
+        channelTotals.bank_transfer = Math.max(0, channelTotals.bank_transfer - amt);
+      } else {
+        otherRefunded += amt;
+      }
+    });
+
+    const totalCashOutRefunds = cashRefunded + otherRefunded;
+    const totalRefunded = totalCashOutRefunds + walletRefunded;
 
     ledger.sort((a, b) => new Date(b.paidAt).getTime() - new Date(a.paidAt).getTime());
 
     netPatientRevenue = Math.max(0, totalAestheticIncome - totalDiscount);
     const totalRevenue = netPatientRevenue + productSales;
     const retailGrossMargin = productSales - retailCogs;
-    const totalCollection = Math.max(0, sameDayCashReceived + dueReceived + advanceDeposits - totalRefunded);
+    const totalCollection = Math.max(0, sameDayCashReceived + dueReceived + advanceDeposits - totalCashOutRefunds);
 
     return {
       cashLedgerRows: ledger,
+      periodRefunds: matchedRefunds,
       salesSummary: {
         totalInvoice: filteredInvoices.length,
         totalAestheticIncome,
@@ -400,6 +450,8 @@ export const SalesReportView: React.FC = () => {
         dueReceived,
         advanceDeposits,
         advanceRedeemed,
+        cashRefunded,
+        walletRefunded,
         totalRefunded,
         totalCollection,
         channelTotals,
@@ -811,8 +863,21 @@ export const SalesReportView: React.FC = () => {
     return branches.find((b) => b.id === selectedBranch)?.name || selectedBranch;
   }, [selectedBranch, branches]);
 
+  useEffect(() => {
+    const handleAfterPrint = () => setPrintMode('active_tab');
+    window.addEventListener('afterprint', handleAfterPrint);
+    return () => window.removeEventListener('afterprint', handleAfterPrint);
+  }, []);
+
+  const triggerPrint = (mode: 'active_tab' | 'invoices_only') => {
+    setPrintMode(mode);
+    setTimeout(() => window.print(), 60);
+  };
+
   const printTitle =
-    activeTab === 'summary'
+    printMode === 'invoices_only'
+      ? 'Invoices Contributing to Summary Report'
+      : activeTab === 'summary'
       ? 'Sales Report Summary'
       : activeTab === 'treatment_wise'
       ? 'Item-Wise Treatment Sales Report'
@@ -836,7 +901,7 @@ export const SalesReportView: React.FC = () => {
         {/* Action Buttons */}
         <div className="flex items-center gap-2 flex-wrap no-print">
           <button
-            onClick={() => window.print()}
+            onClick={() => triggerPrint('active_tab')}
             className="px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-all duration-200 hover:-translate-y-0.5 active:scale-95 shadow-2xs cursor-pointer"
             title="Print Clinical Sales Report (A4)"
           >
@@ -961,7 +1026,11 @@ export const SalesReportView: React.FC = () => {
             {formatTableNumber(salesSummary.totalRefunded)}
           </p>
           <span className="text-[11px] text-purple-700 block mt-1">
-            {salesSummary.advanceRedeemed > 0
+            {salesSummary.cashRefunded > 0 || salesSummary.walletRefunded > 0
+              ? isBn
+                ? `নগদ: ${formatTableNumber(salesSummary.cashRefunded)} · Wallet: ${formatTableNumber(salesSummary.walletRefunded)}`
+                : `Cash: ${formatTableNumber(salesSummary.cashRefunded)} · Wallet: ${formatTableNumber(salesSummary.walletRefunded)}`
+              : salesSummary.advanceRedeemed > 0
               ? `Wallet Used (Non-Cash): ${formatTableNumber(salesSummary.advanceRedeemed)}`
               : isBn
               ? 'নিট আদায় থেকে সমন্বয়কৃত'
@@ -1183,7 +1252,7 @@ export const SalesReportView: React.FC = () => {
           <div className="p-4 sm:p-6 space-y-6">
 
             {isLoading ? (
-              <TableSkeleton cols={9} rows={3} />
+              <TableSkeleton cols={10} rows={3} />
             ) : (
               <div className="overflow-x-auto">
                 <table className="w-full text-center text-xs border-collapse border border-slate-300">
@@ -1197,6 +1266,9 @@ export const SalesReportView: React.FC = () => {
                       <th className="py-3 px-3.5 border border-slate-300 whitespace-nowrap">Total Revenue</th>
                       <th className="py-3 px-3.5 border border-slate-300 whitespace-nowrap">Due</th>
                       <th className="py-3 px-3.5 border border-slate-300 whitespace-nowrap">Due Received</th>
+                      <th className="py-3 px-3.5 border border-slate-300 whitespace-nowrap text-purple-800 bg-purple-50/40">
+                        {isBn ? 'রিফান্ড / রিটার্ন' : 'Refund / Return'}
+                      </th>
                       <th className="py-3 px-3.5 border border-slate-300 whitespace-nowrap">Total Collection</th>
                     </tr>
                   </thead>
@@ -1226,6 +1298,14 @@ export const SalesReportView: React.FC = () => {
                       <td className="py-3 px-3.5 border border-slate-300 tabular-nums text-emerald-700">
                         {formatTableNumber(salesSummary.dueReceived)}
                       </td>
+                      <td className="py-3 px-3.5 border border-slate-300 tabular-nums text-purple-700 bg-purple-50/40 font-bold">
+                        <div>{formatTableNumber(salesSummary.totalRefunded)}</div>
+                        {salesSummary.totalRefunded > 0 && (
+                          <div className="text-[10px] font-sans font-semibold text-purple-600/90 mt-0.5 whitespace-nowrap">
+                            Cash: {formatTableNumber(salesSummary.cashRefunded)} • Wallet: {formatTableNumber(salesSummary.walletRefunded)}
+                          </div>
+                        )}
+                      </td>
                       <td className="py-3 px-3.5 border border-slate-300 tabular-nums font-bold text-[#0DA54F] bg-emerald-50/60">
                         {formatTableNumber(salesSummary.totalCollection)}
                       </td>
@@ -1234,7 +1314,7 @@ export const SalesReportView: React.FC = () => {
                 </table>
 
                 {/* Payment-Date Cash Collection & Advance Reconciliation Breakdown */}
-                <div className="mt-4 grid grid-cols-2 sm:grid-cols-5 gap-3">
+                <div className="mt-4 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
                   <div className="p-3 rounded-xl border border-slate-200 bg-slate-50/70">
                     <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">
                       Same-Day Invoice Cash
@@ -1267,6 +1347,17 @@ export const SalesReportView: React.FC = () => {
                       {formatTableNumber(salesSummary.advanceRedeemed)} BDT
                     </span>
                   </div>
+                  <div className="p-3 rounded-xl border border-purple-200 bg-purple-50/60">
+                    <span className="text-[10px] font-bold text-purple-800 uppercase tracking-wider block">
+                      {isBn ? 'রিফান্ড ও রিটার্ন' : 'Refunds & Returns'}
+                    </span>
+                    <span className="text-sm font-black font-mono tabular-nums text-purple-700 mt-1 block">
+                      {formatTableNumber(salesSummary.totalRefunded)} BDT
+                    </span>
+                    <span className="text-[10px] text-purple-700/80 font-medium block mt-0.5">
+                      Cash {formatTableNumber(salesSummary.cashRefunded)} / Wallet {formatTableNumber(salesSummary.walletRefunded)}
+                    </span>
+                  </div>
                   <div className="p-3 rounded-xl border border-slate-200 bg-emerald-50/60">
                     <span className="text-[10px] font-bold text-emerald-800 uppercase tracking-wider block">
                       Net Cash / Bank Inflow
@@ -1279,16 +1370,153 @@ export const SalesReportView: React.FC = () => {
               </div>
             )}
 
+            {/* Refunds & Product Returns Ledger inside Sales Summary */}
+            <div className="pt-4 border-t border-slate-200">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                <h3 className="font-bold text-xs uppercase tracking-wider text-purple-800 flex items-center gap-1.5">
+                  <RotateCcw className="w-3.5 h-3.5 text-purple-600" />
+                  <span>{isBn ? 'রিফান্ড ও পণ্য রিটার্ন বিবরণী (Refunds & Product Returns)' : 'Refunds & Product Returns'}</span>
+                  <span className="ml-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-purple-100 text-purple-700">
+                    {periodRefunds.length}
+                  </span>
+                </h3>
+                <div className="flex items-center gap-3 text-[11px] font-semibold">
+                  <span className="text-slate-600">
+                    Cash: <strong className="font-mono text-rose-700">{formatTableNumber(salesSummary.cashRefunded)}</strong> •{' '}
+                    Wallet: <strong className="font-mono text-indigo-700">{formatTableNumber(salesSummary.walletRefunded)}</strong>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setCurrentView('billing-refunds')}
+                    className="px-2.5 py-1 rounded-lg border border-purple-200 bg-purple-50 hover:bg-purple-100 text-purple-700 text-[11px] font-bold transition-colors cursor-pointer print:hidden"
+                  >
+                    {isBn ? 'সব দেখুন / নতুন রিটার্ন' : 'Manage Returns'}
+                  </button>
+                </div>
+              </div>
+
+              {periodRefunds.length === 0 ? (
+                <div className="p-4 rounded-xl border border-dashed border-slate-200 bg-slate-50/50 text-center text-xs text-slate-500">
+                  {isBn ? 'এই সময়কালে কোনো রিফান্ড বা পণ্য রিটার্ন নেই।' : 'No refunds or product returns recorded in this period.'}
+                </div>
+              ) : (
+                <div className="overflow-x-auto border border-purple-200/80 rounded-xl">
+                  <table className="w-full text-left text-xs border-collapse">
+                    <thead className="bg-purple-50/70 text-purple-900 font-bold border-b border-purple-200/80 text-[11px]">
+                      <tr>
+                        <th className="py-2.5 px-3 whitespace-nowrap">Date / Ref #</th>
+                        <th className="py-2.5 px-3 whitespace-nowrap">Invoice #</th>
+                        <th className="py-2.5 px-3 whitespace-nowrap">Patient</th>
+                        <th className="py-2.5 px-3 whitespace-nowrap">Type</th>
+                        <th className="py-2.5 px-3">Returned Items / Condition</th>
+                        <th className="py-2.5 px-3 whitespace-nowrap">Payout Method</th>
+                        <th className="py-2.5 px-3 text-right whitespace-nowrap">Amount (BDT)</th>
+                        <th className="py-2.5 px-3">Reason</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 bg-white">
+                      {periodRefunds.map((ref) => {
+                        const rType = ref.refundType || 'payment_refund';
+                        const typeLabel =
+                          rType === 'product_return'
+                            ? isBn ? 'পণ্য রিটার্ন' : 'Product Return'
+                            : rType === 'treatment_session'
+                            ? isBn ? 'ট্রিটমেন্ট সেশন' : 'Treatment Session'
+                            : isBn ? 'পেমেন্ট রিফান্ড' : 'Payment Refund';
+                        const typeCls =
+                          rType === 'product_return'
+                            ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                            : rType === 'treatment_session'
+                            ? 'bg-purple-50 text-purple-700 border-purple-200'
+                            : 'bg-slate-100 text-slate-700 border-slate-200';
+                        return (
+                          <tr key={ref.id} className="hover:bg-purple-50/20 transition-colors">
+                            <td className="py-2.5 px-3 whitespace-nowrap">
+                              <div className="font-mono font-bold text-slate-800">{ref.refundNumber}</div>
+                              <div className="text-[10px] text-slate-500">{formatDateDhaka(ref.paidAt || ref.createdAt)}</div>
+                            </td>
+                            <td className="py-2.5 px-3 font-mono font-semibold text-slate-700 whitespace-nowrap">
+                              {ref.invoiceNumber}
+                            </td>
+                            <td className="py-2.5 px-3 font-medium text-slate-800 whitespace-nowrap">
+                              {ref.patientName}
+                            </td>
+                            <td className="py-2.5 px-3 whitespace-nowrap">
+                              <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold border ${typeCls}`}>
+                                {typeLabel}
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-3 max-w-xs">
+                              {ref.returnedItems && ref.returnedItems.length > 0 ? (
+                                <div className="space-y-1">
+                                  {ref.returnedItems.map((it, idx) => (
+                                    <div key={idx} className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                                      <span className="text-slate-700 font-medium">
+                                        {it.description} × {it.quantity}
+                                      </span>
+                                      <span
+                                        className={`px-1.5 py-0.5 rounded text-[9px] font-bold border ${
+                                          it.condition === 'damaged'
+                                            ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                            : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                        }`}
+                                      >
+                                        {it.condition === 'damaged' ? (isBn ? 'ক্ষতিগ্রস্ত' : 'Damaged') : (isBn ? 'রিস্টকড' : 'Restocked')}
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              ) : (
+                                <span className="text-slate-400 text-[11px]">—</span>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-3 whitespace-nowrap">
+                              <span
+                                className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                                  ref.method === 'wallet'
+                                    ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                                    : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                }`}
+                              >
+                                {ref.method === 'wallet' ? 'Advance Wallet' : ref.method === 'cash' ? 'Cash' : ref.method}
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-mono font-bold text-purple-700 whitespace-nowrap tabular-nums">
+                              {formatTableNumber(ref.amountBDT)}
+                            </td>
+                            <td className="py-2.5 px-3 text-slate-600 text-[11px] max-w-[200px] truncate" title={ref.reason}>
+                              {ref.reason || '—'}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+
             {/* Contributing Invoices Drilldown Table */}
             <div className="pt-4 border-t border-slate-200">
-              <div className="flex items-center justify-between mb-3">
+              <div className="flex items-center justify-between gap-3 mb-3 flex-wrap">
                 <h3 className="font-bold text-xs uppercase tracking-wider text-slate-700 flex items-center gap-1.5">
                   <Receipt className="w-3.5 h-3.5 text-[#0DA54F]" />
                   <span>{isBn ? 'ইনভয়েস অডিট বিবরণী (Invoices Contributing to this Summary)' : 'Invoices Contributing to this Summary'}</span>
                 </h3>
-                <span className="text-[11px] text-slate-500 font-mono">
-                  {filteredInvoices.length} invoices
-                </span>
+                <div className="flex items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => triggerPrint('invoices_only')}
+                    className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 transition-colors cursor-pointer no-print"
+                    title={isBn ? 'শুধু ইনভয়েস তালিকা প্রিন্ট করুন' : 'Print Invoices Report Only'}
+                  >
+                    <Printer className="w-3.5 h-3.5 text-slate-600" />
+                    <span>{isBn ? 'প্রিন্ট রিপোর্ট' : 'Print Report'}</span>
+                  </button>
+                  <span className="text-[11px] text-slate-500 font-mono">
+                    {filteredInvoices.length} invoices
+                  </span>
+                </div>
               </div>
 
               <div className="overflow-x-auto border border-slate-200 rounded-xl">
@@ -1687,9 +1915,10 @@ export const SalesReportView: React.FC = () => {
         {/* Tab 5: Payment-Date Cash Collection & Advance Wallet Ledger */}
         {activeTab === 'cash_ledger' && (
           <div className="p-4 sm:p-6 space-y-5">
-            <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
               {[
                 { label: 'Cash Drawer', val: salesSummary.channelTotals.cash },
+                { label: 'Bangla QR', val: salesSummary.channelTotals.bangla_qr },
                 { label: 'Card POS', val: salesSummary.channelTotals.card },
                 { label: 'bKash MFS', val: salesSummary.channelTotals.bkash },
                 { label: 'Nagad MFS', val: salesSummary.channelTotals.nagad },
@@ -1806,56 +2035,243 @@ export const SalesReportView: React.FC = () => {
           filterSummary={searchQuery.trim() ? `Search: "${searchQuery.trim()}"` : undefined}
         />
 
-        {activeTab === 'summary' && (
-          <table className="w-full border-collapse border border-slate-900 text-[11px] text-center">
-            <thead>
-              <tr className="bg-[#C9C9C9] text-black font-bold">
-                <th className="py-2 px-1.5 border border-slate-900 leading-tight">Total Invoice</th>
-                <th className="py-2 px-1.5 border border-slate-900 leading-tight">Total Aesthetic Income</th>
-                <th className="py-2 px-1.5 border border-slate-900 leading-tight whitespace-nowrap">Discount</th>
-                <th className="py-2 px-1.5 border border-slate-900 leading-tight">Net Patient Revenue</th>
-                <th className="py-2 px-1.5 border border-slate-900 leading-tight">Product Sales</th>
-                <th className="py-2 px-1.5 border border-slate-900 leading-tight">Total Revenue</th>
-                <th className="py-2 px-1.5 border border-slate-900 leading-tight whitespace-nowrap">Due</th>
-                <th className="py-2 px-1.5 border border-slate-900 leading-tight">Due Received</th>
-                <th className="py-2 px-1.5 border border-slate-900 leading-tight">Total Collection</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr className="font-mono text-black">
-                <td className="py-2.5 px-1.5 border border-slate-900 tabular-nums font-semibold">
-                  {salesSummary.totalInvoice}
-                </td>
-                <td className="py-2.5 px-1.5 border border-slate-900 tabular-nums">
-                  {formatTableNumber(salesSummary.totalAestheticIncome)}
-                </td>
-                <td className="py-2.5 px-1.5 border border-slate-900 tabular-nums">
-                  {formatTableNumber(salesSummary.discount)}
-                </td>
-                <td className="py-2.5 px-1.5 border border-slate-900 tabular-nums font-semibold">
-                  {formatTableNumber(salesSummary.netPatientRevenue)}
-                </td>
-                <td className="py-2.5 px-1.5 border border-slate-900 tabular-nums">
-                  {formatTableNumber(salesSummary.productSales)}
-                </td>
-                <td className="py-2.5 px-1.5 border border-slate-900 tabular-nums font-semibold">
-                  {formatTableNumber(salesSummary.totalRevenue)}
-                </td>
-                <td className="py-2.5 px-1.5 border border-slate-900 tabular-nums">
-                  {formatTableNumber(salesSummary.due)}
-                </td>
-                <td className="py-2.5 px-1.5 border border-slate-900 tabular-nums">
-                  {formatTableNumber(salesSummary.dueReceived)}
-                </td>
-                <td className="py-2.5 px-1.5 border border-slate-900 tabular-nums font-bold">
-                  {formatTableNumber(salesSummary.totalCollection)}
-                </td>
-              </tr>
-            </tbody>
-          </table>
+        {printMode === 'active_tab' && activeTab === 'summary' && (
+          <div className="space-y-4">
+            <table className="w-full border-collapse border border-slate-900 text-[10.5px] text-center">
+              <thead>
+                <tr className="bg-[#C9C9C9] text-black font-bold">
+                  <th className="py-2 px-1 border border-slate-900 leading-tight">Total Invoice</th>
+                  <th className="py-2 px-1 border border-slate-900 leading-tight">Total Aesthetic Income</th>
+                  <th className="py-2 px-1 border border-slate-900 leading-tight whitespace-nowrap">Discount</th>
+                  <th className="py-2 px-1 border border-slate-900 leading-tight">Net Patient Revenue</th>
+                  <th className="py-2 px-1 border border-slate-900 leading-tight">Product Sales</th>
+                  <th className="py-2 px-1 border border-slate-900 leading-tight">Total Revenue</th>
+                  <th className="py-2 px-1 border border-slate-900 leading-tight whitespace-nowrap">Due</th>
+                  <th className="py-2 px-1 border border-slate-900 leading-tight">Due Received</th>
+                  <th className="py-2 px-1 border border-slate-900 leading-tight">Refund / Return</th>
+                  <th className="py-2 px-1 border border-slate-900 leading-tight">Total Collection</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr className="font-mono text-black">
+                  <td className="py-2.5 px-1 border border-slate-900 tabular-nums font-semibold">
+                    {salesSummary.totalInvoice}
+                  </td>
+                  <td className="py-2.5 px-1 border border-slate-900 tabular-nums">
+                    {formatTableNumber(salesSummary.totalAestheticIncome)}
+                  </td>
+                  <td className="py-2.5 px-1 border border-slate-900 tabular-nums">
+                    {formatTableNumber(salesSummary.discount)}
+                  </td>
+                  <td className="py-2.5 px-1 border border-slate-900 tabular-nums font-semibold">
+                    {formatTableNumber(salesSummary.netPatientRevenue)}
+                  </td>
+                  <td className="py-2.5 px-1 border border-slate-900 tabular-nums">
+                    {formatTableNumber(salesSummary.productSales)}
+                  </td>
+                  <td className="py-2.5 px-1 border border-slate-900 tabular-nums font-semibold">
+                    {formatTableNumber(salesSummary.totalRevenue)}
+                  </td>
+                  <td className="py-2.5 px-1 border border-slate-900 tabular-nums">
+                    {formatTableNumber(salesSummary.due)}
+                  </td>
+                  <td className="py-2.5 px-1 border border-slate-900 tabular-nums">
+                    {formatTableNumber(salesSummary.dueReceived)}
+                  </td>
+                  <td className="py-2.5 px-1 border border-slate-900 tabular-nums font-semibold">
+                    <div>{formatTableNumber(salesSummary.totalRefunded)}</div>
+                    {salesSummary.totalRefunded > 0 && (
+                      <div className="text-[8.5px] font-sans font-normal text-slate-700 leading-tight mt-0.5 whitespace-nowrap">
+                        C: {formatTableNumber(salesSummary.cashRefunded)} / W: {formatTableNumber(salesSummary.walletRefunded)}
+                      </div>
+                    )}
+                  </td>
+                  <td className="py-2.5 px-1 border border-slate-900 tabular-nums font-bold">
+                    {formatTableNumber(salesSummary.totalCollection)}
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+
+            {periodRefunds.length > 0 && (
+              <div className="break-inside-avoid">
+                <div className="flex items-center justify-between mb-1.5 text-[11px] font-bold text-black">
+                  <span>Refunds &amp; Product Returns ({periodRefunds.length})</span>
+                  <span className="font-mono text-[10px]">
+                    Cash: {formatTableNumber(salesSummary.cashRefunded)} BDT | Advance Wallet: {formatTableNumber(salesSummary.walletRefunded)} BDT | Total: {formatTableNumber(salesSummary.totalRefunded)} BDT
+                  </span>
+                </div>
+                <table className="w-full border-collapse border border-slate-900 text-[10px]">
+                  <thead>
+                    <tr className="bg-[#C9C9C9] text-black font-bold text-center">
+                      <th className="py-1.5 px-1.5 border border-slate-900 whitespace-nowrap">Ref # / Date</th>
+                      <th className="py-1.5 px-1.5 border border-slate-900 whitespace-nowrap">Invoice #</th>
+                      <th className="py-1.5 px-1.5 border border-slate-900 text-left">Patient</th>
+                      <th className="py-1.5 px-1.5 border border-slate-900 whitespace-nowrap">Type</th>
+                      <th className="py-1.5 px-1.5 border border-slate-900 text-left">Returned Items</th>
+                      <th className="py-1.5 px-1.5 border border-slate-900 whitespace-nowrap">Method</th>
+                      <th className="py-1.5 px-1.5 border border-slate-900 text-right whitespace-nowrap">Amount (BDT)</th>
+                      <th className="py-1.5 px-1.5 border border-slate-900 text-left">Reason</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {periodRefunds.map((ref) => {
+                      const rType = ref.refundType || 'payment_refund';
+                      const typeLabel =
+                        rType === 'product_return'
+                          ? 'Product Return'
+                          : rType === 'treatment_session'
+                          ? 'Treatment Session'
+                          : 'Payment Refund';
+                      const itemsLabel =
+                        ref.returnedItems && ref.returnedItems.length > 0
+                          ? ref.returnedItems
+                              .map(
+                                (it) =>
+                                  `${it.description} × ${it.quantity} (${it.condition === 'damaged' ? 'Damaged' : 'Restocked'})`
+                              )
+                              .join(', ')
+                          : '—';
+                      return (
+                        <tr key={ref.id} className="text-black">
+                          <td className="py-1.5 px-1.5 border border-slate-900 whitespace-nowrap">
+                            <div className="font-mono font-semibold">{ref.refundNumber}</div>
+                            <div className="text-[9px] text-slate-700">{formatDateDhaka(ref.paidAt || ref.createdAt)}</div>
+                          </td>
+                          <td className="py-1.5 px-1.5 border border-slate-900 font-mono whitespace-nowrap">
+                            {ref.invoiceNumber}
+                          </td>
+                          <td className="py-1.5 px-1.5 border border-slate-900 text-left">
+                            {ref.patientName}
+                          </td>
+                          <td className="py-1.5 px-1.5 border border-slate-900 text-center whitespace-nowrap">
+                            {typeLabel}
+                          </td>
+                          <td className="py-1.5 px-1.5 border border-slate-900 text-left">
+                            {itemsLabel}
+                          </td>
+                          <td className="py-1.5 px-1.5 border border-slate-900 text-center whitespace-nowrap">
+                            {ref.method === 'wallet' ? 'Advance Wallet' : ref.method === 'cash' ? 'Cash' : ref.method}
+                          </td>
+                          <td className="py-1.5 px-1.5 border border-slate-900 text-right font-mono tabular-nums font-semibold">
+                            {formatTableNumber(ref.amountBDT)}
+                          </td>
+                          <td className="py-1.5 px-1.5 border border-slate-900 text-left">
+                            {ref.reason || '—'}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                  <tfoot>
+                    <tr className="font-bold text-black bg-slate-50">
+                      <td colSpan={6} className="py-1.5 px-1.5 border border-slate-900 text-right">
+                        Total Refunds &amp; Returns
+                      </td>
+                      <td className="py-1.5 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
+                        {formatTableNumber(salesSummary.totalRefunded)}
+                      </td>
+                      <td className="py-1.5 px-1.5 border border-slate-900 text-[9px] font-normal">
+                        Cash: {formatTableNumber(salesSummary.cashRefunded)} | Wallet: {formatTableNumber(salesSummary.walletRefunded)}
+                      </td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            )}
+          </div>
         )}
 
-        {activeTab === 'treatment_wise' && (
+        {printMode === 'invoices_only' && (
+          <div>
+            <div className="flex items-center justify-between mb-2 text-[11px] font-bold text-black">
+              <span>Invoices Contributing to this Summary ({filteredInvoices.length})</span>
+              <span className="font-mono text-[10px]">
+                {filteredInvoices.length} invoice(s)
+              </span>
+            </div>
+            <table className="w-full border-collapse border border-slate-900 text-[10px]">
+              <thead>
+                <tr className="bg-[#C9C9C9] text-black font-bold text-center">
+                  <th className="py-1.5 px-1.5 border border-slate-900 whitespace-nowrap">Invoice No.</th>
+                  <th className="py-1.5 px-1.5 border border-slate-900 whitespace-nowrap">Date</th>
+                  <th className="py-1.5 px-1.5 border border-slate-900 text-left">Patient</th>
+                  <th className="py-1.5 px-1.5 border border-slate-900 text-left">Branch</th>
+                  <th className="py-1.5 px-1.5 border border-slate-900 text-right whitespace-nowrap">Total Amount</th>
+                  <th className="py-1.5 px-1.5 border border-slate-900 text-right whitespace-nowrap">Discount</th>
+                  <th className="py-1.5 px-1.5 border border-slate-900 text-right whitespace-nowrap">Paid</th>
+                  <th className="py-1.5 px-1.5 border border-slate-900 text-right whitespace-nowrap">Due</th>
+                  <th className="py-1.5 px-1.5 border border-slate-900 text-center whitespace-nowrap">Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filteredInvoices.length === 0 ? (
+                  <tr>
+                    <td colSpan={9} className="py-4 text-center border border-slate-900 text-slate-600">
+                      No invoices found for this period.
+                    </td>
+                  </tr>
+                ) : (
+                  filteredInvoices.map((inv) => (
+                    <tr key={inv.id} className="text-black">
+                      <td className="py-1.5 px-1.5 border border-slate-900 font-mono font-semibold whitespace-nowrap">
+                        {inv.invoiceNumber}
+                      </td>
+                      <td className="py-1.5 px-1.5 border border-slate-900 font-mono whitespace-nowrap">
+                        {formatDateDhaka(inv.createdAt)}
+                      </td>
+                      <td className="py-1.5 px-1.5 border border-slate-900 text-left font-medium">
+                        {inv.patientName}
+                      </td>
+                      <td className="py-1.5 px-1.5 border border-slate-900 text-left">
+                        {inv.branchName}
+                      </td>
+                      <td className="py-1.5 px-1.5 border border-slate-900 text-right font-mono tabular-nums font-semibold">
+                        {formatTableNumber(inv.totalAmountBDT)}
+                      </td>
+                      <td className="py-1.5 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
+                        {formatTableNumber(inv.discountBDT)}
+                      </td>
+                      <td className="py-1.5 px-1.5 border border-slate-900 text-right font-mono tabular-nums font-semibold">
+                        {formatTableNumber(inv.paidAmountBDT)}
+                      </td>
+                      <td className="py-1.5 px-1.5 border border-slate-900 text-right font-mono tabular-nums font-semibold">
+                        {formatTableNumber(inv.dueAmountBDT)}
+                      </td>
+                      <td className="py-1.5 px-1.5 border border-slate-900 text-center uppercase text-[8.5px] font-bold whitespace-nowrap">
+                        {inv.status.replace('_', ' ')}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+              {filteredInvoices.length > 0 && (
+                <tfoot>
+                  <tr className="font-bold text-black bg-slate-50">
+                    <td colSpan={4} className="py-1.5 px-1.5 border border-slate-900 text-right">
+                      Grand Total
+                    </td>
+                    <td className="py-1.5 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
+                      {formatTableNumber(filteredInvoices.reduce((s, i) => s + Number(i.totalAmountBDT || 0), 0))}
+                    </td>
+                    <td className="py-1.5 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
+                      {formatTableNumber(filteredInvoices.reduce((s, i) => s + Number(i.discountBDT || 0), 0))}
+                    </td>
+                    <td className="py-1.5 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
+                      {formatTableNumber(filteredInvoices.reduce((s, i) => s + Number(i.paidAmountBDT || 0), 0))}
+                    </td>
+                    <td className="py-1.5 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
+                      {formatTableNumber(filteredInvoices.reduce((s, i) => s + Number(i.dueAmountBDT || 0), 0))}
+                    </td>
+                    <td className="py-1.5 px-1.5 border border-slate-900" />
+                  </tr>
+                </tfoot>
+              )}
+            </table>
+          </div>
+        )}
+
+        {printMode === 'active_tab' && activeTab === 'treatment_wise' && (
           <table className="w-full border-collapse border border-slate-900 text-[11px]">
             <thead>
               <tr className="bg-[#C9C9C9] text-black font-bold text-center">
@@ -1927,7 +2343,7 @@ export const SalesReportView: React.FC = () => {
           </table>
         )}
 
-        {activeTab === 'product_wise' && (
+        {printMode === 'active_tab' && activeTab === 'product_wise' && (
           <table className="w-full border-collapse border border-slate-900 text-[11px]">
             <thead>
               <tr className="bg-[#C9C9C9] text-black font-bold text-center">
@@ -1999,7 +2415,7 @@ export const SalesReportView: React.FC = () => {
           </table>
         )}
 
-        {activeTab === 'staff_discounts' && (
+        {printMode === 'active_tab' && activeTab === 'staff_discounts' && (
           <table className="w-full border-collapse border border-slate-900 text-[11px]">
             <thead>
               <tr className="bg-[#C9C9C9] text-black font-bold text-center">
@@ -2066,7 +2482,7 @@ export const SalesReportView: React.FC = () => {
           </table>
         )}
 
-        {activeTab === 'cash_ledger' && (
+        {printMode === 'active_tab' && activeTab === 'cash_ledger' && (
           <table className="w-full border-collapse border border-slate-900 text-[11px]">
             <thead>
               <tr className="bg-[#C9C9C9] text-black font-bold text-center">

@@ -154,7 +154,7 @@ export async function depositAdvanceWalletPg(
     patientId: string;
     branchId?: string;
     amountBDT: number;
-    method: 'cash' | 'card' | 'bkash' | 'nagad' | 'bank_transfer';
+    method: 'cash' | 'bangla_qr' | 'card' | 'bkash' | 'nagad' | 'bank_transfer';
     transactionRef?: string;
     notes?: string;
   },

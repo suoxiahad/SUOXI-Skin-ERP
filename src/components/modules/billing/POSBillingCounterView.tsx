@@ -123,6 +123,8 @@ export const POSBillingCounterView: React.FC = () => {
   // Split payment & Advance Wallet state
   const [walletAmount, setWalletAmount] = useState<number>(0);
   const [cashAmount, setCashAmount] = useState<number>(0);
+  const [banglaQrAmount, setBanglaQrAmount] = useState<number>(0);
+  const [banglaQrRef, setBanglaQrRef] = useState<string>('');
   const [cardAmount, setCardAmount] = useState<number>(0);
   const [cardRef, setCardRef] = useState<string>('');
   const [bkashAmount, setBkashAmount] = useState<number>(0);
@@ -139,7 +141,7 @@ export const POSBillingCounterView: React.FC = () => {
   // Collect Advance Deposit Modal
   const [isDepositModalOpen, setIsDepositModalOpen] = useState(false);
   const [depositAmount, setDepositAmount] = useState<string>('');
-  const [depositMethod, setDepositMethod] = useState<'cash' | 'card' | 'bkash' | 'nagad' | 'bank_transfer'>('cash');
+  const [depositMethod, setDepositMethod] = useState<'cash' | 'bangla_qr' | 'card' | 'bkash' | 'nagad' | 'bank_transfer'>('cash');
   const [depositRef, setDepositRef] = useState('');
   const [depositNotes, setDepositNotes] = useState('');
   const [isSubmittingDeposit, setIsSubmittingDeposit] = useState(false);
@@ -836,11 +838,12 @@ export const POSBillingCounterView: React.FC = () => {
   const nonWalletTendered = useMemo(() => {
     return (
       (Number(cashAmount) || 0) +
+      (Number(banglaQrAmount) || 0) +
       (Number(cardAmount) || 0) +
       (Number(bkashAmount) || 0) +
       (Number(nagadAmount) || 0)
     );
-  }, [cashAmount, cardAmount, bkashAmount, nagadAmount]);
+  }, [cashAmount, banglaQrAmount, cardAmount, bkashAmount, nagadAmount]);
 
   const totalTendered = useMemo(() => {
     return Number((appliedWalletBDT + nonWalletTendered).toFixed(2));
@@ -888,14 +891,16 @@ export const POSBillingCounterView: React.FC = () => {
   };
 
   // Quick fill payment (never invent fake Auth/TrxID strings)
-  const handleQuickPayFull = (method: 'cash' | 'card' | 'bkash' | 'nagad') => {
+  const handleQuickPayFull = (method: 'cash' | 'bangla_qr' | 'card' | 'bkash' | 'nagad') => {
     setWalletAmount(0);
     setCashAmount(0);
+    setBanglaQrAmount(0);
     setCardAmount(0);
     setBkashAmount(0);
     setNagadAmount(0);
 
     if (method === 'cash') setCashAmount(netPayable);
+    if (method === 'bangla_qr') setBanglaQrAmount(netPayable);
     if (method === 'card') setCardAmount(netPayable);
     if (method === 'bkash') setBkashAmount(netPayable);
     if (method === 'nagad') setNagadAmount(netPayable);
@@ -1193,6 +1198,7 @@ export const POSBillingCounterView: React.FC = () => {
 
       const externalTenders: Array<{ amount: number; method: PaymentMethod; ref?: string }> = [
         { amount: Number(cashAmount) || 0, method: 'cash', ref: 'CASH-COUNTER-POS' },
+        { amount: Number(banglaQrAmount) || 0, method: 'bangla_qr', ref: banglaQrRef.trim() || undefined },
         { amount: Number(cardAmount) || 0, method: 'card', ref: cardRef.trim() || undefined },
         { amount: Number(bkashAmount) || 0, method: 'bkash', ref: bkashRef.trim() || undefined },
         { amount: Number(nagadAmount) || 0, method: 'nagad', ref: nagadRef.trim() || undefined },
@@ -1266,6 +1272,8 @@ export const POSBillingCounterView: React.FC = () => {
       setSelectedReferrerId('');
       setWalletAmount(0);
       setCashAmount(0);
+      setBanglaQrAmount(0);
+      setBanglaQrRef('');
       setCardAmount(0);
       setCardRef('');
       setBkashAmount(0);
@@ -1319,7 +1327,7 @@ export const POSBillingCounterView: React.FC = () => {
           </div>
           <div>
             <h1 className="text-xl font-bold text-slate-900 tracking-tight">
-              {isBn ? 'পিওএস বিলিং কাউন্টার ও ক্যাশিয়ার ডেস্ক' : 'POS Billing Counter & Cashier Desk'}
+              {isBn ? 'বিলিং কাউন্টার' : 'Billing Counter'}
             </h1>
           </div>
         </div>
@@ -2434,11 +2442,11 @@ export const POSBillingCounterView: React.FC = () => {
               </div>
             )}
 
-            {/* Split Tender Payment Form */}
+            {/* Split Payment Form */}
             <div className="pt-2 border-t border-slate-200 space-y-2.5">
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-bold text-slate-700 uppercase tracking-wider">
-                  Split Tender Payment Methods:
+                  Split Payment Methods:
                 </span>
                 <div className="flex items-center gap-1">
                   <button
@@ -2507,7 +2515,7 @@ export const POSBillingCounterView: React.FC = () => {
 
               {/* Cash Input */}
               <div className="flex items-center gap-2 text-xs">
-                <span className="w-16 font-medium text-slate-600">Cash:</span>
+                <span className="w-[74px] shrink-0 font-medium text-slate-600">Cash:</span>
                 <input
                   type="number"
                   min="0"
@@ -2518,9 +2526,29 @@ export const POSBillingCounterView: React.FC = () => {
                 />
               </div>
 
+              {/* Bangla QR Input & Ref */}
+              <div className="flex items-center gap-2 text-xs">
+                <span className="w-[74px] shrink-0 text-emerald-700 font-bold">Bangla QR:</span>
+                <input
+                  type="number"
+                  min="0"
+                  value={banglaQrAmount || ''}
+                  onChange={(e) => setBanglaQrAmount(Number(e.target.value) || 0)}
+                  placeholder="৳ 0"
+                  className="flex-1 px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg font-mono text-xs tabular-nums"
+                />
+                <input
+                  type="text"
+                  value={banglaQrRef}
+                  onChange={(e) => setBanglaQrRef(e.target.value)}
+                  placeholder="TrxID #"
+                  className="w-24 px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-[11px] font-mono"
+                />
+              </div>
+
               {/* Card Input & Auth Code */}
               <div className="flex items-center gap-2 text-xs">
-                <span className="w-16 font-medium text-slate-600">Card:</span>
+                <span className="w-[74px] shrink-0 font-medium text-slate-600">Card:</span>
                 <input
                   type="number"
                   min="0"
@@ -2540,7 +2568,7 @@ export const POSBillingCounterView: React.FC = () => {
 
               {/* bKash Input & TrxID */}
               <div className="flex items-center gap-2 text-xs">
-                <span className="w-16 text-rose-600 font-bold">bKash:</span>
+                <span className="w-[74px] shrink-0 text-rose-600 font-bold">bKash:</span>
                 <input
                   type="number"
                   min="0"
@@ -2560,7 +2588,7 @@ export const POSBillingCounterView: React.FC = () => {
 
               {/* Nagad Input */}
               <div className="flex items-center gap-2 text-xs">
-                <span className="w-16 text-amber-600 font-bold">Nagad:</span>
+                <span className="w-[74px] shrink-0 text-amber-600 font-bold">Nagad:</span>
                 <input
                   type="number"
                   min="0"
@@ -2757,9 +2785,10 @@ export const POSBillingCounterView: React.FC = () => {
                   className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg font-medium text-slate-800"
                 >
                   <option value="cash">Cash (Counter Drawer)</option>
+                  <option value="bangla_qr">Bangla QR</option>
+                  <option value="card">Card (POS Terminal)</option>
                   <option value="bkash">bKash Merchant</option>
                   <option value="nagad">Nagad</option>
-                  <option value="card">Card (POS Terminal)</option>
                   <option value="bank_transfer">Bank Transfer (EFT)</option>
                 </select>
               </div>

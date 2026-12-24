@@ -873,7 +873,7 @@ export const api = {
       packageId: string,
       data: {
         amountBDT: number;
-        method: 'cash' | 'card' | 'bkash' | 'nagad' | 'bank_transfer' | 'wallet';
+        method: 'cash' | 'bangla_qr' | 'card' | 'bkash' | 'nagad' | 'bank_transfer' | 'wallet';
         transactionRef?: string;
       }
     ): Promise<{ package: TreatmentPackage; invoice: Invoice; payment: PaymentRecord }> => {
@@ -900,7 +900,7 @@ export const api = {
       patientId: string,
       data: {
         amountBDT: number;
-        method: 'cash' | 'card' | 'bkash' | 'nagad' | 'bank_transfer';
+        method: 'cash' | 'bangla_qr' | 'card' | 'bkash' | 'nagad' | 'bank_transfer';
         branchId?: string;
         transactionRef?: string;
         notes?: string;
@@ -1086,11 +1086,24 @@ export const api = {
     },
     createRefund: async (data: {
       invoiceId: string;
-      paymentId: string;
+      paymentId?: string;
       amountBDT: number;
       method?: string;
       transactionRef?: string;
       reason: string;
+      refundType?: 'payment_refund' | 'treatment_session' | 'product_return';
+      packageId?: string;
+      closeUnusedSessions?: boolean;
+      returnedItems?: Array<{
+        inventoryItemId?: string;
+        description: string;
+        quantity: number;
+        unitPriceBDT: number;
+        condition: 'sellable' | 'damaged';
+      }>;
+      packagingIntact?: boolean;
+      policyOverride?: boolean;
+      policyOverrideNote?: string;
     }): Promise<InvoiceRefund> => {
       const res = await request<InvoiceRefund>('/api/v1/refunds', {
         method: 'POST',

@@ -37,10 +37,50 @@ import { ensureStaffDirectorySchema } from '../services/staffDirectoryService.ts
 import {
   computeBundleSessionAllocations,
   deductAdvanceWalletInTx,
+  deriveWalletBalancePg,
   ensureAdvanceWalletSchema,
   reverseAdvanceWalletForInvoiceInTx,
 } from '../services/advanceWalletService.ts';
 import { upsertAutoFollowupTaskPg } from './pgCallCenterReferralsRepo.ts';
+
+let refundSchemaEnsured = false;
+async function ensureRefundEnhancementsSchema(): Promise<void> {
+  if (refundSchemaEnsured) return;
+  await pgQuery(`
+    ALTER TABLE payment_refunds
+      ADD COLUMN IF NOT EXISTS refund_type VARCHAR(32) NOT NULL DEFAULT 'payment_refund',
+      ADD COLUMN IF NOT EXISTS package_id TEXT,
+      ADD COLUMN IF NOT EXISTS returned_items JSONB,
+      ADD COLUMN IF NOT EXISTS packaging_intact BOOLEAN,
+      ADD COLUMN IF NOT EXISTS policy_override BOOLEAN NOT NULL DEFAULT FALSE,
+      ADD COLUMN IF NOT EXISTS policy_override_note TEXT,
+      ADD COLUMN IF NOT EXISTS invoice_number TEXT,
+      ADD COLUMN IF NOT EXISTS patient_id TEXT,
+      ADD COLUMN IF NOT EXISTS patient_name TEXT;
+  `);
+  await pgQuery(`
+    ALTER TABLE treatment_packages
+      ADD COLUMN IF NOT EXISTS refunded_amount_bdt NUMERIC(12,2) NOT NULL DEFAULT 0,
+      ADD COLUMN IF NOT EXISTS closed_reason TEXT;
+  `);
+  await pgQuery(`
+    DO $$
+    DECLARE
+      c RECORD;
+    BEGIN
+      FOR c IN
+        SELECT conname
+        FROM pg_constraint
+        WHERE conrelid = 'stock_adjustments'::regclass
+          AND contype = 'c'
+          AND pg_get_constraintdef(oid) ILIKE '%adjustment_type%'
+      LOOP
+        EXECUTE format('ALTER TABLE stock_adjustments DROP CONSTRAINT %I', c.conname);
+      END LOOP;
+    END $$;
+  `);
+  refundSchemaEnsured = true;
+}
 
 function mapMasterPackageRow(row: Record<string, unknown>): MasterPackage {
   return {
@@ -68,6 +108,8 @@ function mapRawPackageRow(row: Record<string, unknown>): TreatmentPackage {
     id: String(row.id),
     patientId: String(row.patient_id),
     patientName: String(row.patient_name),
+    patientPhone: row.patient_phone ? String(row.patient_phone) : undefined,
+    patientCode: row.patient_code ? String(row.patient_code) : undefined,
     packageName: String(row.package_name),
     serviceCategory: String(row.service_category),
     totalSessions: toNumber(row.total_sessions, 1),
@@ -79,6 +121,9 @@ function mapRawPackageRow(row: Record<string, unknown>): TreatmentPackage {
     purchaseDate: toDateOnly(row.purchase_date),
     expiryDate: toDateOnly(row.expiry_date),
     invoiceId: String(row.invoice_id || ''),
+    invoiceNumber: row.invoice_number ? String(row.invoice_number) : undefined,
+    refundedAmountBDT: toNumber(row.refunded_amount_bdt, 0),
+    closedReason: row.closed_reason ? String(row.closed_reason) : undefined,
     status: (row.status as TreatmentPackage['status']) || 'active',
   };
 }
@@ -327,11 +372,22 @@ export const pgBillingPackageRepo = {
   // Patient Treatment Packages & Session Ledger (ACID)
   // ---------------------------------------------------------------------------
   async listPackages(patientId?: string): Promise<TreatmentPackage[]> {
+    await ensureRefundEnhancementsSchema();
+    const baseSelect = `
+      SELECT
+        tp.*,
+        p.phone AS patient_phone,
+        p.patient_id_code AS patient_code,
+        i.invoice_number AS invoice_number
+      FROM treatment_packages tp
+      LEFT JOIN patients p ON p.id = tp.patient_id
+      LEFT JOIN invoices i ON i.id = tp.invoice_id
+    `;
     const res = patientId
-      ? await pgQuery('SELECT * FROM treatment_packages WHERE patient_id = $1 ORDER BY created_at DESC', [
+      ? await pgQuery(`${baseSelect} WHERE tp.patient_id = $1 ORDER BY tp.created_at DESC`, [
           patientId,
         ])
-      : await pgQuery('SELECT * FROM treatment_packages ORDER BY created_at DESC');
+      : await pgQuery(`${baseSelect} ORDER BY tp.created_at DESC`);
 
     const rawList = res.rows.map(mapRawPackageRow);
     const invIds = Array.from(new Set(rawList.map((p) => p.invoiceId).filter(Boolean)));
@@ -402,6 +458,16 @@ export const pgBillingPackageRepo = {
             : invoicePaid;
       }
       const enriched = applyPackageFinancials(pkg, paid);
+      if (pkg.refundedAmountBDT && pkg.refundedAmountBDT > 0) {
+        enriched.refundedAmountBDT = pkg.refundedAmountBDT;
+        enriched.paidAmountBDT = Math.max(0, Number(((enriched.paidAmountBDT || 0) - pkg.refundedAmountBDT).toFixed(2)));
+      }
+      if (pkg.closedReason) {
+        enriched.closedReason = pkg.closedReason;
+        if (pkg.remainingSessions === 0) {
+          enriched.dueAmountBDT = 0;
+        }
+      }
       const nextInfo = nextSessionByPkg.get(pkg.id);
       if (nextInfo && enriched.remainingSessions > 0) {
         enriched.nextSessionDate = nextInfo.date;
@@ -1874,19 +1940,38 @@ export const pgBillingPackageRepo = {
   // Refunds (Strict Refund Cap <= Valid Paid Amount, Immutable Ledger)
   // ---------------------------------------------------------------------------
   async listRefunds(invoiceId?: string) {
+    await ensureRefundEnhancementsSchema();
+    const baseSql = `
+      SELECT
+        r.*,
+        COALESCE(r.invoice_number, i.invoice_number) AS resolved_invoice_number,
+        COALESCE(r.patient_id, i.patient_id) AS resolved_patient_id,
+        COALESCE(r.patient_name, i.patient_name) AS resolved_patient_name
+      FROM payment_refunds r
+      LEFT JOIN invoices i ON i.id = r.invoice_id
+    `;
     const res = invoiceId
-      ? await pgQuery('SELECT * FROM payment_refunds WHERE invoice_id = $1 ORDER BY created_at DESC', [invoiceId])
-      : await pgQuery('SELECT * FROM payment_refunds ORDER BY created_at DESC LIMIT 200');
+      ? await pgQuery(`${baseSql} WHERE r.invoice_id = $1 ORDER BY r.created_at DESC`, [invoiceId])
+      : await pgQuery(`${baseSql} ORDER BY r.created_at DESC LIMIT 300`);
     return res.rows.map((r) => ({
       id: String(r.id),
       refundNumber: String(r.refund_number),
       invoiceId: String(r.invoice_id),
+      invoiceNumber: r.resolved_invoice_number ? String(r.resolved_invoice_number) : undefined,
+      patientId: r.resolved_patient_id ? String(r.resolved_patient_id) : undefined,
+      patientName: r.resolved_patient_name ? String(r.resolved_patient_name) : undefined,
       paymentId: String(r.payment_id),
       amountBDT: toNumber(r.amount_bdt),
       currency: String(r.currency || 'BDT'),
       method: String(r.method || 'cash'),
       transactionRef: r.transaction_ref ? String(r.transaction_ref) : undefined,
       reason: String(r.reason),
+      refundType: (r.refund_type as 'payment_refund' | 'treatment_session' | 'product_return') || 'payment_refund',
+      packageId: r.package_id ? String(r.package_id) : undefined,
+      returnedItems: Array.isArray(r.returned_items) ? r.returned_items : undefined,
+      packagingIntact: r.packaging_intact === null || r.packaging_intact === undefined ? undefined : Boolean(r.packaging_intact),
+      policyOverride: Boolean(r.policy_override),
+      policyOverrideNote: r.policy_override_note ? String(r.policy_override_note) : undefined,
       status: String(r.status),
       requestedBy: String(r.requested_by),
       approvedBy: r.approved_by ? String(r.approved_by) : undefined,
@@ -1898,11 +1983,24 @@ export const pgBillingPackageRepo = {
   async createRefund(
     input: {
       invoiceId: string;
-      paymentId: string;
+      paymentId?: string;
       amountBDT: number;
       method?: string;
       transactionRef?: string;
       reason: string;
+      refundType?: 'payment_refund' | 'treatment_session' | 'product_return';
+      packageId?: string;
+      closeUnusedSessions?: boolean;
+      returnedItems?: Array<{
+        inventoryItemId?: string;
+        description: string;
+        quantity: number;
+        unitPriceBDT: number;
+        condition: 'sellable' | 'damaged';
+      }>;
+      packagingIntact?: boolean;
+      policyOverride?: boolean;
+      policyOverrideNote?: string;
     },
     actor: User,
     ipAddress: string
@@ -1912,6 +2010,13 @@ export const pgBillingPackageRepo = {
       err.statusCode = 400;
       err.code = 'VALIDATION_ERROR';
       throw err;
+    }
+
+    await ensureRefundEnhancementsSchema();
+    const refundType = input.refundType || 'payment_refund';
+    const payoutMethod = String(input.method || 'cash').toLowerCase();
+    if (payoutMethod === 'wallet') {
+      await ensureAdvanceWalletSchema();
     }
 
     return withPgTransaction(async (client) => {
@@ -1930,38 +2035,152 @@ export const pgBillingPackageRepo = {
         throw err;
       }
 
-      const payRes = await client.query(
-        'SELECT * FROM payment_records WHERE id = $1 AND invoice_id = $2 FOR UPDATE',
-        [input.paymentId, input.invoiceId]
-      );
-      if (payRes.rows.length === 0 || payRes.rows[0].status !== 'valid') {
-        const err = new Error('Valid payment record not found for this invoice') as Error & {
-          statusCode?: number;
-          code?: string;
-        };
-        err.statusCode = 404;
-        err.code = 'PAYMENT_NOT_FOUND';
-        throw err;
+      let resolvedPaymentId = input.paymentId;
+
+      if (input.paymentId) {
+        const payRes = await client.query(
+          'SELECT * FROM payment_records WHERE id = $1 AND invoice_id = $2 FOR UPDATE',
+          [input.paymentId, input.invoiceId]
+        );
+        if (payRes.rows.length === 0 || payRes.rows[0].status !== 'valid') {
+          const err = new Error('Valid payment record not found for this invoice') as Error & {
+            statusCode?: number;
+            code?: string;
+          };
+          err.statusCode = 404;
+          err.code = 'PAYMENT_NOT_FOUND';
+          throw err;
+        }
+
+        const paymentAmount = toNumber(payRes.rows[0].amount_bdt, 0);
+        const refSumRes = await client.query<{ refunded: string }>(
+          `
+          SELECT COALESCE(SUM(amount_bdt), 0)::text AS refunded
+          FROM payment_refunds
+          WHERE payment_id = $1 AND status IN ('approved', 'completed')
+          `,
+          [input.paymentId]
+        );
+        const alreadyRefunded = toNumber(refSumRes.rows[0]?.refunded, 0);
+
+        if (alreadyRefunded + input.amountBDT > paymentAmount + 0.01) {
+          const err = new Error(
+            `Refund ৳ ${input.amountBDT} exceeds refundable balance ৳ ${(paymentAmount - alreadyRefunded).toFixed(2)}`
+          ) as Error & { statusCode?: number; code?: string };
+          err.statusCode = 422;
+          err.code = 'REFUND_EXCEEDS_PAID';
+          throw err;
+        }
+      } else {
+        // Invoice-level refund across all valid payment receipts (no manual receipt selection required)
+        const allPayRes = await client.query(
+          `SELECT * FROM payment_records WHERE invoice_id = $1 AND status = 'valid' ORDER BY paid_at DESC, created_at DESC, id DESC FOR UPDATE`,
+          [input.invoiceId]
+        );
+        if (allPayRes.rows.length === 0) {
+          const err = new Error('No valid payment record found for this invoice') as Error & {
+            statusCode?: number;
+            code?: string;
+          };
+          err.statusCode = 404;
+          err.code = 'PAYMENT_NOT_FOUND';
+          throw err;
+        }
+
+        const totalPaidOnInvoice = allPayRes.rows.reduce((sum, row) => sum + toNumber(row.amount_bdt, 0), 0);
+        const invRefSumRes = await client.query<{ refunded: string }>(
+          `
+          SELECT COALESCE(SUM(amount_bdt), 0)::text AS refunded
+          FROM payment_refunds
+          WHERE invoice_id = $1 AND status IN ('approved', 'completed')
+          `,
+          [input.invoiceId]
+        );
+        const alreadyRefundedOnInvoice = toNumber(invRefSumRes.rows[0]?.refunded, 0);
+        const remainingRefundable = Math.max(0, totalPaidOnInvoice - alreadyRefundedOnInvoice);
+
+        if (input.amountBDT > remainingRefundable + 0.01) {
+          const err = new Error(
+            `Refund ৳ ${input.amountBDT} exceeds remaining refundable balance ৳ ${remainingRefundable.toFixed(2)}`
+          ) as Error & { statusCode?: number; code?: string };
+          err.statusCode = 422;
+          err.code = 'REFUND_EXCEEDS_PAID';
+          throw err;
+        }
+
+        resolvedPaymentId = String(allPayRes.rows[0].id);
       }
 
-      const paymentAmount = toNumber(payRes.rows[0].amount_bdt, 0);
-      const refSumRes = await client.query<{ refunded: string }>(
-        `
-        SELECT COALESCE(SUM(amount_bdt), 0)::text AS refunded
-        FROM payment_refunds
-        WHERE payment_id = $1 AND status IN ('approved', 'completed')
-        `,
-        [input.paymentId]
-      );
-      const alreadyRefunded = toNumber(refSumRes.rows[0]?.refunded, 0);
+      // 3-day return policy enforcement for product returns
+      if (refundType === 'product_return') {
+        const toDhakaDay = (d: Date) =>
+          new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dhaka', year: 'numeric', month: '2-digit', day: '2-digit' }).format(d);
+        const invDayStr = toDhakaDay(new Date(inv.created_at || Date.now()));
+        const todayStr = toDhakaDay(new Date());
+        const diffDays = Math.floor(
+          (new Date(`${todayStr}T00:00:00Z`).getTime() - new Date(`${invDayStr}T00:00:00Z`).getTime()) /
+            (24 * 60 * 60 * 1000)
+        );
+        if (diffDays > 3 && !input.policyOverride) {
+          const err = new Error(
+            `Return policy window (3 days) expired (${diffDays} days since purchase). Enable override with reason note to proceed.`
+          ) as Error & { statusCode?: number; code?: string };
+          err.statusCode = 422;
+          err.code = 'RETURN_WINDOW_EXPIRED';
+          throw err;
+        }
+        const items = input.returnedItems || [];
+        if (items.length === 0) {
+          const err = new Error('Please select at least one product item to return.') as Error & {
+            statusCode?: number;
+            code?: string;
+          };
+          err.statusCode = 400;
+          err.code = 'RETURN_ITEMS_REQUIRED';
+          throw err;
+        }
+        const hasSellable = items.some((it) => it.condition === 'sellable');
+        if (hasSellable && input.packagingIntact !== true && !input.policyOverride) {
+          const err = new Error(
+            'Packaging must be confirmed intact/sealed to restock returned products as sellable.'
+          ) as Error & { statusCode?: number; code?: string };
+          err.statusCode = 422;
+          err.code = 'PACKAGING_NOT_INTACT';
+          throw err;
+        }
 
-      if (alreadyRefunded + input.amountBDT > paymentAmount + 0.01) {
-        const err = new Error(
-          `Refund ৳ ${input.amountBDT} exceeds refundable balance ৳ ${(paymentAmount - alreadyRefunded).toFixed(2)}`
-        ) as Error & { statusCode?: number; code?: string };
-        err.statusCode = 422;
-        err.code = 'REFUND_EXCEEDS_PAID';
-        throw err;
+        // Prevent returning more than originally invoiced minus previously returned
+        const invItems = Array.isArray(inv.items) ? (inv.items as Array<Record<string, unknown>>) : [];
+        const prevRefRes = await client.query<{ returned_items: unknown }>(
+          `SELECT returned_items FROM payment_refunds WHERE invoice_id = $1 AND refund_type = 'product_return' AND status IN ('approved', 'completed')`,
+          [input.invoiceId]
+        );
+        const alreadyReturnedByKey = new Map<string, number>();
+        for (const row of prevRefRes.rows) {
+          const list = Array.isArray(row.returned_items) ? (row.returned_items as Array<Record<string, unknown>>) : [];
+          for (const prev of list) {
+            const key = String(prev.inventoryItemId || prev.description || '').toLowerCase();
+            alreadyReturnedByKey.set(key, (alreadyReturnedByKey.get(key) || 0) + toNumber(prev.quantity, 0));
+          }
+        }
+        for (const ret of items) {
+          const key = String(ret.inventoryItemId || ret.description || '').toLowerCase();
+          const soldLine = invItems.find(
+            (li) => String(li.inventoryItemId || li.description || '').toLowerCase() === key
+          );
+          if (soldLine) {
+            const soldQty = toNumber(soldLine.quantity, 0);
+            const prevQty = alreadyReturnedByKey.get(key) || 0;
+            if (prevQty + ret.quantity > soldQty + 0.001) {
+              const err = new Error(
+                `Cannot return ${ret.quantity}x "${ret.description}". Remaining returnable quantity is ${Math.max(0, soldQty - prevQty)}.`
+              ) as Error & { statusCode?: number; code?: string };
+              err.statusCode = 422;
+              err.code = 'RETURN_QTY_EXCEEDS_SOLD';
+              throw err;
+            }
+          }
+        }
       }
 
       const refundId = `refd-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
@@ -1969,24 +2188,236 @@ export const pgBillingPackageRepo = {
       const ins = await client.query(
         `
         INSERT INTO payment_refunds (
-          id, refund_number, invoice_id, payment_id, amount_bdt, currency,
-          method, transaction_ref, reason, status, requested_by, approved_by, approved_at, paid_at
+          id, refund_number, invoice_id, invoice_number, patient_id, patient_name,
+          payment_id, amount_bdt, currency, method, transaction_ref, reason,
+          refund_type, package_id, returned_items, packaging_intact, policy_override, policy_override_note,
+          status, requested_by, approved_by, approved_at, paid_at
         )
-        VALUES ($1, $2, $3, $4, $5, 'BDT', $6, $7, $8, 'completed', $9, $9, NOW(), NOW())
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'BDT', $9, $10, $11, $12, $13, $14::jsonb, $15, $16, $17, 'completed', $18, $18, NOW(), NOW())
         RETURNING *
         `,
         [
           refundId,
           refundNumber,
           input.invoiceId,
-          input.paymentId,
+          String(inv.invoice_number || ''),
+          String(inv.patient_id || ''),
+          String(inv.patient_name || ''),
+          resolvedPaymentId,
           input.amountBDT,
-          input.method || payRes.rows[0].method || 'cash',
+          payoutMethod,
           input.transactionRef || null,
           input.reason,
+          refundType,
+          input.packageId || null,
+          input.returnedItems ? JSON.stringify(input.returnedItems) : null,
+          input.packagingIntact ?? null,
+          Boolean(input.policyOverride),
+          input.policyOverrideNote?.trim() || null,
           actor.id,
         ]
       );
+
+      // Treatment Session Refund: close remaining unused sessions & track refunded amount on package
+      if (refundType === 'treatment_session' && input.packageId) {
+        const pkgRes = await client.query('SELECT * FROM treatment_packages WHERE id = $1 FOR UPDATE', [
+          input.packageId,
+        ]);
+        if (pkgRes.rows.length > 0) {
+          const pkgRow = pkgRes.rows[0];
+          const nextRefunded = Number(
+            (toNumber(pkgRow.refunded_amount_bdt, 0) + input.amountBDT).toFixed(2)
+          );
+          const closeUnused = input.closeUnusedSessions !== false;
+          if (closeUnused) {
+            await client.query(
+              `
+              UPDATE treatment_packages
+              SET remaining_sessions = 0,
+                  status = 'completed',
+                  refunded_amount_bdt = $2,
+                  closed_reason = $3,
+                  updated_at = NOW()
+              WHERE id = $1
+              `,
+              [input.packageId, nextRefunded, `Refunded (${refundNumber}): ${input.reason}`]
+            );
+          } else {
+            await client.query(
+              `
+              UPDATE treatment_packages
+              SET refunded_amount_bdt = $2,
+                  updated_at = NOW()
+              WHERE id = $1
+              `,
+              [input.packageId, nextRefunded]
+            );
+          }
+        }
+      }
+
+      // Product Return: auto-restock sellable items or log damaged items (without inflating sellable stock)
+      if (refundType === 'product_return' && Array.isArray(input.returnedItems)) {
+        for (const ret of input.returnedItems) {
+          if (!ret.inventoryItemId) continue;
+          const itemRes = await client.query('SELECT * FROM inventory_items WHERE id = $1 FOR UPDATE', [
+            ret.inventoryItemId,
+          ]);
+          if (itemRes.rows.length === 0) continue;
+          const invItem = itemRes.rows[0];
+          const currentStock = toNumber(invItem.current_stock, 0);
+          const reorderLevel = toNumber(invItem.reorder_level, 5);
+          const qty = Math.max(0, Number(ret.quantity || 0));
+          if (qty <= 0) continue;
+
+          if (ret.condition === 'sellable') {
+            const nextStock = currentStock + qty;
+            const nextStatus =
+              nextStock <= 0 ? 'out_of_stock' : nextStock <= reorderLevel ? 'low_stock' : 'in_stock';
+            await client.query(
+              'UPDATE inventory_items SET current_stock = $2, status = $3, updated_at = NOW() WHERE id = $1',
+              [ret.inventoryItemId, nextStock, nextStatus]
+            );
+            await client.query(
+              `
+              UPDATE product_batches
+              SET quantity_on_hand = quantity_on_hand + $2, updated_at = NOW()
+              WHERE id = (
+                SELECT id FROM product_batches
+                WHERE inventory_item_id = $1
+                ORDER BY expiry_date DESC NULLS LAST, created_at DESC
+                LIMIT 1
+              )
+              `,
+              [ret.inventoryItemId, qty]
+            );
+            await client.query(
+              `
+              INSERT INTO stock_adjustments (
+                id, item_id, item_name, branch_id, batch_number, adjustment_type,
+                quantity_delta, balance_after, unit_cost_bdt, reason, adjusted_by, adjusted_at
+              )
+              VALUES ($1, $2, $3, $4, $5, 'sale_return', $6, $7, $8, $9, $10, NOW())
+              `,
+              [
+                `stk-ret-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+                ret.inventoryItemId,
+                String(invItem.name || ret.description),
+                invItem.branch_id || inv.branch_id || null,
+                String(invItem.batch_number || ''),
+                qty,
+                nextStock,
+                toNumber(invItem.unit_cost_bdt, 0),
+                `Customer Return (${refundNumber} / ${String(inv.invoice_number || '')}): ${input.reason}`,
+                actor.name,
+              ]
+            );
+            await client.query(
+              `
+              INSERT INTO stock_movements (
+                id, branch_id, inventory_item_id, batch_number, movement_type,
+                quantity_delta, balance_after, unit_cost_bdt, reference_type, reference_id, reason, performed_by
+              )
+              VALUES ($1, $2, $3, $4, 'customer_return', $5, $6, $7, 'refund', $8, $9, $10)
+              `,
+              [
+                `smv-ret-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+                invItem.branch_id || inv.branch_id || null,
+                ret.inventoryItemId,
+                String(invItem.batch_number || ''),
+                qty,
+                nextStock,
+                toNumber(invItem.unit_cost_bdt, 0),
+                refundId,
+                `Customer Return (${refundNumber}): ${input.reason}`,
+                actor.name,
+              ]
+            );
+          } else {
+            // Damaged return: do NOT add to sellable stock, log for audit visibility
+            await client.query(
+              `
+              INSERT INTO stock_adjustments (
+                id, item_id, item_name, branch_id, batch_number, adjustment_type,
+                quantity_delta, balance_after, unit_cost_bdt, reason, adjusted_by, adjusted_at
+              )
+              VALUES ($1, $2, $3, $4, $5, 'damaged', 0, $6, $7, $8, $9, NOW())
+              `,
+              [
+                `stk-dmgr-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+                ret.inventoryItemId,
+                String(invItem.name || ret.description),
+                invItem.branch_id || inv.branch_id || null,
+                String(invItem.batch_number || ''),
+                currentStock,
+                toNumber(invItem.unit_cost_bdt, 0),
+                `Damaged Customer Return (${qty}x, not restocked) [${refundNumber}]: ${input.reason}`,
+                actor.name,
+              ]
+            );
+            await client.query(
+              `
+              INSERT INTO stock_movements (
+                id, branch_id, inventory_item_id, batch_number, movement_type,
+                quantity_delta, balance_after, unit_cost_bdt, reference_type, reference_id, reason, performed_by
+              )
+              VALUES ($1, $2, $3, $4, 'customer_return_damaged', 0, $5, $6, 'refund', $7, $8, $9)
+              `,
+              [
+                `smv-dmgr-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+                invItem.branch_id || inv.branch_id || null,
+                ret.inventoryItemId,
+                String(invItem.batch_number || ''),
+                currentStock,
+                toNumber(invItem.unit_cost_bdt, 0),
+                refundId,
+                `Damaged Return (${qty}x, excluded from stock) [${refundNumber}]: ${input.reason}`,
+                actor.name,
+              ]
+            );
+          }
+        }
+      }
+
+      // If payout method is Advance Wallet, credit the patient's wallet atomically
+      if (payoutMethod === 'wallet' && inv.patient_id) {
+        const ptRes = await client.query('SELECT * FROM patients WHERE id = $1 FOR UPDATE', [inv.patient_id]);
+        if (ptRes.rows.length > 0) {
+          const pt = ptRes.rows[0];
+          const currentWallet = await deriveWalletBalancePg(String(pt.id), client);
+          const nextBalance = Number((currentWallet.balanceBDT + input.amountBDT).toFixed(2));
+          await client.query(
+            `
+            INSERT INTO patient_advance_transactions (
+              id, patient_id, patient_name, patient_phone, branch_id, branch_name,
+              tx_type, amount_bdt, balance_after_bdt, method, receipt_number,
+              transaction_ref, invoice_id, invoice_number, notes, created_by, created_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, 'reversal', $7, $8, 'wallet', $9, $10, $11, $12, $13, $14, NOW())
+            `,
+            [
+              `adv-ref-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+              pt.id,
+              pt.name || inv.patient_name || '',
+              pt.phone || inv.patient_phone || '',
+              inv.branch_id || pt.branch_id || actor.branchId || 'br-1',
+              inv.branch_name || '',
+              input.amountBDT,
+              nextBalance,
+              refundNumber,
+              input.transactionRef || String(inv.invoice_number || ''),
+              input.invoiceId,
+              String(inv.invoice_number || ''),
+              `Refund Credit (${refundNumber} • ${refundType.replace('_', ' ')}): ${input.reason}`,
+              actor.name,
+            ]
+          );
+          await client.query('UPDATE patients SET advance_balance_bdt = $2, updated_at = NOW() WHERE id = $1', [
+            pt.id,
+            nextBalance,
+          ]);
+        }
+      }
 
       // Recompute net invoice paid vs refunds without mutating historical payment_records
       const totalPaid = await getValidPaidForInvoice(input.invoiceId, client);
@@ -2028,7 +2459,9 @@ export const pgBillingPackageRepo = {
           `payment.refunded:${refundId}`,
           JSON.stringify({
             refundId,
-            paymentId: input.paymentId,
+            refundType,
+            method: payoutMethod,
+            paymentId: resolvedPaymentId,
             invoiceId: input.invoiceId,
             invoiceNumber: String(inv.invoice_number),
             patientId: String(inv.patient_id),
@@ -2039,15 +2472,44 @@ export const pgBillingPackageRepo = {
 
       await pgLogAuditEvent(
         actor,
-        'PAYMENT_REFUNDED',
+        refundType === 'product_return'
+          ? 'PRODUCT_RETURN_REFUNDED'
+          : refundType === 'treatment_session'
+          ? 'TREATMENT_SESSION_REFUNDED'
+          : 'PAYMENT_REFUNDED',
         'invoice',
         input.invoiceId,
-        `Issued refund ${refundNumber} of ৳ ${input.amountBDT.toFixed(2)} against payment ${input.paymentId}. Reason: ${input.reason}`,
+        `Issued ${refundType} refund ${refundNumber} of ৳ ${input.amountBDT.toFixed(2)} via ${payoutMethod}. Reason: ${input.reason}`,
         ipAddress,
         client
       );
 
-      return ins.rows[0];
+      const r = ins.rows[0];
+      return {
+        id: String(r.id),
+        refundNumber: String(r.refund_number),
+        invoiceId: String(r.invoice_id),
+        invoiceNumber: String(inv.invoice_number || ''),
+        patientId: String(inv.patient_id || ''),
+        patientName: String(inv.patient_name || ''),
+        paymentId: String(r.payment_id),
+        amountBDT: toNumber(r.amount_bdt),
+        currency: String(r.currency || 'BDT'),
+        method: String(r.method || payoutMethod),
+        transactionRef: r.transaction_ref ? String(r.transaction_ref) : undefined,
+        reason: String(r.reason),
+        refundType,
+        packageId: r.package_id ? String(r.package_id) : undefined,
+        returnedItems: Array.isArray(r.returned_items) ? r.returned_items : undefined,
+        packagingIntact: r.packaging_intact === null || r.packaging_intact === undefined ? undefined : Boolean(r.packaging_intact),
+        policyOverride: Boolean(r.policy_override),
+        policyOverrideNote: r.policy_override_note ? String(r.policy_override_note) : undefined,
+        status: String(r.status),
+        requestedBy: String(r.requested_by),
+        approvedBy: r.approved_by ? String(r.approved_by) : undefined,
+        paidAt: r.paid_at ? toIsoString(r.paid_at) : undefined,
+        createdAt: toIsoString(r.created_at),
+      };
     });
   },
 

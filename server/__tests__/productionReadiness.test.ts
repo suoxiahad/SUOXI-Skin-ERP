@@ -622,7 +622,7 @@ async function main() {
       admin,
       '127.0.0.1'
     );
-    assert.equal(Number(ref1.amount_bdt), 4000);
+    assert.equal(Number(ref1.amountBDT), 4000);
     await assert.rejects(
       () =>
         pgBillingPackageRepo.createRefund(

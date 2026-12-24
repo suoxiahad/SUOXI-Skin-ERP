@@ -69,7 +69,7 @@ export const PERMISSION_CATALOG: PermissionModuleGroup[] = [
       { key: 'prescriptions:read', label: 'View Patient Prescriptions' },
       { key: 'prescriptions:create', label: 'Issue & Sign Digital Prescriptions (BMDC)' },
       { key: 'rx_protocols:read', label: 'View Clinical Rx Protocols' },
-      { key: 'rx_protocols:create', label: 'Create, Edit & Delete Rx Protocols' },
+      { key: 'rx_protocols:create', label: 'Create, Edit & Delete Rx Protocols, Quick Chips & Investigation Categories' },
       { key: 'files:read', label: 'View Medical Photos & Consent Forms' },
       { key: 'files:upload', label: 'Upload Clinical Photos & Documents' },
       { key: 'files:delete', label: 'Archive / Delete Clinical Photos & Documents' },
@@ -364,8 +364,8 @@ export const MENU_PERMISSION_TREE: MenuGroupDefinition[] = [
       {
         key: 'menu:billing-counter',
         viewId: 'billing-counter',
-        label: 'POS Billing Counter',
-        labelBn: 'পিওএস বিলিং কাউন্টার',
+        label: 'Billing Counter',
+        labelBn: 'বিলিং কাউন্টার',
         requiredReadPermissions: ['billing:read'],
       },
       {
@@ -374,6 +374,13 @@ export const MENU_PERMISSION_TREE: MenuGroupDefinition[] = [
         label: 'Invoices & Receipts',
         labelBn: 'ইনভয়েস ও রসিদ',
         requiredReadPermissions: ['invoices:read'],
+      },
+      {
+        key: 'menu:billing-refunds',
+        viewId: 'billing-refunds',
+        label: 'Refunds & Returns',
+        labelBn: 'রিফান্ড ও পণ্য রিটার্ন',
+        requiredReadPermissions: ['invoices:read', 'billing:read', 'packages:read'],
       },
       {
         key: 'menu:billing-closing',
@@ -634,6 +641,7 @@ export const MENU_VIEW_ALIASES: Record<string, string> = {
   documents: 'medical-documents',
   billing: 'billing-counter',
   invoices: 'billing-invoices',
+  refunds: 'billing-refunds',
   'sales-report': 'billing-sales-report',
   inventory: 'inventory-stock',
   store: 'store-stock',
@@ -728,6 +736,23 @@ export function legacyCanAccessViewByPermissions(
       ]);
     case 'billing-invoices':
       return isAnyPermissionKeyGranted(granted, ['invoices:read', 'invoices:void', 'invoices:*', 'billing:*']);
+    case 'billing-refunds':
+      return isAnyPermissionKeyGranted(granted, [
+        'refunds:request',
+        'refunds:approve',
+        'refunds:*',
+        'invoices:read',
+        'invoices:create',
+        'invoices:*',
+        'payments:*',
+        'billing:read',
+        'billing:create',
+        'billing:*',
+        'packages:read',
+        'packages:payment',
+        'packages:*',
+        'sessions:*',
+      ]);
     case 'inventory-stock':
       return isAnyPermissionKeyGranted(granted, ['inventory:read', 'inventory:*']);
     case 'inventory-products':
