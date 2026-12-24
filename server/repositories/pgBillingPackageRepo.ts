@@ -2074,7 +2074,7 @@ export const pgBillingPackageRepo = {
       } else {
         // Invoice-level refund across all valid payment receipts (no manual receipt selection required)
         const allPayRes = await client.query(
-          `SELECT * FROM payment_records WHERE invoice_id = $1 AND status = 'valid' ORDER BY paid_at DESC, created_at DESC, id DESC FOR UPDATE`,
+          `SELECT * FROM payment_records WHERE invoice_id = $1 AND status = 'valid' ORDER BY paid_at DESC, id DESC FOR UPDATE`,
           [input.invoiceId]
         );
         if (allPayRes.rows.length === 0) {
