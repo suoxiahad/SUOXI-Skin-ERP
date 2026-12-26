@@ -176,6 +176,15 @@ app.use((req: Request, res: Response, next: NextFunction) => {
   res.setHeader('Permissions-Policy', 'geolocation=(), microphone=(), camera=(self)');
   if (process.env.NODE_ENV === 'production') {
     res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https:; connect-src 'self' https:; frame-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none';"
+    );
+  } else {
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https:; connect-src 'self' https: http: ws: wss:; frame-src 'self' blob:; object-src 'none'; base-uri 'self';"
+    );
   }
 
   const origin = req.headers.origin;
@@ -208,7 +217,16 @@ app.use((req: Request, res: Response, next: NextFunction) => {
   return next();
 });
 
-app.use(express.json({ limit: '20mb' }));
+app.use(
+  express.json({
+    limit: '20mb',
+    verify: (req, _res, buf) => {
+      if (req.url && req.url.startsWith('/api/v1/webhooks/')) {
+        (req as Request & { rawBody?: string }).rawBody = buf.toString('utf8');
+      }
+    },
+  })
+);
 
 // Start BullMQ background worker automatically when REDIS_URL is configured (unless disabled for dedicated worker process)
 if (isRedisConfigured() && process.env.EMBEDDED_WORKER !== 'false' && process.env.SUOXI_NO_AUTOSTART !== '1') {
@@ -6273,7 +6291,11 @@ app.post('/api/v1/appointments', checkIdempotency, async (req, res) => {
 });
 
 app.patch('/api/v1/appointments/:id', async (req, res) => {
-  const actor = checkPreviewPermission(res, ['appointments:update', 'appointments:*'], 'Missing appointments:update permission');
+  const actor = checkPreviewPermission(
+    res,
+    ['appointments:create', 'appointments:update', 'appointments:*', 'patients:create'],
+    'Missing permission to edit appointment'
+  );
   if (!actor) return;
   try {
     const existingApt = appointmentService.getAppointmentById(req.params.id);
@@ -6387,7 +6409,11 @@ app.post('/api/v1/appointments/:id/cancel', async (req, res) => {
 });
 
 app.post('/api/v1/appointments/:id/reschedule', checkIdempotency, async (req, res) => {
-  const actor = checkPreviewPermission(res, ['appointments:update', 'appointments:*'], 'Missing appointments:update permission');
+  const actor = checkPreviewPermission(
+    res,
+    ['appointments:create', 'appointments:update', 'appointments:*', 'patients:create'],
+    'Missing permission to reschedule appointment'
+  );
   if (!actor) return;
   try {
     const existingApt = appointmentService.getAppointmentById(String(req.params.id));
@@ -12163,6 +12189,11 @@ app.post('/api/v1/patients/:id/portal-account/deactivate', async (req, res) => {
 app.get('/api/v1/users', (req, res) => {
   const actor = getRequestAuthUser() || currentUser;
   if (!actor) return sendError(res, 401, 'AUTH_REQUIRED', 'Authentication required');
+  const { branchId, role, status, search, evaluationAssistant } = req.query as Record<string, string>;
+  const normalizedRole = typeof role === 'string' ? role.trim().toLowerCase() : '';
+  const isClinicianDropdownLookup =
+    actor.role !== 'patient' && (normalizedRole === 'doctor' || normalizedRole === 'therapist');
+
   const canViewFullUsers = actorHasAnyPerm(actor, [
     'users:read',
     'users:create',
@@ -12172,12 +12203,16 @@ app.get('/api/v1/users', (req, res) => {
   ]);
   const canLookupStaffDropdown =
     canViewFullUsers ||
+    isClinicianDropdownLookup ||
     actorHasAnyPerm(actor, [
       'appointments:read',
       'appointments:create',
       'appointments:update',
       'appointments:*',
       'patients:read',
+      'patients:create',
+      'patients:update',
+      'patients:*',
       'packages:read',
       'packages:create',
       'sessions:create',
@@ -12191,22 +12226,27 @@ app.get('/api/v1/users', (req, res) => {
       'consultations:read',
       'consultations:create',
       'call_center:read',
+      'call_center:update',
+      'call_center:*',
       'evaluations:read',
       'evaluations:create',
       'evaluations:manage',
+      'menu:reception-checkin',
+      'menu:appointments',
+      'menu:call-center',
+      'menu:patients',
     ]);
   if (!canLookupStaffDropdown) {
     return sendError(res, 403, 'FORBIDDEN', 'Missing permission to list staff directory');
   }
 
-  const { branchId, role, status, search, evaluationAssistant } = req.query as Record<string, string>;
   let list = [...staffUsers];
 
   if (branchId && branchId !== 'all') {
     list = list.filter((u) => u.branchId === branchId);
   }
-  if (role && role !== 'all') {
-    list = list.filter((u) => u.role === role);
+  if (normalizedRole && normalizedRole !== 'all') {
+    list = list.filter((u) => String(u.role || '').toLowerCase() === normalizedRole);
   }
   if (status && status !== 'all') {
     list = list.filter((u) => u.status === status);
@@ -12236,6 +12276,7 @@ app.get('/api/v1/users', (req, res) => {
         ...u,
         email: '',
         phone: '',
+        permissions: undefined,
       }));
 
   return sendSuccess(res, payload, { total: payload.length });

@@ -23,6 +23,7 @@ import {
   Laptop,
   CheckSquare,
 } from 'lucide-react';
+import DOMPurify from 'dompurify';
 import { api } from '../../../api/client.ts';
 import { useApp } from '../../../context/AppContext.tsx';
 import type { EmailGatewayConfig, EmailLogRecord, EmailTemplate } from '../../../types/index.ts';
@@ -661,7 +662,14 @@ export const EmailGatewayView: React.FC = () => {
 
                 {/* Rendered HTML */}
                 <div className="p-4 bg-slate-50 rounded-xl border border-slate-200/60 overflow-y-auto max-h-[500px]">
-                  <div dangerouslySetInnerHTML={{ __html: selectedTemplate.htmlPreview }} />
+                  <div
+                    dangerouslySetInnerHTML={{
+                      __html: DOMPurify.sanitize(selectedTemplate.htmlPreview || '', {
+                        FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'form'],
+                        FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover', 'onfocus'],
+                      }),
+                    }}
+                  />
                 </div>
               </>
             ) : (

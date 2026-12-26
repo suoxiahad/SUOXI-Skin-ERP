@@ -15,6 +15,8 @@ import { api } from '../../../api/client.ts';
 import type { Appointment, Patient, ReceptionQueueItem, ReceptionQueueStatus, User } from '../../../types/index.ts';
 import { getDhakaDateOffsetISO, formatTime12h } from '../../../utils/format.ts';
 import { canManageBilling } from '../../../utils/rbac.ts';
+import { BangladeshAddressFields } from '../../common/BangladeshAddressFields.tsx';
+import { composePatientAddress, DEFAULT_BD_DISTRICT } from '../../../data/bdLocations.ts';
 
 type CheckInTab = 'phone' | 'walkin';
 
@@ -38,7 +40,9 @@ export const ReceptionCheckInView: React.FC = () => {
   const [newPhone, setNewPhone] = useState('');
   const [newAge, setNewAge] = useState<number | ''>('');
   const [newGender, setNewGender] = useState<'female' | 'male' | 'other' | ''>('');
-  const [newAddress, setNewAddress] = useState('');
+  const [newDistrict, setNewDistrict] = useState(DEFAULT_BD_DISTRICT);
+  const [newArea, setNewArea] = useState('');
+  const [newStreet, setNewStreet] = useState('');
   const [newBloodGroup, setNewBloodGroup] = useState('');
   const [newSkinType, setNewSkinType] = useState('Type IV (South Asian Moderate Brown)');
   const [newSkinConcern, setNewSkinConcern] = useState('Acne Outbreaks & Hyperpigmentation');
@@ -217,7 +221,12 @@ export const ReceptionCheckInView: React.FC = () => {
         gender: newGender ? newGender : undefined,
         age: typeof newAge === 'number' ? newAge : (Number(newAge) || undefined),
         bloodGroup: newBloodGroup || undefined,
-        address: newAddress,
+        address: composePatientAddress({
+          street: newStreet,
+          area: newArea,
+          district: newDistrict,
+        }) || undefined,
+        city: newDistrict || DEFAULT_BD_DISTRICT,
         skinType: 'combination',
         allergies: newAllergies !== 'None' ? [newAllergies] : [],
         medicalHistory: `First-time aesthetic intake: ${newSkinConcern}. Phototype: ${newSkinType}.`,
@@ -251,7 +260,9 @@ export const ReceptionCheckInView: React.FC = () => {
       setNewPhone('');
       setNewAge('');
       setNewGender('');
-      setNewAddress('');
+      setNewDistrict(DEFAULT_BD_DISTRICT);
+      setNewArea('');
+      setNewStreet('');
       setNewBloodGroup('');
       setSearchPhone('');
       setMatchedPatient(null);
@@ -610,16 +621,15 @@ export const ReceptionCheckInView: React.FC = () => {
                     </div>
                   </div>
 
-                  <div>
-                    <label className="block font-bold text-slate-700 mb-1">Address</label>
-                    <input
-                      type="text"
-                      value={newAddress}
-                      onChange={(e) => setNewAddress(e.target.value)}
-                      placeholder="e.g. House 14, Road 3, Shantinagar, Dhaka"
-                      className="w-full p-2 bg-slate-50 border border-slate-200 rounded-lg focus:bg-white focus:outline-none focus:border-[#0DA54F]"
-                    />
-                  </div>
+                  <BangladeshAddressFields
+                    district={newDistrict}
+                    area={newArea}
+                    street={newStreet}
+                    onDistrictChange={setNewDistrict}
+                    onAreaChange={setNewArea}
+                    onStreetChange={setNewStreet}
+                    compact
+                  />
 
                   {/* Aesthetic Specific Triage */}
                   <div className="p-3 bg-slate-50 rounded-lg border border-slate-200 space-y-2.5">

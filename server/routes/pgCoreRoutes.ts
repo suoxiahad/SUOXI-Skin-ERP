@@ -25,6 +25,7 @@ import {
   requirePermission,
   resolveAuthorizedBranchScope,
   resolveEffectivePermissions,
+  resolveRequestActor,
 } from '../auth/rbacMiddleware.ts';
 import { isPostgresConfigured } from '../db/pgPool.ts';
 import { pgBillingPackageRepo } from '../repositories/pgBillingPackageRepo.ts';
@@ -223,6 +224,10 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
     deps.getCurrentUser
   );
   const appointmentsCreateGuard = requireAnyPermission(['appointments:create', 'appointments:*'], deps.getCurrentUser);
+  const appointmentsEditGuard = requireAnyPermission(
+    ['appointments:create', 'appointments:update', 'appointments:*', 'patients:create'],
+    deps.getCurrentUser
+  );
   const appointmentsUpdateGuard = requireAnyPermission(['appointments:update', 'appointments:*'], deps.getCurrentUser);
   const appointmentsCancelGuard = requireAnyPermission(
     ['appointments:cancel', 'appointments:update', 'appointments:*'],
@@ -414,7 +419,15 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
   // ---------------------------------------------------------------------------
   router.get('/api/v1/users', async (req, res) => {
     try {
-      const actor = deps.getCurrentUser();
+      const actor = resolveRequestActor(req, deps.getCurrentUser);
+      if (!actor) {
+        return sendPgError(res, 401, 'AUTH_REQUIRED', 'Authentication required');
+      }
+      const { branchId, role, status, search, evaluationAssistant } = req.query as Record<string, string>;
+      const normalizedRole = typeof role === 'string' ? role.trim().toLowerCase() : '';
+      const isClinicianDropdownLookup =
+        actor.role !== 'patient' && (normalizedRole === 'doctor' || normalizedRole === 'therapist');
+
       const canViewFullUsers = await actorHasAnyPermission(actor, [
         'users:read',
         'users:create',
@@ -424,12 +437,16 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
       ]);
       const canLookupStaffDropdown =
         canViewFullUsers ||
+        isClinicianDropdownLookup ||
         (await actorHasAnyPermission(actor, [
           'appointments:read',
           'appointments:create',
           'appointments:update',
           'appointments:*',
           'patients:read',
+          'patients:create',
+          'patients:update',
+          'patients:*',
           'packages:read',
           'packages:create',
           'sessions:create',
@@ -443,19 +460,24 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
           'consultations:read',
           'consultations:create',
           'call_center:read',
+          'call_center:update',
+          'call_center:*',
           'evaluations:read',
           'evaluations:create',
           'evaluations:manage',
+          'menu:reception-checkin',
+          'menu:appointments',
+          'menu:call-center',
+          'menu:patients',
         ]));
       if (!canLookupStaffDropdown) {
         return sendPgError(res, 403, 'FORBIDDEN', 'Missing permission to list staff directory');
       }
-      const { branchId, role, status, search, evaluationAssistant } = req.query as Record<string, string>;
       const evalAssistantFilter =
         evaluationAssistant === 'true' ? true : evaluationAssistant === 'false' ? false : undefined;
       const list = await pgOrgRepo.listUsers({
         branchId,
-        role,
+        role: normalizedRole || undefined,
         status,
         search,
         evaluationAssistant: evalAssistantFilter,
@@ -466,6 +488,7 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
             ...u,
             email: '',
             phone: '',
+            permissions: undefined,
           }));
       return sendPgSuccess(res, payload, { total: payload.length });
     } catch (err) {
@@ -980,7 +1003,7 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
     }
   });
 
-  router.patch('/api/v1/appointments/:id', appointmentsUpdateGuard, async (req, res) => {
+  router.patch('/api/v1/appointments/:id', appointmentsEditGuard, async (req, res) => {
     try {
       const updated = await pgPatientClinicalRepo.updateAppointment(
         String(req.params.id),
@@ -1032,7 +1055,7 @@ export function createPgCoreRouter(deps: PgCoreRouterDeps): express.Router {
     }
   });
 
-  router.post('/api/v1/appointments/:id/reschedule', appointmentsUpdateGuard, deps.checkIdempotency, async (req, res) => {
+  router.post('/api/v1/appointments/:id/reschedule', appointmentsEditGuard, deps.checkIdempotency, async (req, res) => {
     try {
       const body = req.body || {};
       const updated = await pgPatientClinicalRepo.updateAppointment(

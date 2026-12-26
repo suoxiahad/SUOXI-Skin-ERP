@@ -791,7 +791,32 @@ export const pgPatientClinicalRepo = {
       if (existingRes.rows.length === 0) return null;
       const cur = mapAppointmentRow(existingRes.rows[0]);
 
+      const requestedBranchId = String(patch.branch_id || patch.branchId || '').trim();
+      const targetBranch =
+        requestedBranchId && requestedBranchId !== cur.branchId
+          ? await pgRequireBranch(requestedBranchId, client)
+          : { id: cur.branchId, name: cur.branchName };
+
       const nextDoctorId = String(patch.provider_id || patch.doctorId || cur.doctorId);
+      const nextDoctorName = String(patch.provider_name || patch.doctorName || cur.doctorName);
+      const nextDiseaseName =
+        patch.disease_name !== undefined || patch.diseaseName !== undefined
+          ? String(patch.disease_name ?? patch.diseaseName ?? '').trim() || cur.diseaseName || null
+          : cur.diseaseName || null;
+      const nextBookingMethod =
+        patch.booking_method !== undefined || patch.bookingMethod !== undefined
+          ? String(patch.booking_method ?? patch.bookingMethod ?? '').trim() || cur.bookingMethod || null
+          : cur.bookingMethod || null;
+      const nextCallReference =
+        patch.call_reference !== undefined || patch.callReference !== undefined
+          ? String(patch.call_reference ?? patch.callReference ?? '').trim() || nextBookingMethod || null
+          : cur.callReference || nextBookingMethod || null;
+      const nextServiceCategory = String(patch.service_category || patch.serviceCategory || cur.serviceCategory);
+      const nextServiceName = String(
+        patch.service_name ||
+          patch.serviceName ||
+          (nextDiseaseName ? `Consultation: ${nextDiseaseName}` : cur.serviceName)
+      );
       const nextDate = String(patch.appointment_date || patch.appointmentDate || cur.appointmentDate);
       const nextRawTime = String(patch.start_time || patch.appointmentTime || cur.appointmentTime);
       const nextDuration = toNumber(
@@ -800,6 +825,7 @@ export const pgPatientClinicalRepo = {
       );
       const nextStatus = String(patch.status || cur.status);
       const isScheduleChange =
+        targetBranch.id !== cur.branchId ||
         nextDate !== cur.appointmentDate ||
         nextRawTime !== cur.appointmentTime ||
         nextDoctorId !== cur.doctorId ||
@@ -836,7 +862,7 @@ export const pgPatientClinicalRepo = {
               AND status NOT IN ('cancelled', 'no_show', 'rescheduled')
             FOR UPDATE
             `,
-            [cur.branchId, nextDoctorId, nextDate, id]
+            [targetBranch.id, nextDoctorId, nextDate, id]
           );
           const startM = timeToMinutes(normalizedTime);
           const endM = startM + nextDuration;
@@ -861,26 +887,36 @@ export const pgPatientClinicalRepo = {
         res = await client.query(
           `
           UPDATE appointments SET
-            doctor_id = $2,
-            doctor_name = $3,
-            service_category = $4,
-            service_name = $5,
-            appointment_date = $6::date,
-            appointment_time = $7,
-            duration_minutes = $8,
-            status = $9,
-            status_reason = $10,
-            notes = $11,
+            branch_id = $2,
+            branch_name = $3,
+            doctor_id = $4,
+            doctor_name = $5,
+            disease_name = $6,
+            booking_method = $7,
+            call_reference = $8,
+            service_category = $9,
+            service_name = $10,
+            appointment_date = $11::date,
+            appointment_time = $12,
+            duration_minutes = $13,
+            status = $14,
+            status_reason = $15,
+            notes = $16,
             updated_at = NOW()
           WHERE id = $1
           RETURNING *
           `,
           [
             id,
+            targetBranch.id,
+            targetBranch.name,
             nextDoctorId,
-            String(patch.provider_name || patch.doctorName || cur.doctorName),
-            String(patch.service_category || patch.serviceCategory || cur.serviceCategory),
-            String(patch.service_name || patch.serviceName || cur.serviceName),
+            nextDoctorName,
+            nextDiseaseName,
+            nextBookingMethod,
+            nextCallReference,
+            nextServiceCategory,
+            nextServiceName,
             nextDate,
             normalizedTime,
             nextDuration,

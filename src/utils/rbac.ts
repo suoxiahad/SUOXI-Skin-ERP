@@ -294,6 +294,10 @@ export function canBookAppointment(user: User | null | undefined): boolean {
   return hasPermission(user, 'appointments:create');
 }
 
+export function canEditAppointment(user: User | null | undefined): boolean {
+  return hasAnyPermission(user, ['appointments:create', 'appointments:update', 'appointments:*', 'patients:create']);
+}
+
 export function canManageBilling(user: User | null | undefined): boolean {
   return hasAnyPermission(user, ['billing:create', 'billing:*']);
 }

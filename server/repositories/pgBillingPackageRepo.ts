@@ -79,6 +79,25 @@ async function ensureRefundEnhancementsSchema(): Promise<void> {
       END LOOP;
     END $$;
   `);
+  await pgQuery(`
+    DO $$
+    DECLARE
+      c RECORD;
+    BEGIN
+      FOR c IN
+        SELECT conname
+        FROM pg_constraint
+        WHERE conrelid = 'treatment_packages'::regclass
+          AND contype = 'c'
+          AND conname = 'chk_package_session_math'
+      LOOP
+        EXECUTE format('ALTER TABLE treatment_packages DROP CONSTRAINT %I', c.conname);
+      END LOOP;
+      ALTER TABLE treatment_packages
+        ADD CONSTRAINT chk_package_session_math
+        CHECK (completed_sessions + remaining_sessions = total_sessions OR closed_reason IS NOT NULL);
+    END $$;
+  `);
   refundSchemaEnsured = true;
 }
 
@@ -1952,7 +1971,7 @@ export const pgBillingPackageRepo = {
     `;
     const res = invoiceId
       ? await pgQuery(`${baseSql} WHERE r.invoice_id = $1 ORDER BY r.created_at DESC`, [invoiceId])
-      : await pgQuery(`${baseSql} ORDER BY r.created_at DESC LIMIT 300`);
+      : await pgQuery(`${baseSql} ORDER BY r.created_at DESC LIMIT 5000`);
     return res.rows.map((r) => ({
       id: String(r.id),
       refundNumber: String(r.refund_number),
@@ -2230,18 +2249,42 @@ export const pgBillingPackageRepo = {
           );
           const closeUnused = input.closeUnusedSessions !== false;
           if (closeUnused) {
-            await client.query(
-              `
-              UPDATE treatment_packages
-              SET remaining_sessions = 0,
-                  status = 'completed',
-                  refunded_amount_bdt = $2,
-                  closed_reason = $3,
-                  updated_at = NOW()
-              WHERE id = $1
-              `,
-              [input.packageId, nextRefunded, `Refunded (${refundNumber}): ${input.reason}`]
-            );
+            const completedSessions = Math.max(0, toNumber(pkgRow.completed_sessions, 0));
+            if (completedSessions > 0) {
+              await client.query(
+                `
+                UPDATE treatment_packages
+                SET total_sessions = $4,
+                    remaining_sessions = 0,
+                    unlocked_sessions = LEAST(COALESCE(unlocked_sessions, $4), $4),
+                    status = 'completed',
+                    refunded_amount_bdt = $2,
+                    closed_reason = $3,
+                    updated_at = NOW()
+                WHERE id = $1
+                `,
+                [
+                  input.packageId,
+                  nextRefunded,
+                  `Refunded (${refundNumber}): ${input.reason}`,
+                  completedSessions,
+                ]
+              );
+            } else {
+              await client.query(
+                `
+                UPDATE treatment_packages
+                SET remaining_sessions = 0,
+                    unlocked_sessions = 0,
+                    status = 'cancelled',
+                    refunded_amount_bdt = $2,
+                    closed_reason = $3,
+                    updated_at = NOW()
+                WHERE id = $1
+                `,
+                [input.packageId, nextRefunded, `Refunded (${refundNumber}): ${input.reason}`]
+              );
+            }
           } else {
             await client.query(
               `
@@ -2428,10 +2471,12 @@ export const pgBillingPackageRepo = {
       const totalRefunded = toNumber(totalInvRefundRes.rows[0]?.refunded, 0);
       const netPaid = Math.max(0, Number((totalPaid - totalRefunded).toFixed(2)));
       const totalAmount = toNumber(inv.total_amount_bdt, 0);
+      // Refunded amounts must NOT turn back into collectible patient Due
+      const realDue = Math.max(0, Number((totalAmount - totalPaid).toFixed(2)));
       const nextStatus =
         netPaid <= 0.01 && totalRefunded > 0
           ? 'refunded'
-          : totalAmount - netPaid <= 0.01
+          : realDue <= 0.01
           ? 'paid'
           : 'partially_paid';
 
@@ -2439,12 +2484,12 @@ export const pgBillingPackageRepo = {
         `
         UPDATE invoices
         SET paid_amount_bdt = $2,
-            due_amount_bdt = GREATEST(0, total_amount_bdt - $2),
-            status = $3,
+            due_amount_bdt = $3,
+            status = $4,
             updated_at = NOW()
         WHERE id = $1
         `,
-        [input.invoiceId, netPaid, nextStatus]
+        [input.invoiceId, netPaid, realDue, nextStatus]
       );
 
       await client.query(
@@ -2528,17 +2573,25 @@ export const pgBillingPackageRepo = {
     webhookSecret?: string;
     payload: Record<string, unknown>;
   }): Promise<{ deduplicated: boolean; ignored?: boolean; reason?: string; paymentId?: string }> {
-    if (params.webhookSecret) {
-      const validSig = verifyHmacSignature(params.rawPayload, params.signatureHeader, params.webhookSecret);
-      if (!validSig) {
-        const err = new Error('Invalid payment webhook HMAC signature') as Error & {
-          statusCode?: number;
-          code?: string;
-        };
-        err.statusCode = 401;
-        err.code = 'INVALID_WEBHOOK_SIGNATURE';
-        throw err;
-      }
+    if (!params.webhookSecret || !params.webhookSecret.trim()) {
+      const err = new Error('Payment webhook secret is not configured') as Error & {
+        statusCode?: number;
+        code?: string;
+      };
+      err.statusCode = 503;
+      err.code = 'WEBHOOK_SECRET_NOT_CONFIGURED';
+      throw err;
+    }
+
+    const validSig = verifyHmacSignature(params.rawPayload, params.signatureHeader, params.webhookSecret);
+    if (!validSig) {
+      const err = new Error('Invalid payment webhook HMAC signature') as Error & {
+        statusCode?: number;
+        code?: string;
+      };
+      err.statusCode = 401;
+      err.code = 'INVALID_WEBHOOK_SIGNATURE';
+      throw err;
     }
 
     if (params.currency.toUpperCase() !== 'BDT') {

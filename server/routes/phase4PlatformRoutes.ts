@@ -519,7 +519,8 @@ export function createPhase4PlatformRouter(deps: Phase4RouterDeps): express.Rout
 
       return sendPgSuccess(res, { loggedOut: true });
     } catch (err) {
-      return sendPgError(res, 500, 'LOGOUT_FAILED', err instanceof Error ? err.message : 'Logout failed');
+      console.error('[SUOXI Auth] Logout error:', err);
+      return sendPgError(res, 500, 'LOGOUT_FAILED', 'Logout failed');
     }
   });
 
@@ -850,7 +851,8 @@ export function createPhase4PlatformRouter(deps: Phase4RouterDeps): express.Rout
 
       return fs.createReadStream(resolved.absolutePath).pipe(res);
     } catch (err) {
-      return sendPgError(res, 500, 'FILE_STREAM_ERROR', err instanceof Error ? err.message : 'Failed to stream file');
+      console.error('[SUOXI Storage] File stream error:', err);
+      return sendPgError(res, 500, 'FILE_STREAM_ERROR', 'Failed to stream file');
     }
   });
 
@@ -961,7 +963,8 @@ export function createPhase4PlatformRouter(deps: Phase4RouterDeps): express.Rout
 
       return sendPgSuccess(res, data, { cacheHit, cacheEngine: isRedisConfigured() ? 'redis' : 'memory' });
     } catch (err) {
-      return sendPgError(res, 500, 'DASHBOARD_SUMMARY_FAILED', err instanceof Error ? err.message : 'Failed');
+      console.error('[SUOXI Dashboard] Summary error:', err);
+      return sendPgError(res, 500, 'DASHBOARD_SUMMARY_FAILED', 'Failed to load dashboard summary');
     }
   });
 
@@ -1027,7 +1030,8 @@ export function createPhase4PlatformRouter(deps: Phase4RouterDeps): express.Rout
 
       return sendPgSuccess(res, data, { cacheHit, cacheEngine: isRedisConfigured() ? 'redis' : 'memory' });
     } catch (err) {
-      return sendPgError(res, 500, 'ANALYTICS_FAILED', err instanceof Error ? err.message : 'Failed');
+      console.error('[SUOXI Analytics] Sales summary error:', err);
+      return sendPgError(res, 500, 'ANALYTICS_FAILED', 'Failed to load sales analytics');
     }
   });
 
@@ -1061,7 +1065,8 @@ export function createPhase4PlatformRouter(deps: Phase4RouterDeps): express.Rout
         authMode: isProductionAuthEnabled() ? 'production_session' : 'preview_demo',
       });
     } catch (err) {
-      return sendPgError(res, 500, 'QUEUE_STATS_FAILED', err instanceof Error ? err.message : 'Failed');
+      console.error('[SUOXI System] Queue stats error:', err);
+      return sendPgError(res, 500, 'QUEUE_STATS_FAILED', 'Failed to load queue statistics');
     }
   });
 

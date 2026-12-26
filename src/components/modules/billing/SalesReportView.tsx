@@ -2521,7 +2521,7 @@ export const SalesReportView: React.FC = () => {
             <tfoot>
               <tr className="font-bold text-black bg-slate-50">
                 <td colSpan={6} className="py-2 px-2 border border-slate-900 text-right">
-                  Net Cash / Bank Inflow (Same-Day: {formatTableNumber(salesSummary.sameDayCashReceived)} · Due Rec: {formatTableNumber(salesSummary.dueReceived)} · Adv Dep: {formatTableNumber(salesSummary.advanceDeposits)} · Refunds: -{formatTableNumber(salesSummary.totalRefunded)}):
+                  Net Cash / Bank Inflow (Same-Day: {formatTableNumber(salesSummary.sameDayCashReceived)} · Due Rec: {formatTableNumber(salesSummary.dueReceived)} · Adv Dep: {formatTableNumber(salesSummary.advanceDeposits)} · Cash/Bank Ref: -{formatTableNumber(Math.max(0, salesSummary.totalRefunded - salesSummary.walletRefunded))}{salesSummary.walletRefunded > 0 ? ` · Wallet Ref (non-cash): ${formatTableNumber(salesSummary.walletRefunded)}` : ''}):
                 </td>
                 <td className="py-2 px-1.5 border border-slate-900 text-right font-mono tabular-nums">
                   {formatTableNumber(salesSummary.totalCollection)}

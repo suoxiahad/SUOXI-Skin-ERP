@@ -77,6 +77,13 @@ export const DailyClosingView: React.FC = () => {
   }, [selectedBranchId]);
 
   // Compute day's reconciliation strictly for selectedDate + selectedBranchId (excluding voided invoices)
+  const toDhakaDateStr = (iso?: string): string => {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return iso.slice(0, 10);
+    return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dhaka' }).format(d);
+  };
+
   const summary = useMemo(() => {
     const validBranchInvoices = invoices.filter(
       (inv) => inv.status !== 'void' && (!selectedBranchId || selectedBranchId === 'all' || inv.branchId === selectedBranchId)
@@ -93,12 +100,12 @@ export const DailyClosingView: React.FC = () => {
     const processedInvoiceIds = new Set<string>();
 
     validBranchInvoices.forEach((inv) => {
-      if ((inv.createdAt || '').slice(0, 10) === closingDate) {
+      if (toDhakaDateStr(inv.createdAt) === closingDate) {
         processedInvoiceIds.add(inv.id);
       }
       (inv.payments || []).forEach((p) => {
         if (p.status !== 'valid') return;
-        const paidDay = (p.paidAt || inv.createdAt || '').slice(0, 10);
+        const paidDay = toDhakaDateStr(p.paidAt || inv.createdAt);
         if (paidDay !== closingDate) return;
         processedInvoiceIds.add(inv.id);
         const amt = Number(p.amountBDT || 0);
@@ -117,7 +124,7 @@ export const DailyClosingView: React.FC = () => {
     // Include Prepaid Advance Wallet Deposits collected on closingDate into respective channel drawers
     advanceTransactions.forEach((tx) => {
       if (selectedBranchId && selectedBranchId !== 'all' && tx.branchId !== selectedBranchId) return;
-      if ((tx.createdAt || '').slice(0, 10) !== closingDate) return;
+      if (toDhakaDateStr(tx.createdAt) !== closingDate) return;
       const amt = Number(tx.amountBDT || 0);
       if (tx.type === 'deposit') {
         advanceDepositTotal += amt;
@@ -136,7 +143,7 @@ export const DailyClosingView: React.FC = () => {
     refunds.forEach((r) => {
       if (r.status !== 'approved' && r.status !== 'completed') return;
       if (!branchInvoiceMap.has(r.invoiceId)) return;
-      const refDay = (r.paidAt || r.createdAt || '').slice(0, 10);
+      const refDay = toDhakaDateStr(r.paidAt || r.createdAt);
       if (refDay !== closingDate) return;
       const amt = Number(r.amountBDT || 0);
       totalRefunds += amt;

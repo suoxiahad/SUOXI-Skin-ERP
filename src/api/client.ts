@@ -539,6 +539,69 @@ export const api = {
       });
       return normalizeAppointment(res.data || res);
     },
+    update: async (
+      id: string,
+      data: {
+        branchId?: string;
+        doctorId?: string;
+        doctorName?: string;
+        diseaseName?: string;
+        serviceCategory?: string;
+        serviceName?: string;
+        bookingMethod?: string;
+        appointmentDate?: string;
+        appointmentTime?: string;
+        durationMinutes?: number;
+        status?: string;
+        statusReason?: string;
+        notes?: string;
+      }
+    ): Promise<Appointment> => {
+      const payload: Record<string, unknown> = {};
+      if (data.branchId !== undefined) payload.branch_id = data.branchId;
+      if (data.doctorId !== undefined) payload.provider_id = data.doctorId;
+      if (data.doctorName !== undefined) {
+        payload.provider_name = data.doctorName;
+        payload.doctorName = data.doctorName;
+      }
+      if (data.diseaseName !== undefined) {
+        payload.disease_name = data.diseaseName;
+        payload.diseaseName = data.diseaseName;
+      }
+      if (data.serviceCategory !== undefined) payload.service_category = data.serviceCategory;
+      if (data.serviceName !== undefined) payload.service_name = data.serviceName;
+      if (data.bookingMethod !== undefined) {
+        payload.booking_method = data.bookingMethod;
+        payload.bookingMethod = data.bookingMethod;
+        payload.call_reference = data.bookingMethod;
+      }
+      if (data.appointmentDate !== undefined) payload.appointment_date = data.appointmentDate;
+      if (data.appointmentTime !== undefined) payload.start_time = data.appointmentTime;
+      if (data.durationMinutes !== undefined) payload.duration_minutes = data.durationMinutes;
+      if (data.status !== undefined) payload.status = data.status;
+      if (data.statusReason !== undefined) payload.statusReason = data.statusReason;
+      if (data.notes !== undefined) payload.notes = data.notes;
+      const res = await request<any>(`/api/v1/appointments/${id}`, {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      });
+      return normalizeAppointment(res.data || res);
+    },
+    reschedule: async (
+      id: string,
+      data: { appointmentDate: string; appointmentTime: string; reason?: string }
+    ): Promise<Appointment> => {
+      const res = await request<any>(`/api/v1/appointments/${id}/reschedule`, {
+        method: 'POST',
+        idempotent: true,
+        body: JSON.stringify({
+          appointment_date: data.appointmentDate,
+          start_time: data.appointmentTime,
+          reason: data.reason,
+        }),
+      });
+      return normalizeAppointment(res.data || res);
+    },
     getAvailability: async (
       providerId: string,
       date: string,

@@ -22,6 +22,7 @@ import {
   MapPin,
   Stethoscope,
   Radio,
+  Pencil,
 } from 'lucide-react';
 import { useApp } from '../../../context/AppContext.tsx';
 import { api } from '../../../api/client.ts';
@@ -30,7 +31,8 @@ import { formatDateDhaka, formatShortDayMonth, formatTime12h, getDhakaDateOffset
 import { TableSkeleton } from '../../common/Skeleton.tsx';
 import { EmptyState } from '../../common/EmptyState.tsx';
 import { ConfirmReasonModal } from '../../common/ConfirmReasonModal.tsx';
-import { canBookAppointment, canCreatePatient } from '../../../utils/rbac.ts';
+import { EditAppointmentModal } from './EditAppointmentModal.tsx';
+import { canBookAppointment, canCreatePatient, canEditAppointment } from '../../../utils/rbac.ts';
 
 export const AppointmentList: React.FC = () => {
   const {
@@ -46,6 +48,7 @@ export const AppointmentList: React.FC = () => {
   } = useApp();
   const allowCreatePatient = canCreatePatient(currentUser);
   const allowBookAppointment = canBookAppointment(currentUser);
+  const allowEditAppointment = canEditAppointment(currentUser);
 
   const [appointments, setAppointments] = useState<Appointment[]>([]);
   const [patientsMap, setPatientsMap] = useState<Record<string, Patient>>({});
@@ -58,8 +61,9 @@ export const AppointmentList: React.FC = () => {
   const [branchFilter, setBranchFilter] = useState<string>(activeBranchId || 'all');
   const [searchQuery, setSearchQuery] = useState('');
 
-  // Cancellation modal
+  // Modals
   const [cancellingAptId, setCancellingAptId] = useState<string | null>(null);
+  const [editingAppointment, setEditingAppointment] = useState<Appointment | null>(null);
 
   // Fetch patients map for instant patient detail resolution (Age, Gender, Address, Blood Group)
   const fetchPatients = async () => {
@@ -443,7 +447,7 @@ export const AppointmentList: React.FC = () => {
       {/* Main Table: Exact columns requested */}
       {/* SL. NO., Patient Name, Phone Number, Age & Gender, Address, Disease, Date & Time, Blood Group, Doctor, Booking Method, Branch, Note */}
       {isLoading ? (
-        <TableSkeleton rows={5} cols={12} />
+        <TableSkeleton rows={5} cols={allowEditAppointment ? 13 : 12} />
       ) : filteredAppointments.length === 0 ? (
         <EmptyState
           title="No appointments found"
@@ -473,6 +477,9 @@ export const AppointmentList: React.FC = () => {
                   <th className="py-3 px-3.5">Booking Method</th>
                   <th className="py-3 px-3.5">Branch</th>
                   <th className="py-3 px-3.5">Note</th>
+                  {allowEditAppointment && (
+                    <th className="py-3 px-3.5 text-center">Action</th>
+                  )}
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -554,9 +561,26 @@ export const AppointmentList: React.FC = () => {
 
                       {/* 7. Date & Time */}
                       <td className="py-2.5 px-3.5">
-                        <div className="font-semibold text-slate-900 tabular-nums">
-                          {formatDateDhaka(aptDate)}, {formatTime12h(aptTime)}
-                        </div>
+                        {allowEditAppointment ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setEditingAppointment({
+                                ...apt,
+                                patientName,
+                                patientPhone,
+                              })
+                            }
+                            className="font-semibold text-slate-900 hover:text-[#0DA54F] tabular-nums transition-colors cursor-pointer text-left"
+                            title="Click to reschedule date & time"
+                          >
+                            {formatDateDhaka(aptDate)}, {formatTime12h(aptTime)}
+                          </button>
+                        ) : (
+                          <div className="font-semibold text-slate-900 tabular-nums">
+                            {formatDateDhaka(aptDate)}, {formatTime12h(aptTime)}
+                          </div>
+                        )}
                       </td>
 
                       {/* 8. Blood Group */}
@@ -597,6 +621,27 @@ export const AppointmentList: React.FC = () => {
                       <td className="py-2.5 px-3.5 text-slate-500 max-w-[200px] truncate" title={note}>
                         {note}
                       </td>
+
+                      {/* 13. Action (Edit / Reschedule) */}
+                      {allowEditAppointment && (
+                        <td className="py-2.5 px-3.5 text-center">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setEditingAppointment({
+                                ...apt,
+                                patientName,
+                                patientPhone,
+                              })
+                            }
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-emerald-50 text-[#0DA54F] border border-emerald-200 hover:bg-emerald-100 transition-colors cursor-pointer"
+                            title="Edit or reschedule appointment"
+                          >
+                            <Pencil className="w-3 h-3" />
+                            <span>Edit</span>
+                          </button>
+                        </td>
+                      )}
                     </tr>
                   );
                 })}
@@ -605,6 +650,16 @@ export const AppointmentList: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* Edit / Reschedule Modal */}
+      <EditAppointmentModal
+        isOpen={!!editingAppointment}
+        appointment={editingAppointment}
+        onClose={() => setEditingAppointment(null)}
+        onSaved={(updated) => {
+          setAppointments((prev) => prev.map((a) => (a.id === updated.id ? { ...a, ...updated } : a)));
+        }}
+      />
 
       {/* Cancellation Reason Modal (Rule 6/7) */}
       <ConfirmReasonModal

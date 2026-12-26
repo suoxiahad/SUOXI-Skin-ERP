@@ -70,6 +70,13 @@ export const PrescriptionPrintView: React.FC = () => {
 
   const handleDownloadHtml = () => {
     if (!sheetContainerRef.current) return;
+    const escapeHtml = (value: string) =>
+      String(value || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
     const styleLinks = Array.from(document.querySelectorAll('link[rel="stylesheet"], style'))
       .map((el) => el.outerHTML)
       .join('\n');
@@ -78,7 +85,7 @@ export const PrescriptionPrintView: React.FC = () => {
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>SUOXI Prescription - ${prescription.prescriptionCode}</title>
+  <title>SUOXI Prescription - ${escapeHtml(prescription.prescriptionCode)}</title>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Architects+Daughter&family=Noto+Sans+Bengali:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" />
   ${styleLinks}
   <style>

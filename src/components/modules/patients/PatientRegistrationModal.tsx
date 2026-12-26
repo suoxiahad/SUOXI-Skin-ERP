@@ -12,6 +12,8 @@ import {
 import { useApp } from '../../../context/AppContext.tsx';
 import { api } from '../../../api/client.ts';
 import type { Patient } from '../../../types/index.ts';
+import { BangladeshAddressFields } from '../../common/BangladeshAddressFields.tsx';
+import { composePatientAddress, DEFAULT_BD_DISTRICT } from '../../../data/bdLocations.ts';
 
 interface PatientRegistrationModalProps {
   isOpen: boolean;
@@ -35,7 +37,9 @@ export const PatientRegistrationModal: React.FC<PatientRegistrationModalProps> =
   const [gender, setGender] = useState<'female' | 'male' | 'other' | ''>('');
   const [age, setAge] = useState<number | ''>('');
   const [bloodGroup, setBloodGroup] = useState('');
-  const [address, setAddress] = useState('');
+  const [district, setDistrict] = useState(DEFAULT_BD_DISTRICT);
+  const [area, setArea] = useState('');
+  const [street, setStreet] = useState('');
   const [medicalHistory, setMedicalHistory] = useState('');
 
   // Validation & Duplicate State
@@ -54,7 +58,9 @@ export const PatientRegistrationModal: React.FC<PatientRegistrationModalProps> =
       setGender('');
       setAge('');
       setBloodGroup('');
-      setAddress('');
+      setDistrict(DEFAULT_BD_DISTRICT);
+      setArea('');
+      setStreet('');
       setMedicalHistory('');
 
       // Fetch existing patients for instant duplicate phone checking
@@ -139,6 +145,12 @@ export const PatientRegistrationModal: React.FC<PatientRegistrationModalProps> =
     try {
       setIsSubmitting(true);
 
+      const composedAddress = composePatientAddress({
+        street,
+        area,
+        district,
+      });
+
       const newPatientData: Partial<Patient> = {
         name: name.trim(),
         phone: cleanPhone,
@@ -146,8 +158,8 @@ export const PatientRegistrationModal: React.FC<PatientRegistrationModalProps> =
         gender: gender as 'female' | 'male' | 'other',
         age: typeof age === 'number' ? age : undefined,
         bloodGroup: bloodGroup || undefined,
-        address: address.trim() || undefined,
-        city: 'Dhaka',
+        address: composedAddress || undefined,
+        city: district || DEFAULT_BD_DISTRICT,
         medicalHistory: medicalHistory.trim() || undefined,
       };
 
@@ -166,7 +178,9 @@ export const PatientRegistrationModal: React.FC<PatientRegistrationModalProps> =
       setGender('');
       setAge('');
       setBloodGroup('');
-      setAddress('');
+      setDistrict(DEFAULT_BD_DISTRICT);
+      setArea('');
+      setStreet('');
       setMedicalHistory('');
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('patients-updated', { detail: createdPatient }));
@@ -331,19 +345,15 @@ export const PatientRegistrationModal: React.FC<PatientRegistrationModalProps> =
             </div>
           </div>
 
-          {/* 4. Address */}
-          <div>
-            <label className="block font-semibold text-slate-700 mb-1">
-              Address
-            </label>
-            <input
-              type="text"
-              value={address}
-              onChange={(e) => setAddress(e.target.value)}
-              placeholder="e.g. House 12, Road 9/A, Dhanmondi, Dhaka"
-              className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs focus:outline-none focus:ring-2 focus:ring-[#0DA54F]/20 focus:border-[#0DA54F]"
-            />
-          </div>
+          {/* 4. Address (District, Upazila / Dhaka City, optional street line) */}
+          <BangladeshAddressFields
+            district={district}
+            area={area}
+            street={street}
+            onDistrictChange={setDistrict}
+            onAreaChange={setArea}
+            onStreetChange={setStreet}
+          />
 
           {/* 5. Past Medical History */}
           <div>

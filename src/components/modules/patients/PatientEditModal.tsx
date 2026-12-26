@@ -9,6 +9,12 @@ import {
 import { useApp } from '../../../context/AppContext.tsx';
 import { api } from '../../../api/client.ts';
 import type { Patient } from '../../../types/index.ts';
+import { BangladeshAddressFields } from '../../common/BangladeshAddressFields.tsx';
+import {
+  composePatientAddress,
+  DEFAULT_BD_DISTRICT,
+  parsePatientAddress,
+} from '../../../data/bdLocations.ts';
 
 interface PatientEditModalProps {
   isOpen: boolean;
@@ -31,8 +37,9 @@ export const PatientEditModal: React.FC<PatientEditModalProps> = ({
   const [gender, setGender] = useState<'female' | 'male' | 'other' | 'prefer_not_to_say'>('female');
   const [age, setAge] = useState<number | ''>('');
   const [bloodGroup, setBloodGroup] = useState('');
-  const [address, setAddress] = useState('');
-  const [city, setCity] = useState('Dhaka');
+  const [district, setDistrict] = useState(DEFAULT_BD_DISTRICT);
+  const [area, setArea] = useState('');
+  const [street, setStreet] = useState('');
   const [skinType, setSkinType] = useState<string>('combination');
   const [allergiesText, setAllergiesText] = useState('');
   const [medicalHistory, setMedicalHistory] = useState('');
@@ -61,8 +68,10 @@ export const PatientEditModal: React.FC<PatientEditModalProps> = ({
           : NaN;
       setAge(!Number.isNaN(parsedAge) && parsedAge > 0 ? parsedAge : '');
       setBloodGroup(patient.bloodGroup || '');
-      setAddress(patient.address || '');
-      setCity(patient.city || 'Dhaka');
+      const parsedLoc = parsePatientAddress(patient.address, patient.city);
+      setDistrict(parsedLoc.district);
+      setArea(parsedLoc.area);
+      setStreet(parsedLoc.street);
       setSkinType(patient.skinType || 'combination');
       setAllergiesText(Array.isArray(patient.allergies) ? patient.allergies.join(', ') : '');
       setMedicalHistory(patient.medicalHistory || '');
@@ -120,8 +129,13 @@ export const PatientEditModal: React.FC<PatientEditModalProps> = ({
         gender: gender as Patient['gender'],
         age: numericAge,
         bloodGroup: bloodGroup || undefined,
-        address: address.trim() || undefined,
-        city: city.trim() || 'Dhaka',
+        address:
+          composePatientAddress({
+            street,
+            area,
+            district,
+          }) || undefined,
+        city: district || DEFAULT_BD_DISTRICT,
         skinType: skinType as Patient['skinType'],
         allergies: parsedAllergies,
         medicalHistory: medicalHistory.trim() || undefined,
@@ -322,34 +336,15 @@ export const PatientEditModal: React.FC<PatientEditModalProps> = ({
             </div>
           </div>
 
-          {/* Address & City */}
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            <div className="md:col-span-2">
-              <label className="block text-xs font-semibold text-slate-700 mb-1">
-                Street Address / Area
-              </label>
-              <input
-                type="text"
-                value={address}
-                onChange={(e) => setAddress(e.target.value)}
-                placeholder="House 42, Road 7, Shantinagar"
-                className="w-full px-3 py-2 text-xs border border-slate-200 rounded-xl focus:outline-none focus:border-[#0DA54F] focus:ring-1 focus:ring-[#0DA54F]"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">
-                City
-              </label>
-              <input
-                type="text"
-                value={city}
-                onChange={(e) => setCity(e.target.value)}
-                placeholder="Dhaka"
-                className="w-full px-3 py-2 text-xs border border-slate-200 rounded-xl focus:outline-none focus:border-[#0DA54F] focus:ring-1 focus:ring-[#0DA54F]"
-              />
-            </div>
-          </div>
+          {/* Address (District, Upazila / Dhaka City, optional street line) */}
+          <BangladeshAddressFields
+            district={district}
+            area={area}
+            street={street}
+            onDistrictChange={setDistrict}
+            onAreaChange={setArea}
+            onStreetChange={setStreet}
+          />
 
           {/* Allergies */}
           <div>

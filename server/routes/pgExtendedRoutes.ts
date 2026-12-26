@@ -19,6 +19,7 @@ import {
   resolveAuthorizedBranchScope,
   resolveRequestActor,
 } from '../auth/rbacMiddleware.ts';
+import { verifyHmacSignature } from '../config/securityConfig.ts';
 import { isPostgresConfigured } from '../db/pgPool.ts';
 import { pgBillingPackageRepo } from '../repositories/pgBillingPackageRepo.ts';
 import { pgCallCenterReferralsRepo } from '../repositories/pgCallCenterReferralsRepo.ts';
@@ -929,7 +930,7 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
         amountBDT: Number(body.amountBDT ?? body.amount ?? 0),
         currency: String(body.currency || 'BDT'),
         eventStatus: String(body.status || body.eventStatus || 'succeeded'),
-        rawPayload: JSON.stringify(body),
+        rawPayload: (req as Request & { rawBody?: string }).rawBody ?? JSON.stringify(body),
         signatureHeader: String(req.headers['x-webhook-signature'] || req.headers['x-signature'] || ''),
         webhookSecret: process.env.PAYMENT_WEBHOOK_SECRET || undefined,
         payload: body,
@@ -1106,11 +1107,27 @@ export function createPgExtendedRouter(deps: PgExtendedRouterDeps): express.Rout
   router.post('/api/v1/webhooks/notifications/:provider', async (req, res) => {
     try {
       const body = req.body || {};
+      const webhookSecret = process.env.NOTIFICATION_WEBHOOK_SECRET?.trim();
+      const rawPayload = (req as Request & { rawBody?: string }).rawBody ?? JSON.stringify(body);
+      const signatureHeader = String(req.headers['x-webhook-signature'] || req.headers['x-signature'] || '');
+      let signatureVerified = false;
+
+      if (!webhookSecret) {
+        if (process.env.NODE_ENV === 'production') {
+          return sendPgError(res, 503, 'WEBHOOK_SECRET_NOT_CONFIGURED', 'Notification webhook secret is not configured');
+        }
+      } else {
+        signatureVerified = verifyHmacSignature(rawPayload, signatureHeader, webhookSecret);
+        if (!signatureVerified) {
+          return sendPgError(res, 401, 'INVALID_WEBHOOK_SIGNATURE', 'Invalid notification webhook HMAC signature');
+        }
+      }
+
       const result = await pgRecordWebhookEvent({
         provider: param(req.params.provider),
         providerEventId: String(body.eventId || body.id || `${Date.now()}`),
         eventType: String(body.eventType || 'delivery_receipt'),
-        signatureVerified: Boolean(req.headers['x-webhook-signature']),
+        signatureVerified,
         payload: body,
         providerMessageId: body.providerMessageId ? String(body.providerMessageId) : undefined,
         deliveryStatus: body.status === 'delivered' ? 'delivered' : body.status === 'failed' ? 'failed' : undefined,

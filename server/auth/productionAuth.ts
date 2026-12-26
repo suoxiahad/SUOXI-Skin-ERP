@@ -458,11 +458,23 @@ export function setSessionCookie(res: Response, sessionId: string, ttlSeconds: n
   res.append('Set-Cookie', parts.join('; '));
 }
 
-export function clearSessionCookie(res: Response): void {
-  res.setHeader(
-    'Set-Cookie',
-    `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`
-  );
+export function clearSessionCookie(res: Response, req?: Request): void {
+  const isSecure =
+    process.env.NODE_ENV === 'production' &&
+    Boolean(
+      req?.secure || req?.headers['x-forwarded-proto'] === 'https' || process.env.COOKIE_SECURE === 'true'
+    );
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    'Max-Age=0',
+  ];
+  if (isSecure) {
+    parts.push('Secure');
+  }
+  res.append('Set-Cookie', parts.join('; '));
 }
 
 async function getSessionTimeoutSeconds(): Promise<number> {
@@ -1082,7 +1094,7 @@ export async function logoutSession(req: Request, res: Response, actor?: User): 
     }
   }
 
-  clearSessionCookie(res);
+  clearSessionCookie(res, req);
 
   if (actor && isPostgresConfigured()) {
     await pgLogSecurityEvent(actor, 'LOGOUT', `User ${actor.email} signed out cleanly`, 'success', ipAddress, deviceInfo);
