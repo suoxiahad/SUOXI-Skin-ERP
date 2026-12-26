@@ -30,9 +30,12 @@ import type { Appointment, AppointmentStatus, Patient } from '../../../types/ind
 import { formatDateDhaka, formatShortDayMonth, formatTime12h, getDhakaDateOffsetISO, getStatusBadgeClass } from '../../../utils/format.ts';
 import { TableSkeleton } from '../../common/Skeleton.tsx';
 import { EmptyState } from '../../common/EmptyState.tsx';
+import { PaginationBar } from '../../common/PaginationBar.tsx';
 import { ConfirmReasonModal } from '../../common/ConfirmReasonModal.tsx';
 import { EditAppointmentModal } from './EditAppointmentModal.tsx';
 import { canBookAppointment, canCreatePatient, canEditAppointment } from '../../../utils/rbac.ts';
+
+const PAGE_SIZE = 20;
 
 export const AppointmentList: React.FC = () => {
   const {
@@ -60,6 +63,7 @@ export const AppointmentList: React.FC = () => {
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [branchFilter, setBranchFilter] = useState<string>(activeBranchId || 'all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [currentPage, setCurrentPage] = useState(1);
 
   // Modals
   const [cancellingAptId, setCancellingAptId] = useState<string | null>(null);
@@ -207,6 +211,16 @@ export const AppointmentList: React.FC = () => {
       bloodGroup.includes(q)
     );
   });
+
+  // Reset to page 1 when filters or search change
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [dateFilter, statusFilter, branchFilter, searchQuery]);
+
+  const totalAptPages = Math.max(1, Math.ceil(filteredAppointments.length / PAGE_SIZE));
+  const safeAptPage = Math.min(currentPage, totalAptPages);
+  const aptPageStart = (safeAptPage - 1) * PAGE_SIZE;
+  const paginatedAppointments = filteredAppointments.slice(aptPageStart, aptPageStart + PAGE_SIZE);
 
   // KPI Calculations
   const totalCount = appointments.length;
@@ -483,7 +497,7 @@ export const AppointmentList: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {filteredAppointments.map((apt, index) => {
+                {paginatedAppointments.map((apt, index) => {
                   const badgeStyle = getStatusBadgeClass(apt.status);
                   const pt = patientsMap[apt.patientId];
 
@@ -517,7 +531,7 @@ export const AppointmentList: React.FC = () => {
                     >
                       {/* 1. SL. NO. */}
                       <td className="py-2.5 px-3 text-center font-mono text-slate-500 font-semibold text-[11px]">
-                        {(index + 1).toString().padStart(2, '0')}
+                        {(aptPageStart + index + 1).toString().padStart(2, '0')}
                       </td>
 
                       {/* 2. Patient Name */}
@@ -648,6 +662,13 @@ export const AppointmentList: React.FC = () => {
               </tbody>
             </table>
           </div>
+          <PaginationBar
+            currentPage={safeAptPage}
+            totalItems={filteredAppointments.length}
+            pageSize={PAGE_SIZE}
+            onPageChange={setCurrentPage}
+            itemLabel="appointments"
+          />
         </div>
       )}
 

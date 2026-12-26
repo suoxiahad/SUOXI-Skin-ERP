@@ -56,11 +56,30 @@ export function toIsoString(val: unknown): string {
   return String(val);
 }
 
+const dhakaDateFormatter = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Dhaka',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
 export function toDateOnly(val: unknown): string {
   if (!val) return '';
-  if (val instanceof Date) return val.toISOString().slice(0, 10);
-  const str = String(val);
-  return str.includes('T') ? str.slice(0, 10) : str;
+  if (val instanceof Date) {
+    if (Number.isNaN(val.getTime())) return '';
+    return dhakaDateFormatter.format(val);
+  }
+  const str = String(val).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(str)) return str;
+  if (str.includes('T')) {
+    const hasZone = /[zZ]|[+-]\d{2}:?\d{2}$/.test(str);
+    if (hasZone) {
+      const parsed = new Date(str);
+      if (!Number.isNaN(parsed.getTime())) return dhakaDateFormatter.format(parsed);
+    }
+    return str.slice(0, 10);
+  }
+  return str.slice(0, 10);
 }
 
 export function generateCode(prefix: string): string {

@@ -38,6 +38,9 @@ import type {
 import { formatTime12h, formatDateDhaka, getStatusBadgeClass } from '../../../utils/format.ts';
 import { TableSkeleton } from '../../common/Skeleton.tsx';
 import { EmptyState } from '../../common/EmptyState.tsx';
+import { PaginationBar } from '../../common/PaginationBar.tsx';
+
+const PAGE_SIZE = 20;
 
 export const TomorrowsCallList: React.FC = () => {
   const { addToast, currentUser } = useApp();
@@ -56,6 +59,7 @@ export const TomorrowsCallList: React.FC = () => {
     | 'confirmed'
     | 'rescheduled'
   >('all');
+  const [currentPage, setCurrentPage] = useState(1);
   const [activeTaskModal, setActiveTaskModal] = useState<CallCenterTask | null>(null);
 
   // Modal Form States (HubSpot / Zoho CRM Style)
@@ -488,6 +492,16 @@ export const TomorrowsCallList: React.FC = () => {
     return true;
   });
 
+  // Reset to page 1 when filters or search change
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [activeTab, searchQuery]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredTasks.length / PAGE_SIZE));
+  const safePage = Math.min(currentPage, totalPages);
+  const pageStart = (safePage - 1) * PAGE_SIZE;
+  const paginatedTasks = filteredTasks.slice(pageStart, pageStart + PAGE_SIZE);
+
   // KPI Metrics
   const totalTasks = tasks.length;
   const upcoming24hCount = tasks.filter(isUpcoming24hTask).length;
@@ -689,7 +703,7 @@ export const TomorrowsCallList: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {filteredTasks.map((task, index) => {
+                {paginatedTasks.map((task, index) => {
                   const outcomeBadge = getOutcomeBadge(task.callOutcome || task.callStatus);
                   const intentBadge = getIntentBadge(task.patientIntent);
 
@@ -708,7 +722,7 @@ export const TomorrowsCallList: React.FC = () => {
                     >
                       {/* SL. NO. */}
                       <td className="py-2.5 px-3 text-center font-mono text-slate-500 font-semibold text-[11px]">
-                        {(index + 1).toString().padStart(2, '0')}
+                        {(pageStart + index + 1).toString().padStart(2, '0')}
                       </td>
 
                       {/* Patient Name */}
@@ -884,6 +898,13 @@ export const TomorrowsCallList: React.FC = () => {
               </tbody>
             </table>
           </div>
+          <PaginationBar
+            currentPage={safePage}
+            totalItems={filteredTasks.length}
+            pageSize={PAGE_SIZE}
+            onPageChange={setCurrentPage}
+            itemLabel="follow-ups"
+          />
         </div>
       )}
 

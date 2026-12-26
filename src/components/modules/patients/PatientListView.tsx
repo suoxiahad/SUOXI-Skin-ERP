@@ -33,6 +33,7 @@ import type { Patient } from '../../../types/index.ts';
 import { formatDateDhaka, formatBDT } from '../../../utils/format.ts';
 import { TableSkeleton } from '../../common/Skeleton.tsx';
 import { EmptyState } from '../../common/EmptyState.tsx';
+import { PaginationBar } from '../../common/PaginationBar.tsx';
 import { AssignPatientReferrerModal } from '../referrals/AssignPatientReferrerModal.tsx';
 import { PatientEditModal } from './PatientEditModal.tsx';
 import {
@@ -42,6 +43,8 @@ import {
   canManagePortalAccount,
   canManageReferrals,
 } from '../../../utils/rbac.ts';
+
+const PAGE_SIZE = 20;
 
 export const PatientListView: React.FC = () => {
   const {
@@ -62,6 +65,7 @@ export const PatientListView: React.FC = () => {
   const [patients, setPatients] = useState<Patient[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
+  const [currentPage, setCurrentPage] = useState(1);
 
   // Selected patient detail drawer data
   const [patientDetail, setPatientDetail] = useState<any>(null);
@@ -93,8 +97,14 @@ export const PatientListView: React.FC = () => {
   };
 
   useEffect(() => {
+    setCurrentPage(1);
     fetchPatients();
   }, [searchQuery]);
+
+  const totalPatientPages = Math.max(1, Math.ceil(patients.length / PAGE_SIZE));
+  const safePatientPage = Math.min(currentPage, totalPatientPages);
+  const patientPageStart = (safePatientPage - 1) * PAGE_SIZE;
+  const paginatedPatients = patients.slice(patientPageStart, patientPageStart + PAGE_SIZE);
 
   // Listen to cross-component patient updates
   useEffect(() => {
@@ -983,7 +993,7 @@ export const PatientListView: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {patients.map((p) => (
+                {paginatedPatients.map((p) => (
                   <tr
                     key={p.id}
                     className={`h-12 hover:bg-slate-50/80 transition-colors ${
@@ -1053,6 +1063,13 @@ export const PatientListView: React.FC = () => {
               </tbody>
             </table>
           </div>
+          <PaginationBar
+            currentPage={safePatientPage}
+            totalItems={patients.length}
+            pageSize={PAGE_SIZE}
+            onPageChange={setCurrentPage}
+            itemLabel="patients"
+          />
         </div>
       )}
     </div>

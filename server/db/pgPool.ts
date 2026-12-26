@@ -14,6 +14,10 @@ import pg, { type Pool, type PoolClient, type QueryResult, type QueryResultRow }
 
 const { Pool: PgPool } = pg;
 
+// Keep PostgreSQL DATE (OID 1082) values as raw 'YYYY-MM-DD' strings so
+// server timezones like Asia/Dhaka (UTC+6) never shift dates back by 1 day on UTC conversion.
+pg.types.setTypeParser(1082, (val: string) => val);
+
 export interface PgLikeClient {
   query<T extends QueryResultRow = QueryResultRow>(
     text: string,
